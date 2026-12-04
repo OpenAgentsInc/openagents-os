@@ -1,0 +1,552 @@
+// OpenAgents OS: BPF-LSM trust-domain & secret-custody policy (#authority).
+// Enforces host.coax-derived domain grants across file_open, bprm_check_security,
+// and socket_connect hooks, including pure Coax --bpf byte-level path classification
+// for /var/lib/oa-signer, ~/.ssh, .env, /etc/shadow, and workspace boundaries.
+// Compiles cleanly under `coax c --bpf` (zero float, bounded loops, <= 512 B stack).
+#authority;
+
+// Trust domains (aligned with host.coax & docs/ISOLATION-AND-SIGNER.md).
+LSM_DOMAIN_HOST_SESSION :: 0;
+LSM_DOMAIN_AGENT_HELPER :: 1;
+LSM_DOMAIN_PYLON_WORKER :: 2;
+LSM_DOMAIN_RESTRICTED_SERVICE :: 3;
+LSM_DOMAIN_UNTRUSTED_APP :: 4;
+
+// Linux LSM hook operation codes.
+LSM_OP_FILE_OPEN :: 1;
+LSM_OP_BPRM_EXEC :: 2;
+LSM_OP_SOCKET_CONNECT :: 3;
+
+// Classified path categories.
+LSM_PATH_OTHER :: 0;
+LSM_PATH_SIGNER_VAULT :: 1;
+LSM_PATH_SSH_KEY :: 2;
+LSM_PATH_DOTENV :: 3;
+LSM_PATH_ETC_SHADOW :: 4;
+LSM_PATH_WORKSPACE :: 5;
+LSM_PATH_NIX_STORE :: 6;
+LSM_PATH_TMP_PUBLIC :: 7;
+
+// Capability grant bitmask populated from host.coax via gen_lsm_policy.coax.
+LSM_GRANT_READ_WORKSPACE :: 1;
+LSM_GRANT_WRITE_WORKSPACE :: 2;
+LSM_GRANT_EXEC_NIX_STORE :: 4;
+LSM_GRANT_EXEC_WORKSPACE :: 8;
+LSM_GRANT_CONNECT_LOOPBACK :: 16;
+LSM_GRANT_CONNECT_EXTERNAL :: 32;
+LSM_GRANT_READ_TMP :: 64;
+LSM_GRANT_WRITE_TMP :: 128;
+LSM_GRANT_READ_OTHER :: 256;
+
+// Structured denial reason codes logged to the LSM audit ringbuf.
+LSM_REASON_ALLOW :: 0;
+LSM_REASON_UNKNOWN_DOMAIN :: 1;
+LSM_REASON_UNKNOWN_OP :: 2;
+LSM_REASON_SIGNER_CUSTODY :: 3;
+LSM_REASON_SSH_KEY_DENIED :: 4;
+LSM_REASON_DOTENV_DENIED :: 5;
+LSM_REASON_SHADOW_DENIED :: 6;
+LSM_REASON_WORKSPACE_DENIED :: 7;
+LSM_REASON_EXEC_DENIED :: 8;
+LSM_REASON_SOCKET_DENIED :: 9;
+LSM_REASON_GRANT_REQUIRED :: 10;
+LSM_REASON_POLICY_DENY :: 11;
+
+// Little-endian packed 8-byte ASCII constants for verifier-safe Coax prefix matching.
+LSM_PAT_VAR_LIB_W0 :: 0x62696c2f7261762f;      // "/var/lib"
+LSM_PAT_OA_SIGN_W1 :: 0x6e6769732d616f2f;      // "/oa-sign"
+LSM_PAT_ER_W2 :: 0x7265;                        // "er"
+
+LSM_PAT_TMP_OA_W0 :: 0x2d616f2f706d742f;       // "/tmp/oa-"
+LSM_PAT_PROTECT_W1 :: 0x65746365746f7270;      // "protecte"
+LSM_PAT_DSIGNER_W2 :: 0x72656e6769732d64;      // "d-signer"
+
+LSM_PAT_ETC_SHA_W0 :: 0x6168732f6374652f;      // "/etc/sha"
+LSM_PAT_DOW_W1 :: 0x776f64;                     // "dow"
+
+LSM_PAT_WORKSP_W0 :: 0x6170736b726f772f;       // "/workspa"
+LSM_PAT_CE_W1 :: 0x6563;                        // "ce"
+
+LSM_PAT_TMP_WS_W1 :: 0x636170736b726f77;       // "workspac"
+LSM_PAT_E_W2 :: 0x65;                           // "e"
+
+LSM_PAT_NIX_STO_W0 :: 0x6f74732f78696e2f;      // "/nix/sto"
+LSM_PAT_RE_SL_W1 :: 0x2f6572;                   // "re/"
+
+LSM_PAT_TMP_SL_W0 :: 0x2f706d742f;             // "/tmp/"
+
+// Convert structured denial reason into Linux LSM return code: 0 (allow) or -1 (-EPERM).
+oa_lsm_reason_to_rc :: (reason: u32) -> s32 #export_c #effects(computes) {
+  if reason == LSM_REASON_ALLOW {
+    return 0;
+  }
+  return -1;
+}
+
+// Baseline capability grant bitmask for each trust domain (fail-closed 0 for unknown).
+oa_lsm_default_grants :: (domain: u32) -> u32 #export_c #effects(computes) {
+  if domain == LSM_DOMAIN_HOST_SESSION {
+    return LSM_GRANT_READ_WORKSPACE | LSM_GRANT_WRITE_WORKSPACE |
+           LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_EXEC_WORKSPACE |
+           LSM_GRANT_CONNECT_LOOPBACK | LSM_GRANT_CONNECT_EXTERNAL |
+           LSM_GRANT_READ_TMP | LSM_GRANT_WRITE_TMP | LSM_GRANT_READ_OTHER;
+  }
+  if domain == LSM_DOMAIN_AGENT_HELPER {
+    return LSM_GRANT_READ_WORKSPACE | LSM_GRANT_WRITE_WORKSPACE |
+           LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_EXEC_WORKSPACE |
+           LSM_GRANT_CONNECT_LOOPBACK | LSM_GRANT_READ_TMP |
+           LSM_GRANT_WRITE_TMP | LSM_GRANT_READ_OTHER;
+  }
+  if domain == LSM_DOMAIN_PYLON_WORKER {
+    return LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_READ_TMP |
+           LSM_GRANT_WRITE_TMP | LSM_GRANT_READ_OTHER;
+  }
+  if domain == LSM_DOMAIN_RESTRICTED_SERVICE {
+    return LSM_GRANT_READ_WORKSPACE | LSM_GRANT_EXEC_NIX_STORE |
+           LSM_GRANT_CONNECT_LOOPBACK | LSM_GRANT_READ_TMP | LSM_GRANT_READ_OTHER;
+  }
+  if domain == LSM_DOMAIN_UNTRUSTED_APP {
+    return LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_READ_TMP | LSM_GRANT_READ_OTHER;
+  }
+  return 0;
+}
+
+// Scan a 32-byte little-endian packed path window for secret path segments (/.ssh/ or /.env).
+// Returns LSM_PATH_SSH_KEY, LSM_PATH_DOTENV, or LSM_PATH_OTHER.
+oa_lsm_scan_secret_32 :: (
+  w0: u64,
+  w1: u64,
+  w2: u64,
+  w3: u64,
+  path_len: u32
+) -> u32 #export_c #effects(reads, traps) {
+  capped := ifx path_len > 32 then cast(u32) 32 else path_len; // mutant: equivalent — loop only inspects indices < 32 so path_len == 32 behaves identically
+  buf: [32] u8;
+  for i: 0..<8 {
+    sh := cast(u64) (i * 8);
+    buf[i] = cast,trunc(u8) (w0 >> sh);
+    buf[i + 8] = cast,trunc(u8) (w1 >> sh);
+    buf[i + 16] = cast,trunc(u8) (w2 >> sh);
+    buf[i + 24] = cast,trunc(u8) (w3 >> sh);
+  }
+  for pos: 0..<28 { // mutant: equivalent — at pos == 28, p + 5 == 33 > capped (<= 32) so neither branch executes
+    p := cast(u32) pos;
+    if p + 5 <= capped &&
+       buf[pos] == 0x2f && buf[pos + 1] == 0x2e &&
+       buf[pos + 2] == 0x65 && buf[pos + 3] == 0x6e && buf[pos + 4] == 0x76 {
+      return LSM_PATH_DOTENV;
+    }
+    if p + 6 <= capped &&
+       buf[pos] == 0x2f && buf[pos + 1] == 0x2e &&
+       buf[pos + 2] == 0x73 && buf[pos + 3] == 0x73 &&
+       buf[pos + 4] == 0x68 && buf[pos + 5] == 0x2f {
+      return LSM_PATH_SSH_KEY;
+    }
+  }
+  return LSM_PATH_OTHER;
+}
+
+// Classify the first 32 bytes of a canonical path in pure Coax --bpf bytecode.
+// Secret paths always take precedence over workspace/tmp prefixes (fail-closed).
+oa_lsm_classify_path_32 :: (
+  w0: u64,
+  w1: u64,
+  w2: u64,
+  w3: u64,
+  path_len: u32
+) -> u32 #export_c #effects(reads, traps) {
+  // 1. Protected signer vault prefixes (/var/lib/oa-signer, /tmp/oa-protected-signer*).
+  if path_len >= 18 && w0 == LSM_PAT_VAR_LIB_W0 && w1 == LSM_PAT_OA_SIGN_W1 && (w2 & 0xffff) == LSM_PAT_ER_W2 {
+    return LSM_PATH_SIGNER_VAULT;
+  }
+  if path_len >= 24 && w0 == LSM_PAT_TMP_OA_W0 && w1 == LSM_PAT_PROTECT_W1 && w2 == LSM_PAT_DSIGNER_W2 {
+    return LSM_PATH_SIGNER_VAULT;
+  }
+  // 2. /etc/shadow.
+  if path_len >= 11 && w0 == LSM_PAT_ETC_SHA_W0 && (w1 & 0xffffff) == LSM_PAT_DOW_W1 {
+    return LSM_PATH_ETC_SHADOW;
+  }
+  // 3. Embedded secret segments (/.env, /.ssh/) take precedence over /workspace and /tmp/.
+  sec := oa_lsm_scan_secret_32(w0, w1, w2, w3, path_len);
+  if sec != LSM_PATH_OTHER {
+    return sec;
+  }
+  // 4. Workspace prefixes (/workspace, /tmp/oa-workspace).
+  if path_len >= 10 && w0 == LSM_PAT_WORKSP_W0 && (w1 & 0xffff) == LSM_PAT_CE_W1 {
+    return LSM_PATH_WORKSPACE;
+  }
+  if path_len >= 17 && w0 == LSM_PAT_TMP_OA_W0 && w1 == LSM_PAT_TMP_WS_W1 && (w2 & 0xff) == LSM_PAT_E_W2 {
+    return LSM_PATH_WORKSPACE;
+  }
+  // 5. Immutable /nix/store/ prefix.
+  if path_len >= 11 && w0 == LSM_PAT_NIX_STO_W0 && (w1 & 0xffffff) == LSM_PAT_RE_SL_W1 {
+    return LSM_PATH_NIX_STORE;
+  }
+  // 6. Public /tmp/ prefix.
+  if path_len >= 5 && (w0 & 0xffffffffff) == LSM_PAT_TMP_SL_W0 {
+    return LSM_PATH_TMP_PUBLIC;
+  }
+  return LSM_PATH_OTHER;
+}
+
+// File-open admission decision (lsm/file_open).
+// Returns LSM_REASON_ALLOW (0) or a structured non-zero denial reason.
+oa_lsm_decide_open :: (
+  domain: u32,
+  path_class: u32,
+  uid: u32,
+  is_write: u32,
+  grant_mask: u32
+) -> u32 #export_c #effects(computes) {
+  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+    return LSM_REASON_UNKNOWN_DOMAIN;
+  }
+  // Hard custody boundaries: no grant bit can expose secrets to non-host domains.
+  if path_class == LSM_PATH_SIGNER_VAULT {
+    if domain == LSM_DOMAIN_HOST_SESSION && uid == 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_SIGNER_CUSTODY;
+  }
+  if path_class == LSM_PATH_ETC_SHADOW {
+    if domain == LSM_DOMAIN_HOST_SESSION && uid == 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_SHADOW_DENIED;
+  }
+  if path_class == LSM_PATH_SSH_KEY {
+    if domain == LSM_DOMAIN_HOST_SESSION {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_SSH_KEY_DENIED;
+  }
+  if path_class == LSM_PATH_DOTENV {
+    if domain == LSM_DOMAIN_HOST_SESSION {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_DOTENV_DENIED;
+  }
+  if domain == LSM_DOMAIN_HOST_SESSION {
+    return LSM_REASON_ALLOW;
+  }
+  if path_class == LSM_PATH_WORKSPACE {
+    if domain == LSM_DOMAIN_UNTRUSTED_APP {
+      return LSM_REASON_WORKSPACE_DENIED;
+    }
+    if is_write != 0 {
+      if domain != LSM_DOMAIN_PYLON_WORKER && (grant_mask & LSM_GRANT_WRITE_WORKSPACE) != 0 {
+        return LSM_REASON_ALLOW;
+      }
+      return LSM_REASON_WORKSPACE_DENIED;
+    }
+    if (grant_mask & LSM_GRANT_READ_WORKSPACE) != 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_WORKSPACE_DENIED;
+  }
+  if path_class == LSM_PATH_NIX_STORE {
+    if is_write == 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_POLICY_DENY;
+  }
+  if path_class == LSM_PATH_TMP_PUBLIC {
+    if is_write != 0 {
+      if (grant_mask & LSM_GRANT_WRITE_TMP) != 0 {
+        return LSM_REASON_ALLOW;
+      }
+      return LSM_REASON_GRANT_REQUIRED;
+    }
+    if (grant_mask & LSM_GRANT_READ_TMP) != 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_GRANT_REQUIRED;
+  }
+  if is_write == 0 && (grant_mask & LSM_GRANT_READ_OTHER) != 0 {
+    return LSM_REASON_ALLOW;
+  }
+  return LSM_REASON_GRANT_REQUIRED;
+}
+
+// Program execution admission decision (lsm/bprm_check_security).
+oa_lsm_decide_exec :: (
+  domain: u32,
+  path_class: u32,
+  uid: u32,
+  grant_mask: u32
+) -> u32 #export_c #effects(computes) {
+  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+    return LSM_REASON_UNKNOWN_DOMAIN;
+  }
+  if path_class == LSM_PATH_SIGNER_VAULT || path_class == LSM_PATH_SSH_KEY ||
+     path_class == LSM_PATH_DOTENV || path_class == LSM_PATH_ETC_SHADOW {
+    return LSM_REASON_EXEC_DENIED;
+  }
+  if domain == LSM_DOMAIN_HOST_SESSION {
+    if path_class == LSM_PATH_TMP_PUBLIC && uid != 0 {
+      return LSM_REASON_EXEC_DENIED;
+    }
+    return LSM_REASON_ALLOW;
+  }
+  if path_class == LSM_PATH_NIX_STORE {
+    if (grant_mask & LSM_GRANT_EXEC_NIX_STORE) != 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_EXEC_DENIED;
+  }
+  if path_class == LSM_PATH_WORKSPACE {
+    if domain == LSM_DOMAIN_AGENT_HELPER && (grant_mask & LSM_GRANT_EXEC_WORKSPACE) != 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_EXEC_DENIED;
+  }
+  return LSM_REASON_EXEC_DENIED;
+}
+
+// Socket connect admission decision (lsm/socket_connect).
+oa_lsm_decide_connect :: (
+  domain: u32,
+  is_loopback: u32,
+  port: u32,
+  grant_mask: u32
+) -> u32 #export_c #effects(computes) {
+  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+    return LSM_REASON_UNKNOWN_DOMAIN;
+  }
+  if port == 0 || port > 65535 {
+    return LSM_REASON_SOCKET_DENIED;
+  }
+  if domain == LSM_DOMAIN_HOST_SESSION {
+    return LSM_REASON_ALLOW;
+  }
+  if domain == LSM_DOMAIN_UNTRUSTED_APP {
+    return LSM_REASON_SOCKET_DENIED;
+  }
+  if is_loopback != 0 {
+    if (grant_mask & LSM_GRANT_CONNECT_LOOPBACK) != 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_SOCKET_DENIED;
+  }
+  if (grant_mask & LSM_GRANT_CONNECT_EXTERNAL) != 0 {
+    return LSM_REASON_ALLOW;
+  }
+  return LSM_REASON_SOCKET_DENIED;
+}
+
+// Unified 5-argument LSM policy dispatcher returning structured denial reason.
+// For FILE_OPEN: arg3 = (is_write << 31) | (uid & 0x7fffffff).
+// For BPRM_EXEC: arg3 = uid.
+// For SOCKET_CONNECT: arg3 = (is_loopback << 16) | (port & 0xffff).
+oa_lsm_admit_reason :: (
+  domain: u32,
+  op: u32,
+  path_class: u32,
+  arg3: u32,
+  grant_mask: u32
+) -> u32 #export_c #effects(traps) {
+  if op == LSM_OP_FILE_OPEN {
+    is_write := arg3 >> 31;
+    uid := arg3 & 0x7fffffff;
+    return oa_lsm_decide_open(domain, path_class, uid, is_write, grant_mask);
+  }
+  if op == LSM_OP_BPRM_EXEC {
+    return oa_lsm_decide_exec(domain, path_class, arg3, grant_mask);
+  }
+  if op == LSM_OP_SOCKET_CONNECT {
+    is_loopback := arg3 >> 16;
+    port := arg3 & 0xffff;
+    return oa_lsm_decide_connect(domain, is_loopback, port, grant_mask);
+  }
+  return LSM_REASON_UNKNOWN_OP;
+}
+
+#test "reason_to_rc and baseline default grants per domain" {
+  #assert oa_lsm_reason_to_rc(LSM_REASON_ALLOW) == 0;
+  #assert oa_lsm_reason_to_rc(LSM_REASON_SIGNER_CUSTODY) == -1;
+  #assert oa_lsm_reason_to_rc(LSM_REASON_UNKNOWN_DOMAIN) == -1;
+
+  g_host := oa_lsm_default_grants(LSM_DOMAIN_HOST_SESSION);
+  g_agent := oa_lsm_default_grants(LSM_DOMAIN_AGENT_HELPER);
+  g_pylon := oa_lsm_default_grants(LSM_DOMAIN_PYLON_WORKER);
+  g_svc := oa_lsm_default_grants(LSM_DOMAIN_RESTRICTED_SERVICE);
+  g_app := oa_lsm_default_grants(LSM_DOMAIN_UNTRUSTED_APP);
+  #assert g_host == 511;
+  #assert g_agent == 479;
+  #assert g_pylon == 452;
+  #assert g_svc == 341;
+  #assert g_app == 324;
+  #assert oa_lsm_default_grants(5) == 0;
+}
+
+#test "pure Coax --bpf path classifier covers secrets, workspace, nix store, and tmp" {
+  // /var/lib/oa-signer (len 18) and off-by-one len 17.
+  #assert oa_lsm_classify_path_32(LSM_PAT_VAR_LIB_W0, LSM_PAT_OA_SIGN_W1, LSM_PAT_ER_W2, 0, 18) == LSM_PATH_SIGNER_VAULT;
+  #assert oa_lsm_classify_path_32(LSM_PAT_VAR_LIB_W0, LSM_PAT_OA_SIGN_W1, LSM_PAT_ER_W2, 0, 17) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_VAR_LIB_W0, LSM_PAT_OA_SIGN_W1, LSM_PAT_ER_W2 + 1, 0, 18) == LSM_PATH_OTHER;
+
+  // /tmp/oa-protected-signer-key (len 28, prefix 24) and len 23 fallback to /tmp/.
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_PROTECT_W1, LSM_PAT_DSIGNER_W2, 0x79656b2d, 28) == LSM_PATH_SIGNER_VAULT;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_PROTECT_W1, LSM_PAT_DSIGNER_W2, 0, 24) == LSM_PATH_SIGNER_VAULT;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_PROTECT_W1, LSM_PAT_DSIGNER_W2, 0, 23) == LSM_PATH_TMP_PUBLIC;
+
+  // /etc/shadow (len 11) and len 10 / mismatch.
+  #assert oa_lsm_classify_path_32(LSM_PAT_ETC_SHA_W0, LSM_PAT_DOW_W1, 0, 0, 11) == LSM_PATH_ETC_SHADOW;
+  #assert oa_lsm_classify_path_32(LSM_PAT_ETC_SHA_W0, LSM_PAT_DOW_W1, 0, 0, 10) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_ETC_SHA_W0, LSM_PAT_DOW_W1 + 1, 0, 0, 11) == LSM_PATH_OTHER;
+
+  // /tmp/oa-workspace/.env (secret precedence over workspace!) -> "/tmp/oa-" "workspac" "e/.env\0\0"
+  // "e/.env" = 0x65, 0x2f, 0x2e, 0x65, 0x6e, 0x76 -> 0x0000766e652e2f65
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_TMP_WS_W1, 0x766e652e2f65, 0, 22) == LSM_PATH_DOTENV;
+  // Same prefix without /.env -> /tmp/oa-workspace/a -> LSM_PATH_WORKSPACE
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_TMP_WS_W1, 0x612f65, 0, 19) == LSM_PATH_WORKSPACE;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_TMP_WS_W1, LSM_PAT_E_W2, 0, 17) == LSM_PATH_WORKSPACE;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_TMP_WS_W1, LSM_PAT_E_W2, 0, 16) == LSM_PATH_TMP_PUBLIC;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_OA_W0, LSM_PAT_TMP_WS_W1, 0x66, 0, 17) == LSM_PATH_TMP_PUBLIC;
+
+  // /workspace (len 10) vs len 9 vs mismatch.
+  #assert oa_lsm_classify_path_32(LSM_PAT_WORKSP_W0, LSM_PAT_CE_W1, 0, 0, 10) == LSM_PATH_WORKSPACE;
+  #assert oa_lsm_classify_path_32(LSM_PAT_WORKSP_W0, LSM_PAT_CE_W1, 0, 0, 9) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_WORKSP_W0, LSM_PAT_CE_W1 + 1, 0, 0, 10) == LSM_PATH_OTHER;
+
+  // /nix/store/ (len 11) vs len 10 vs mismatch.
+  #assert oa_lsm_classify_path_32(LSM_PAT_NIX_STO_W0, LSM_PAT_RE_SL_W1, 0, 0, 11) == LSM_PATH_NIX_STORE;
+  #assert oa_lsm_classify_path_32(LSM_PAT_NIX_STO_W0, LSM_PAT_RE_SL_W1, 0, 0, 10) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_NIX_STO_W0, LSM_PAT_RE_SL_W1 + 1, 0, 0, 11) == LSM_PATH_OTHER;
+
+  // /tmp/ (len 5) vs len 4 vs mismatch.
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_SL_W0, 0, 0, 0, 5) == LSM_PATH_TMP_PUBLIC;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_SL_W0, 0, 0, 0, 4) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_TMP_SL_W0 + 1, 0, 0, 0, 5) == LSM_PATH_OTHER;
+}
+
+#test "secret segment scanner exercises all 4 words, exact bounds, and every byte position" {
+  // "/.env" in w0 (0x766e652e2f), len 5 vs len 4, and single-byte mutations at each of 5 bytes.
+  #assert oa_lsm_scan_secret_32(0x766e652e2f, 0, 0, 0, 5) == LSM_PATH_DOTENV;
+  #assert oa_lsm_scan_secret_32(0x766e652e2f, 0, 0, 0, 4) == LSM_PATH_OTHER;
+  #assert oa_lsm_scan_secret_32(0x766e652e78, 0, 0, 0, 5) == LSM_PATH_OTHER; // x.env
+  #assert oa_lsm_scan_secret_32(0x766e65782f, 0, 0, 0, 5) == LSM_PATH_OTHER; // /xenv
+  #assert oa_lsm_scan_secret_32(0x766e782e2f, 0, 0, 0, 5) == LSM_PATH_OTHER; // /.xnv
+  #assert oa_lsm_scan_secret_32(0x7678652e2f, 0, 0, 0, 5) == LSM_PATH_OTHER; // /.exv
+  #assert oa_lsm_scan_secret_32(0x786e652e2f, 0, 0, 0, 5) == LSM_PATH_OTHER; // /.enx
+
+  // "/.ssh/" in w0 (0x2f6873732e2f), len 6 vs len 5, and single-byte mutations at each of 6 bytes.
+  #assert oa_lsm_scan_secret_32(0x2f6873732e2f, 0, 0, 0, 6) == LSM_PATH_SSH_KEY;
+  #assert oa_lsm_scan_secret_32(0x2f6873732e2f, 0, 0, 0, 5) == LSM_PATH_OTHER;
+  #assert oa_lsm_scan_secret_32(0x2f6873732e78, 0, 0, 0, 6) == LSM_PATH_OTHER; // x.ssh/
+  #assert oa_lsm_scan_secret_32(0x2f687373782f, 0, 0, 0, 6) == LSM_PATH_OTHER; // /xssh/
+  #assert oa_lsm_scan_secret_32(0x2f6873782e2f, 0, 0, 0, 6) == LSM_PATH_OTHER; // /.xsh/
+  #assert oa_lsm_scan_secret_32(0x2f6878732e2f, 0, 0, 0, 6) == LSM_PATH_OTHER; // /.sxh/
+  #assert oa_lsm_scan_secret_32(0x2f7873732e2f, 0, 0, 0, 6) == LSM_PATH_OTHER; // /.ssx/
+  #assert oa_lsm_scan_secret_32(0x786873732e2f, 0, 0, 0, 6) == LSM_PATH_OTHER; // /.sshx
+
+  // Matches inside w1, w2, and w3 (including final valid index 27 for /.env and 26 for /.ssh/ with len > 32).
+  #assert oa_lsm_scan_secret_32(0, 0x766e652e2f, 0, 0, 13) == LSM_PATH_DOTENV;
+  #assert oa_lsm_scan_secret_32(0, 0, 0x2f6873732e2f, 0, 22) == LSM_PATH_SSH_KEY;
+  // "/.env" at offset 27..31 inside w3 (shifted left by 24 bits: 0x766e652e2f << 24 = 0x766e652e2f000000).
+  #assert oa_lsm_scan_secret_32(0, 0, 0, 0x766e652e2f000000, 40) == LSM_PATH_DOTENV;
+  #assert oa_lsm_scan_secret_32(0, 0, 0, 0x766e652e2f000000, 31) == LSM_PATH_OTHER;
+  // "/.ssh/" at offset 26..31 inside w3 (shifted left by 16 bits: 0x2f6873732e2f << 16 = 0x2f6873732e2f0000).
+  #assert oa_lsm_scan_secret_32(0, 0, 0, 0x2f6873732e2f0000, 32) == LSM_PATH_SSH_KEY;
+  #assert oa_lsm_scan_secret_32(0, 0, 0, 0x2f6873732e2f0000, 31) == LSM_PATH_OTHER;
+}
+
+#test "file_open admission enforces domain boundaries and custody invariants" {
+  all_grants: u32 = 511;
+  // Unknown domain fails closed.
+  #assert oa_lsm_decide_open(5, LSM_PATH_WORKSPACE, 0, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+
+  // Signer vault and /etc/shadow: ONLY host_session root (uid == 0).
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SIGNER_VAULT, 0, 0, all_grants) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SIGNER_VAULT, 1000, 0, all_grants) == LSM_REASON_SIGNER_CUSTODY;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_SIGNER_VAULT, 0, 0, all_grants) == LSM_REASON_SIGNER_CUSTODY;
+
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_ETC_SHADOW, 0, 0, all_grants) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_ETC_SHADOW, 1000, 0, all_grants) == LSM_REASON_SHADOW_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_ETC_SHADOW, 0, 0, all_grants) == LSM_REASON_SHADOW_DENIED;
+
+  // .ssh and .env: host_session only, never any other domain even with uid 0 & all_grants.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SSH_KEY, 1000, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_SSH_KEY, 0, 0, all_grants) == LSM_REASON_SSH_KEY_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_DOTENV, 1000, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_DOTENV, 0, 0, all_grants) == LSM_REASON_DOTENV_DENIED;
+
+  // Host session non-secret open.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_OTHER, 1000, 1, 0) == LSM_REASON_ALLOW;
+
+  // Workspace rules.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_UNTRUSTED_APP, LSM_PATH_WORKSPACE, 1000, 0, all_grants) == LSM_REASON_WORKSPACE_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, 0, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, 0, 0) == LSM_REASON_WORKSPACE_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, 1, LSM_GRANT_WRITE_WORKSPACE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, 1, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_WORKSPACE_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_PYLON_WORKER, LSM_PATH_WORKSPACE, 1000, 1, all_grants) == LSM_REASON_WORKSPACE_DENIED;
+
+  // /nix/store read-only enforcement.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_UNTRUSTED_APP, LSM_PATH_NIX_STORE, 1000, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_NIX_STORE, 1000, 1, all_grants) == LSM_REASON_POLICY_DENY;
+
+  // /tmp public read/write grant checks (pass unrelated bit 1 on deny cases to verify exact grant bit).
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, 0, LSM_GRANT_READ_TMP) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, 0, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_GRANT_REQUIRED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, 1, LSM_GRANT_WRITE_TMP) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, 1, LSM_GRANT_READ_TMP | LSM_GRANT_READ_WORKSPACE) == LSM_REASON_GRANT_REQUIRED;
+
+  // Other paths: read-only with grant, never write.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_OTHER, 1000, 0, LSM_GRANT_READ_OTHER) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_OTHER, 1000, 0, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_GRANT_REQUIRED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_OTHER, 1000, 1, all_grants) == LSM_REASON_GRANT_REQUIRED;
+}
+
+#test "bprm_exec, socket_connect, and unified admit_reason dispatch" {
+  all_grants: u32 = 511;
+
+  // bprm_exec.
+  #assert oa_lsm_decide_exec(5, LSM_PATH_NIX_STORE, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SIGNER_VAULT, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SSH_KEY, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_DOTENV, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_ETC_SHADOW, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_TMP_PUBLIC, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_TMP_PUBLIC, 1000, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_NIX_STORE, 1000, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_EXEC_NIX_STORE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_UNTRUSTED_APP, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_EXEC_NIX_STORE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, LSM_GRANT_EXEC_WORKSPACE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_WORKSPACE, 1000, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_PYLON_WORKER, LSM_PATH_WORKSPACE, 1000, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, all_grants) == LSM_REASON_EXEC_DENIED;
+
+  // socket_connect.
+  #assert oa_lsm_decide_connect(5, 1, 443, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 1, 0, all_grants) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 1, 65536, all_grants) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 0, 65535, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_UNTRUSTED_APP, 1, 80, all_grants) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_AGENT_HELPER, 1, 18420, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_AGENT_HELPER, 1, 18420, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_AGENT_HELPER, 0, 443, LSM_GRANT_CONNECT_EXTERNAL) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_AGENT_HELPER, 0, 443, LSM_GRANT_CONNECT_LOOPBACK | LSM_GRANT_READ_WORKSPACE) == LSM_REASON_SOCKET_DENIED;
+
+  // Unified admit_reason dispatcher across all 3 ops + unknown op.
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_FILE_OPEN, LSM_PATH_WORKSPACE, 1000, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_FILE_OPEN, LSM_PATH_WORKSPACE, (1 << 31) | 1000, LSM_GRANT_READ_WORKSPACE) == LSM_REASON_WORKSPACE_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_FILE_OPEN, LSM_PATH_SIGNER_VAULT, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_FILE_OPEN, LSM_PATH_SIGNER_VAULT, 1000, 0) == LSM_REASON_SIGNER_CUSTODY;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_BPRM_EXEC, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_EXEC_NIX_STORE) == LSM_REASON_ALLOW;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_SOCKET_CONNECT, LSM_PATH_OTHER, (1 << 16) | 8080, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_ALLOW;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_SOCKET_CONNECT, LSM_PATH_OTHER, 443, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, 0, LSM_PATH_OTHER, 0, all_grants) == LSM_REASON_UNKNOWN_OP;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, 4, LSM_PATH_OTHER, 0, all_grants) == LSM_REASON_UNKNOWN_OP;
+}
+
+#forall "no non-host domain can ever open secret custody paths regardless of uid or grants" dom: 1..<5, pcls: 1..<5, is_w: 0..<2 {
+  reason := oa_lsm_decide_open(cast(u32) dom, cast(u32) pcls, 0, cast(u32) is_w, 511);
+  #assert reason != LSM_REASON_ALLOW && oa_lsm_reason_to_rc(reason) == -1;
+}
+
+#forall "untrusted_app never connects to any port with any grants" lb: 0..<2, port: 1..<5 {
+  reason := oa_lsm_decide_connect(LSM_DOMAIN_UNTRUSTED_APP, cast(u32) lb, cast(u32) port, 511);
+  #assert reason == LSM_REASON_SOCKET_DENIED && oa_lsm_reason_to_rc(reason) == -1;
+}

@@ -1,0 +1,145 @@
+// OpenAgents OS: Coax policy-to-map generator wiring `core/host/host.coax` into
+// `oa-lsm` BPF domain grant maps (`openagents.os.bpf-lsm-policy.v1`).
+// Validates HostSpec via `#authority` host-policy before emitting deterministic
+// per-domain grant entries consumed by `oa-bpf-loader`.
+#load "@os/host/host.coax";
+#load "@os/policy/lsm-policy.coax";
+
+LSM_POLICY_SCHEMA_V1 :: "openagents.os.bpf-lsm-policy.v1";
+
+DomainGrantEntry :: struct {
+  domain: u32;
+  grant_mask: u32;
+}
+
+LsmPolicyTable :: struct {
+  ok: bool;
+  verdict: HostVerdict;
+  entries: [5] DomainGrantEntry;
+}
+
+// Derive per-domain BPF LSM grant bitmasks from a validated HostSpec.
+// Fails closed (ok = false, zero grants) if HostSpec violates `#authority` host-policy.
+lsm_policy_from_host :: (spec: HostSpec) -> LsmPolicyTable #effects(reads, writes, traps) {
+  v := host_validate(spec);
+  if v != HostVerdict.admit {
+    return LsmPolicyTable.{ ok = false, verdict = v };
+  }
+
+  tbl := LsmPolicyTable.{ ok = true, verdict = HostVerdict.admit };
+  for dom: 0..<5 {
+    d := cast(u32) dom;
+    grants := oa_lsm_default_grants(d);
+    // When Pylon is disabled in host.coax, strip tmp write from pylon_worker (strictest idle mode).
+    if d == LSM_DOMAIN_PYLON_WORKER && !spec.power.pylon_enabled {
+      grants = grants & (cast(u32) LSM_GRANT_WRITE_TMP ^ 0xffffffff);
+    }
+    // On build-host profile, keep restricted_service loopback-only (never external).
+    if d == LSM_DOMAIN_RESTRICTED_SERVICE && spec.profile == HOST_PROFILE_BUILD_HOST {
+      grants = grants & (cast(u32) LSM_GRANT_CONNECT_EXTERNAL ^ 0xffffffff);
+    }
+    tbl.entries[dom] = DomainGrantEntry.{ domain = d, grant_mask = grants };
+  }
+  return tbl;
+}
+
+lsm_domain_name :: (domain: u32) -> string #effects(computes) {
+  if domain == LSM_DOMAIN_HOST_SESSION { return "host_session"; }
+  if domain == LSM_DOMAIN_AGENT_HELPER { return "agent_helper"; }
+  if domain == LSM_DOMAIN_PYLON_WORKER { return "pylon_worker"; }
+  if domain == LSM_DOMAIN_RESTRICTED_SERVICE { return "restricted_service"; }
+  if domain == LSM_DOMAIN_UNTRUSTED_APP { return "untrusted_app"; }
+  return "unknown";
+}
+
+// Emit canonical line-oriented key-value map entries for oa-bpf-loader:
+//   schema openagents.os.bpf-lsm-policy.v1
+//   profile <build-host|workstation>
+//   domain <id> <name> <grant_mask>
+lsm_emit_policy_table :: (spec: HostSpec) {
+  tbl := lsm_policy_from_host(spec);
+  #assert tbl.ok;
+  print("schema %\n", LSM_POLICY_SCHEMA_V1);
+  print("profile %\n", host_profile_name(spec.profile));
+  for i: 0..<5 {
+    e := tbl.entries[i];
+    print("domain % % %\n", e.domain, lsm_domain_name(e.domain), e.grant_mask);
+  }
+}
+
+default_workstation_spec :: () -> HostSpec #effects(reads, writes, traps) {
+  spec := HostSpec.{
+    hostname = "oa-workstation",
+    profile = HOST_PROFILE_WORKSTATION,
+    primary_user = "pilot",
+    state_version = "26.05",
+    screen_count = 1,
+    power = PowerSpec.{
+      cpu_rapl_watts = 125,
+      cpu_max_perf_pct = 88,
+      gpu_serving_pct = 70,
+      pylon_enabled = false,
+      pylon_idle_s = 600,
+      pylon_rest_s = 300
+    },
+    isolation = IsolationSpec.{
+      disk_floor_gb = 40,
+      vm_ram_gb = 4,
+      vm_cpus = 2,
+      max_vms = 16,
+      tasks_max = 8192,
+      memory_max_gb = 64,
+      vsock_rpc_port = 10420,
+      vsock_egress_port = 10421
+    },
+    security = SecuritySpec.{
+      wheel_needs_password = true,
+      git_safe_wildcard = false,
+      control_port = 18420,
+      unprivileged_userns_clone = false,
+      dmesg_console_off = true,
+      allowed_tcp_port_count = 1
+    },
+    updates = UpdateSpec.{
+      channel = "stable",
+      boot_tries = 3,
+      auto_reboot = false,
+      dual_boot_specialisation = true
+    }
+  };
+  spec.screens[0] = ScreenSpec.{
+    name = "DP-1", width = 3840, height = 2160, refresh_hz = 60,
+    rotation = 0, x = 0, y = 0, primary = true
+  };
+  spec.security.allowed_tcp_ports[0] = 22;
+  return spec;
+}
+
+main :: () {
+  spec := default_workstation_spec();
+  lsm_emit_policy_table(spec);
+}
+
+#test "gen_lsm_policy derives exact domain grants from valid host.coax specs and fails closed on invalid specs" {
+  ws := default_workstation_spec();
+  tbl := lsm_policy_from_host(ws);
+  #assert tbl.ok && tbl.verdict == HostVerdict.admit;
+  #assert tbl.entries[0].domain == LSM_DOMAIN_HOST_SESSION && tbl.entries[0].grant_mask == 511;
+  #assert tbl.entries[1].domain == LSM_DOMAIN_AGENT_HELPER && tbl.entries[1].grant_mask == 479;
+  // pylon_enabled == false strips LSM_GRANT_WRITE_TMP (128): 452 - 128 = 324.
+  #assert tbl.entries[2].domain == LSM_DOMAIN_PYLON_WORKER && tbl.entries[2].grant_mask == 324;
+  #assert tbl.entries[3].domain == LSM_DOMAIN_RESTRICTED_SERVICE && tbl.entries[3].grant_mask == 341;
+  #assert tbl.entries[4].domain == LSM_DOMAIN_UNTRUSTED_APP && tbl.entries[4].grant_mask == 324;
+
+  // Enabling pylon restores LSM_GRANT_WRITE_TMP for pylon_worker.
+  ws.power.pylon_enabled = true;
+  tbl_pylon := lsm_policy_from_host(ws);
+  #assert tbl_pylon.ok && tbl_pylon.entries[2].grant_mask == 452;
+
+  // Invalid host.coax spec (wheel_needs_password = false) fails closed with 0 grants.
+  bad := default_workstation_spec();
+  bad.security.wheel_needs_password = false;
+  tbl_bad := lsm_policy_from_host(bad);
+  #assert !tbl_bad.ok && tbl_bad.verdict == HostVerdict.insecure_wheel_nopass;
+  #assert tbl_bad.entries[0].grant_mask == 0 && tbl_bad.entries[1].grant_mask == 0;
+}

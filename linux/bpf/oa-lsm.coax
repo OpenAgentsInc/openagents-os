@@ -1,0 +1,57 @@
+// OpenAgents OS: Coax --bpf LSM trust-domain enforcement hooks.
+// Loads the mutation-tested `#authority` LSM policy (`core/policy/lsm-policy.coax`),
+// binds Linux BPF helpers, and compiles via `coax c --bpf` + Clang `-target bpf`
+// into zero-undefined-symbol ELF64 BPF bytecode.
+#load "@os/policy/lsm-policy.coax";
+#bpf_license "GPL";
+
+bpf_ktime_get_ns :: () -> u64 #foreign #bpf_helper(5) #effects(foreign, reads);
+bpf_get_current_pid_tgid :: () -> u64 #foreign #bpf_helper(14) #effects(foreign, reads);
+bpf_get_current_uid_gid :: () -> u64 #foreign #bpf_helper(15) #effects(foreign, reads);
+
+// File-open LSM hook: returns 0 (allow) or -1 (-EPERM) via #authority lsm-policy.coax.
+oa_lsm_file_open :: (
+  domain: u32,
+  path_class: u32,
+  is_write: u32,
+  grant_mask: u32
+) -> s32
+  #bpf_sec("lsm/file_open")
+  #effects(reads, traps)
+{
+  ug := bpf_get_current_uid_gid();
+  uid := cast,trunc(u32) ug;
+  reason := oa_lsm_decide_open(domain, path_class, uid, is_write, grant_mask);
+  return oa_lsm_reason_to_rc(reason);
+}
+
+// Program-execution LSM hook: enforces domain exec allowlists and blocks secret/tmp execution.
+oa_lsm_bprm_check :: (
+  domain: u32,
+  path_class: u32,
+  grant_mask: u32
+) -> s32
+  #bpf_sec("lsm/bprm_check_security")
+  #effects(reads, traps)
+{
+  ug := bpf_get_current_uid_gid();
+  uid := cast,trunc(u32) ug;
+  reason := oa_lsm_decide_exec(domain, path_class, uid, grant_mask);
+  return oa_lsm_reason_to_rc(reason);
+}
+
+// Socket-connect LSM hook: blocks untrusted_app and ungranted external connections.
+oa_lsm_socket_connect :: (
+  domain: u32,
+  is_loopback: u32,
+  port: u32,
+  grant_mask: u32
+) -> s32
+  #bpf_sec("lsm/socket_connect")
+  #effects(reads, traps)
+{
+  _ = bpf_ktime_get_ns();
+  _ = bpf_get_current_pid_tgid();
+  reason := oa_lsm_decide_connect(domain, is_loopback, port, grant_mask);
+  return oa_lsm_reason_to_rc(reason);
+}

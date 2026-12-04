@@ -1,0 +1,417 @@
+// OpenAgents OS: sched_ext 4-tier priority & 16.6 ms frame-deadline policy (#authority).
+// Compiles cleanly under `coax c --bpf` (zero float, bounded loops, <= 512 B stack,
+// fail-closed arithmetic/bounds) and drives `linux/bpf/oa-sched-ext.coax` and
+// `oa_sched_ext.bpf.o` on Linux 6.18+.
+#authority;
+
+SCX_CLASS_COMPOSITOR :: 0;
+SCX_CLASS_INTERACTIVE :: 1;
+SCX_CLASS_INFERENCE :: 2;
+SCX_CLASS_BACKGROUND :: 3;
+SCX_NUM_CLASSES :: 4;
+
+SCX_DSQ_NONE :: 0;
+SCX_DSQ_COMPOSITOR :: 0x100;
+SCX_DSQ_INTERACTIVE :: 0x101;
+SCX_DSQ_INFERENCE :: 0x102;
+SCX_DSQ_BACKGROUND :: 0x103;
+
+SCX_FRAME_DEADLINE_NS :: 16_600_000;
+SCX_FRAME_WARN_NS :: 12_000_000;
+
+SCX_SLICE_COMPOSITOR_NS :: 4_000_000;
+SCX_SLICE_INTERACTIVE_NS :: 3_000_000;
+SCX_SLICE_INFERENCE_NS :: 8_000_000;
+SCX_SLICE_INFERENCE_YIELD_NS :: 2_000_000;
+SCX_SLICE_BACKGROUND_NS :: 2_000_000;
+SCX_SLICE_BACKGROUND_THROTTLED_NS :: 500_000;
+
+SCX_MIN_SLICE_NS :: 250_000;
+SCX_MAX_SLICE_NS :: 20_000_000;
+
+SCX_VTIME_BIAS_COMPOSITOR :: 0;
+SCX_VTIME_BIAS_INTERACTIVE :: 4_000_000;
+SCX_VTIME_BIAS_INFERENCE :: 12_000_000;
+SCX_VTIME_BIAS_BACKGROUND :: 40_000_000;
+SCX_MAX_VTIME_LAG_NS :: 20_000_000;
+SCX_VTIME_SAFE_CEILING :: 0x7fff_ffff_ffff_ffff;
+
+SCX_DEADLINE_INTERACTIVE_NS :: 25_000_000;
+SCX_DEADLINE_INFERENCE_NS :: 50_000_000;
+SCX_DEADLINE_BACKGROUND_NS :: 200_000_000;
+SCX_DEADLINE_MAX_NS :: 0x7fff_ffff_ffff_ffff;
+
+SCX_BG_STARVE_LIMIT :: 64;
+
+SCX_SELECT_DIRECT_LOCAL :: 1;
+SCX_SELECT_QUEUE_PREEMPT :: 2;
+SCX_SELECT_QUEUE_NORMAL :: 3;
+
+SCX_FALLBACK_CLEAN :: 0;
+SCX_FALLBACK_FAULT_TO_EEVDF :: 1;
+
+// Normalize arbitrary class tag into [0..=3]; invalid tags fail safely to background.
+oa_scx_normalize_class :: (raw_class: u32) -> u32 #export_c #effects(computes) {
+  if raw_class <= SCX_CLASS_BACKGROUND { // mutant: equivalent — when raw_class == SCX_CLASS_BACKGROUND both branches return SCX_CLASS_BACKGROUND
+    return raw_class;
+  }
+  return SCX_CLASS_BACKGROUND;
+}
+
+// Map a normalized priority class to its dedicated non-builtin sched_ext DSQ ID.
+oa_scx_class_to_dsq :: (task_class: u32) -> u64 #export_c #effects(traps) {
+  cls := oa_scx_normalize_class(task_class);
+  return SCX_DSQ_COMPOSITOR + cast(u64) cls;
+}
+
+// Clamp an arbitrary slice duration (ns) into [SCX_MIN_SLICE_NS, SCX_MAX_SLICE_NS].
+oa_scx_clamp_slice_ns :: (slice_ns: u64) -> u64 #export_c #effects(computes) {
+  if slice_ns < SCX_MIN_SLICE_NS { // mutant: equivalent — at slice_ns == SCX_MIN_SLICE_NS both branches return SCX_MIN_SLICE_NS
+    return SCX_MIN_SLICE_NS;
+  }
+  if slice_ns > SCX_MAX_SLICE_NS { // mutant: equivalent — at slice_ns == SCX_MAX_SLICE_NS both branches return SCX_MAX_SLICE_NS
+    return SCX_MAX_SLICE_NS;
+  }
+  return slice_ns;
+}
+
+// Compute the runtime time slice (ns) for a task given live higher-tier pressure.
+// Background compiles are throttled to 0.5 ms whenever compositor or interactive work
+// is queued, and inference yields down to 2.0 ms when compositor frames are queued.
+oa_scx_compute_slice_ns :: (
+  task_class: u32,
+  comp_queued: u32,
+  inter_queued: u32
+) -> u64 #export_c #effects(computes) {
+  cls := oa_scx_normalize_class(task_class);
+  if cls == SCX_CLASS_COMPOSITOR {
+    return SCX_SLICE_COMPOSITOR_NS;
+  }
+  if cls == SCX_CLASS_INTERACTIVE {
+    return SCX_SLICE_INTERACTIVE_NS;
+  }
+  if cls == SCX_CLASS_INFERENCE {
+    if comp_queued > 0 {
+      return SCX_SLICE_INFERENCE_YIELD_NS;
+    }
+    return SCX_SLICE_INFERENCE_NS;
+  }
+  if comp_queued > 0 || inter_queued > 0 {
+    return SCX_SLICE_BACKGROUND_THROTTLED_NS;
+  }
+  return SCX_SLICE_BACKGROUND_NS;
+}
+
+// Compute bounded virtual time (vtime) for vtime-ordered DSQ insertion.
+// Clamps sleeping credit to SCX_MAX_VTIME_LAG_NS and scales charged runtime by tier.
+oa_scx_compute_vtime_ns :: (
+  task_class: u32,
+  now_ns: u64,
+  prev_vtime_ns: u64,
+  exec_ns: u64
+) -> u64 #export_c #effects(traps) {
+  cls := oa_scx_normalize_class(task_class);
+  safe_now := ifx now_ns > SCX_VTIME_SAFE_CEILING then SCX_VTIME_SAFE_CEILING else now_ns; // mutant: equivalent — at now_ns == SCX_VTIME_SAFE_CEILING both branches equal SCX_VTIME_SAFE_CEILING
+  floor_ns: u64 = 0;
+  if safe_now > SCX_MAX_VTIME_LAG_NS { // mutant: equivalent — at safe_now == SCX_MAX_VTIME_LAG_NS difference is 0 == initial floor_ns
+    floor_ns = safe_now - SCX_MAX_VTIME_LAG_NS;
+  }
+  base := prev_vtime_ns;
+  if base < floor_ns { // mutant: equivalent — at base == floor_ns assignment is a no-op
+    base = floor_ns;
+  }
+  if base > SCX_VTIME_SAFE_CEILING {
+    base = safe_now;
+  }
+  capped_exec := ifx exec_ns > SCX_MAX_SLICE_NS then SCX_MAX_SLICE_NS else exec_ns; // mutant: equivalent — at exec_ns == SCX_MAX_SLICE_NS both branches equal SCX_MAX_SLICE_NS
+
+  mult: u64 = 8;
+  bias: u64 = SCX_VTIME_BIAS_BACKGROUND;
+  if cls == SCX_CLASS_COMPOSITOR {
+    mult = 1;
+    bias = SCX_VTIME_BIAS_COMPOSITOR;
+  } else if cls == SCX_CLASS_INTERACTIVE {
+    mult = 2;
+    bias = SCX_VTIME_BIAS_INTERACTIVE;
+  } else if cls == SCX_CLASS_INFERENCE {
+    mult = 4;
+    bias = SCX_VTIME_BIAS_INFERENCE;
+  }
+  return base + capped_exec * mult + bias;
+}
+
+// Compute the saturating completion deadline (ns) from task wakeup timestamp.
+// Compositor tasks receive the strict 16.6 ms (60 Hz) frame deadline.
+oa_scx_compute_deadline_ns :: (task_class: u32, wake_ns: u64) -> u64 #export_c #effects(traps) {
+  cls := oa_scx_normalize_class(task_class);
+  budget: u64 = SCX_DEADLINE_BACKGROUND_NS;
+  if cls == SCX_CLASS_COMPOSITOR {
+    budget = SCX_FRAME_DEADLINE_NS;
+  } else if cls == SCX_CLASS_INTERACTIVE {
+    budget = SCX_DEADLINE_INTERACTIVE_NS;
+  } else if cls == SCX_CLASS_INFERENCE {
+    budget = SCX_DEADLINE_INFERENCE_NS;
+  }
+  if wake_ns > SCX_DEADLINE_MAX_NS - budget { // mutant: equivalent — at wake_ns == SCX_DEADLINE_MAX_NS - budget wake_ns + budget == SCX_DEADLINE_MAX_NS
+    return SCX_DEADLINE_MAX_NS;
+  }
+  return wake_ns + budget;
+}
+
+// Evaluate 60 Hz display frame pacing status:
+//   0 = within budget (<= 12.0 ms)
+//   1 = warning zone  (> 12.0 ms and <= 16.6 ms)
+//   2 = frame dropped (> 16.6 ms)
+oa_scx_frame_over_budget :: (elapsed_ns: u64) -> u32 #export_c #effects(computes) {
+  if elapsed_ns > SCX_FRAME_DEADLINE_NS {
+    return 2;
+  }
+  if elapsed_ns > SCX_FRAME_WARN_NS {
+    return 1;
+  }
+  return 0;
+}
+
+// Sanitize a CPU index into [0, nr_cpus), failing safely to CPU 0 on out-of-range inputs.
+oa_scx_sanitize_cpu :: (cpu: s32, nr_cpus: u32) -> s32 #export_c #effects(traps) {
+  if cpu <= 0 { // mutant: equivalent — at cpu == 0 both branches return 0
+    return 0;
+  }
+  if cast(u32) cpu >= nr_cpus {
+    return 0;
+  }
+  return cpu;
+}
+
+// Decide select_cpu action given idle availability and higher-tier queue pressure.
+// Under full saturation (is_idle == 0), compositor and interactive wakeups request
+// immediate SCX_KICK_PREEMPT so background threads yield in microseconds.
+oa_scx_decide_select_action :: (
+  task_class: u32,
+  is_idle: u32,
+  comp_queued: u32,
+  inter_queued: u32
+) -> u32 #export_c #effects(computes) {
+  cls := oa_scx_normalize_class(task_class);
+  if is_idle != 0 {
+    if cls == SCX_CLASS_COMPOSITOR || cls == SCX_CLASS_INTERACTIVE {
+      return SCX_SELECT_DIRECT_LOCAL;
+    }
+    if cls == SCX_CLASS_INFERENCE {
+      if comp_queued == 0 {
+        return SCX_SELECT_DIRECT_LOCAL;
+      }
+      return SCX_SELECT_QUEUE_NORMAL;
+    }
+    if comp_queued == 0 && inter_queued == 0 {
+      return SCX_SELECT_DIRECT_LOCAL;
+    }
+    return SCX_SELECT_QUEUE_NORMAL;
+  }
+  if cls == SCX_CLASS_COMPOSITOR || cls == SCX_CLASS_INTERACTIVE {
+    return SCX_SELECT_QUEUE_PREEMPT;
+  }
+  return SCX_SELECT_QUEUE_NORMAL;
+}
+
+// Select the next non-empty tier DSQ to dispatch onto an idle/dispatching CPU.
+// Strictly prioritizes compositor > interactive > inference > background, with a
+// bounded anti-starvation floor for background only when compositor & interactive
+// queues are completely drained.
+oa_scx_pick_dispatch_dsq :: (
+  comp_q: u32,
+  inter_q: u32,
+  infer_q: u32,
+  bg_q: u32,
+  bg_starve: u32
+) -> u64 #export_c #effects(reads, traps) {
+  if comp_q == 0 && inter_q == 0 && bg_q > 0 && bg_starve >= SCX_BG_STARVE_LIMIT {
+    return SCX_DSQ_BACKGROUND;
+  }
+  counts := [SCX_NUM_CLASSES] u32.[comp_q, inter_q, infer_q, bg_q];
+  for tier: 0..<SCX_NUM_CLASSES {
+    if counts[tier] > 0 {
+      return oa_scx_class_to_dsq(cast(u32) tier);
+    }
+  }
+  return SCX_DSQ_NONE;
+}
+
+// Decide whether an enqueue event should issue an immediate preemptive CPU kick.
+oa_scx_should_preempt_enqueue :: (task_class: u32, wake_flags: u64) -> u32 #export_c #effects(computes) {
+  cls := oa_scx_normalize_class(task_class);
+  if cls == SCX_CLASS_COMPOSITOR {
+    return 1;
+  }
+  if cls == SCX_CLASS_INTERACTIVE && (wake_flags & 1) != 0 {
+    return 1;
+  }
+  return 0;
+}
+
+// Classify sched_ext exit kind: clean unregister (0, 1, 64..=66) vs fault fallback to EEVDF.
+oa_scx_classify_exit_kind :: (exit_kind: u32) -> u32 #export_c #effects(computes) {
+  if exit_kind <= 1 {
+    return SCX_FALLBACK_CLEAN;
+  }
+  if exit_kind >= 64 && exit_kind <= 66 {
+    return SCX_FALLBACK_CLEAN;
+  }
+  return SCX_FALLBACK_FAULT_TO_EEVDF;
+}
+
+#test "class normalization, DSQ mapping, and slice clamping" {
+  #assert oa_scx_normalize_class(0) == SCX_CLASS_COMPOSITOR;
+  #assert oa_scx_normalize_class(1) == SCX_CLASS_INTERACTIVE;
+  #assert oa_scx_normalize_class(2) == SCX_CLASS_INFERENCE;
+  #assert oa_scx_normalize_class(3) == SCX_CLASS_BACKGROUND;
+  #assert oa_scx_normalize_class(4) == SCX_CLASS_BACKGROUND;
+  #assert oa_scx_normalize_class(999) == SCX_CLASS_BACKGROUND;
+
+  #assert oa_scx_class_to_dsq(0) == SCX_DSQ_COMPOSITOR;
+  #assert oa_scx_class_to_dsq(1) == SCX_DSQ_INTERACTIVE;
+  #assert oa_scx_class_to_dsq(2) == SCX_DSQ_INFERENCE;
+  #assert oa_scx_class_to_dsq(3) == SCX_DSQ_BACKGROUND;
+  #assert oa_scx_class_to_dsq(42) == SCX_DSQ_BACKGROUND;
+
+  #assert oa_scx_clamp_slice_ns(0) == SCX_MIN_SLICE_NS;
+  #assert oa_scx_clamp_slice_ns(SCX_MIN_SLICE_NS - 1) == SCX_MIN_SLICE_NS;
+  #assert oa_scx_clamp_slice_ns(SCX_MIN_SLICE_NS) == SCX_MIN_SLICE_NS;
+  #assert oa_scx_clamp_slice_ns(SCX_MIN_SLICE_NS + 1) == SCX_MIN_SLICE_NS + 1;
+  #assert oa_scx_clamp_slice_ns(SCX_MAX_SLICE_NS - 1) == SCX_MAX_SLICE_NS - 1;
+  #assert oa_scx_clamp_slice_ns(SCX_MAX_SLICE_NS) == SCX_MAX_SLICE_NS;
+  #assert oa_scx_clamp_slice_ns(SCX_MAX_SLICE_NS + 1) == SCX_MAX_SLICE_NS;
+}
+
+#test "tier slice calculation and background throttling" {
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_COMPOSITOR, 0, 0) == SCX_SLICE_COMPOSITOR_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_COMPOSITOR, 5, 5) == SCX_SLICE_COMPOSITOR_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_INTERACTIVE, 0, 0) == SCX_SLICE_INTERACTIVE_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_INTERACTIVE, 5, 0) == SCX_SLICE_INTERACTIVE_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_INFERENCE, 0, 0) == SCX_SLICE_INFERENCE_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_INFERENCE, 0, 4) == SCX_SLICE_INFERENCE_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_INFERENCE, 1, 0) == SCX_SLICE_INFERENCE_YIELD_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_BACKGROUND, 0, 0) == SCX_SLICE_BACKGROUND_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_BACKGROUND, 1, 0) == SCX_SLICE_BACKGROUND_THROTTLED_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_BACKGROUND, 0, 1) == SCX_SLICE_BACKGROUND_THROTTLED_NS;
+  #assert oa_scx_compute_slice_ns(SCX_CLASS_BACKGROUND, 1, 1) == SCX_SLICE_BACKGROUND_THROTTLED_NS;
+}
+
+#test "vtime computation bounds, lag clamp, ceiling clamp, and tier ordering" {
+  now: u64 = 100_000_000;
+  // Sleeping task with prev_vtime == 0 gets clamped to now - SCX_MAX_VTIME_LAG_NS = 80_000_000.
+  v_comp := oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, 0, 1_000_000);
+  v_inter := oa_scx_compute_vtime_ns(SCX_CLASS_INTERACTIVE, now, 0, 1_000_000);
+  v_infer := oa_scx_compute_vtime_ns(SCX_CLASS_INFERENCE, now, 0, 1_000_000);
+  v_bg := oa_scx_compute_vtime_ns(SCX_CLASS_BACKGROUND, now, 0, 1_000_000);
+  #assert v_comp == 81_000_000;
+  #assert v_inter == 86_000_000;
+  #assert v_infer == 96_000_000;
+  #assert v_bg == 128_000_000;
+  #assert v_comp < v_inter && v_inter < v_infer && v_infer < v_bg;
+
+  // Exact boundary around SCX_MAX_VTIME_LAG_NS for now_ns.
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_MAX_VTIME_LAG_NS, 0, 0) == 0;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_MAX_VTIME_LAG_NS + 1, 0, 0) == 1;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_MAX_VTIME_LAG_NS - 1, 5, 0) == 5;
+
+  // prev_vtime == floor_ns vs floor_ns + 1.
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, 80_000_000, 0) == 80_000_000;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, 80_000_001, 0) == 80_000_001;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, 79_999_999, 0) == 80_000_000;
+
+  // Ceiling clamps on now_ns and prev_vtime_ns.
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_VTIME_SAFE_CEILING, SCX_VTIME_SAFE_CEILING, 0) == SCX_VTIME_SAFE_CEILING;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_VTIME_SAFE_CEILING + 1, SCX_VTIME_SAFE_CEILING + 1, 0) == SCX_VTIME_SAFE_CEILING;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, SCX_VTIME_SAFE_CEILING + 50, SCX_VTIME_SAFE_CEILING + 100, 0) == SCX_VTIME_SAFE_CEILING;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, SCX_VTIME_SAFE_CEILING, 0) == SCX_VTIME_SAFE_CEILING;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, SCX_VTIME_SAFE_CEILING + 1, 0) == now;
+
+  // exec_ns cap boundary at SCX_MAX_SLICE_NS.
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, now, SCX_MAX_SLICE_NS) == now + SCX_MAX_SLICE_NS;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, now, SCX_MAX_SLICE_NS + 1) == now + SCX_MAX_SLICE_NS;
+  #assert oa_scx_compute_vtime_ns(SCX_CLASS_COMPOSITOR, now, now, SCX_MAX_SLICE_NS - 1) == now + SCX_MAX_SLICE_NS - 1;
+}
+
+#test "frame deadlines, budget evaluation, CPU sanitization, and exit fallback" {
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_COMPOSITOR, 1000) == 1000 + SCX_FRAME_DEADLINE_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_INTERACTIVE, 1000) == 1000 + SCX_DEADLINE_INTERACTIVE_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_INFERENCE, 1000) == 1000 + SCX_DEADLINE_INFERENCE_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_BACKGROUND, 1000) == 1000 + SCX_DEADLINE_BACKGROUND_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_COMPOSITOR, SCX_DEADLINE_MAX_NS - SCX_FRAME_DEADLINE_NS) == SCX_DEADLINE_MAX_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_COMPOSITOR, SCX_DEADLINE_MAX_NS - SCX_FRAME_DEADLINE_NS + 1) == SCX_DEADLINE_MAX_NS;
+  #assert oa_scx_compute_deadline_ns(SCX_CLASS_COMPOSITOR, SCX_DEADLINE_MAX_NS - SCX_FRAME_DEADLINE_NS - 1) == SCX_DEADLINE_MAX_NS - 1;
+
+  #assert oa_scx_frame_over_budget(0) == 0;
+  #assert oa_scx_frame_over_budget(SCX_FRAME_WARN_NS) == 0;
+  #assert oa_scx_frame_over_budget(SCX_FRAME_WARN_NS + 1) == 1;
+  #assert oa_scx_frame_over_budget(SCX_FRAME_DEADLINE_NS) == 1;
+  #assert oa_scx_frame_over_budget(SCX_FRAME_DEADLINE_NS + 1) == 2;
+
+  #assert oa_scx_sanitize_cpu(0, 0) == 0;
+  #assert oa_scx_sanitize_cpu(5, 0) == 0;
+  #assert oa_scx_sanitize_cpu(-1, 28) == 0;
+  #assert oa_scx_sanitize_cpu(0, 28) == 0;
+  #assert oa_scx_sanitize_cpu(1, 28) == 1;
+  #assert oa_scx_sanitize_cpu(27, 28) == 27;
+  #assert oa_scx_sanitize_cpu(28, 28) == 0;
+  #assert oa_scx_sanitize_cpu(99, 28) == 0;
+
+  #assert oa_scx_classify_exit_kind(0) == SCX_FALLBACK_CLEAN;
+  #assert oa_scx_classify_exit_kind(1) == SCX_FALLBACK_CLEAN;
+  #assert oa_scx_classify_exit_kind(2) == SCX_FALLBACK_FAULT_TO_EEVDF;
+  #assert oa_scx_classify_exit_kind(63) == SCX_FALLBACK_FAULT_TO_EEVDF;
+  #assert oa_scx_classify_exit_kind(64) == SCX_FALLBACK_CLEAN;
+  #assert oa_scx_classify_exit_kind(65) == SCX_FALLBACK_CLEAN;
+  #assert oa_scx_classify_exit_kind(66) == SCX_FALLBACK_CLEAN;
+  #assert oa_scx_classify_exit_kind(67) == SCX_FALLBACK_FAULT_TO_EEVDF;
+  #assert oa_scx_classify_exit_kind(1024) == SCX_FALLBACK_FAULT_TO_EEVDF;
+  #assert oa_scx_classify_exit_kind(1026) == SCX_FALLBACK_FAULT_TO_EEVDF;
+}
+
+#test "select_cpu, dispatch priority order, anti-starvation, and enqueue preemption" {
+  // Idle CPU decisions.
+  #assert oa_scx_decide_select_action(SCX_CLASS_COMPOSITOR, 1, 1, 1) == SCX_SELECT_DIRECT_LOCAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_INTERACTIVE, 1, 1, 1) == SCX_SELECT_DIRECT_LOCAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_INFERENCE, 1, 0, 1) == SCX_SELECT_DIRECT_LOCAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_INFERENCE, 1, 1, 0) == SCX_SELECT_QUEUE_NORMAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_BACKGROUND, 1, 0, 0) == SCX_SELECT_DIRECT_LOCAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_BACKGROUND, 1, 1, 0) == SCX_SELECT_QUEUE_NORMAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_BACKGROUND, 1, 0, 1) == SCX_SELECT_QUEUE_NORMAL;
+
+  // Saturated CPU (is_idle == 0) decisions.
+  #assert oa_scx_decide_select_action(SCX_CLASS_COMPOSITOR, 0, 0, 0) == SCX_SELECT_QUEUE_PREEMPT;
+  #assert oa_scx_decide_select_action(SCX_CLASS_INTERACTIVE, 0, 0, 0) == SCX_SELECT_QUEUE_PREEMPT;
+  #assert oa_scx_decide_select_action(SCX_CLASS_INFERENCE, 0, 0, 0) == SCX_SELECT_QUEUE_NORMAL;
+  #assert oa_scx_decide_select_action(SCX_CLASS_BACKGROUND, 0, 0, 0) == SCX_SELECT_QUEUE_NORMAL;
+
+  // Strict tier dispatch order.
+  #assert oa_scx_pick_dispatch_dsq(0, 0, 0, 0, 0) == SCX_DSQ_NONE;
+  #assert oa_scx_pick_dispatch_dsq(0, 0, 0, 0, 100) == SCX_DSQ_NONE;
+  #assert oa_scx_pick_dispatch_dsq(1, 1, 1, 1, 100) == SCX_DSQ_COMPOSITOR;
+  #assert oa_scx_pick_dispatch_dsq(0, 1, 1, 1, 100) == SCX_DSQ_INTERACTIVE;
+  #assert oa_scx_pick_dispatch_dsq(0, 0, 1, 1, SCX_BG_STARVE_LIMIT - 1) == SCX_DSQ_INFERENCE;
+  #assert oa_scx_pick_dispatch_dsq(0, 0, 1, 1, SCX_BG_STARVE_LIMIT) == SCX_DSQ_BACKGROUND;
+  #assert oa_scx_pick_dispatch_dsq(0, 0, 0, 1, 0) == SCX_DSQ_BACKGROUND;
+
+  // Preemptive wakeup kick on enqueue.
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_COMPOSITOR, 0) == 1;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_COMPOSITOR, 1) == 1;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_INTERACTIVE, 0) == 0;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_INTERACTIVE, 1) == 1;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_INTERACTIVE, 2) == 0;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_INFERENCE, 1) == 0;
+  #assert oa_scx_should_preempt_enqueue(SCX_CLASS_BACKGROUND, 1) == 0;
+}
+
+#forall "compositor strictly wins dispatch over every other queue state" inter_q: 0..<2, infer_q: 0..<2, bg_q: 0..<2, starve: 0..<2 {
+  st: u32 = ifx starve == 1 then SCX_BG_STARVE_LIMIT else 0;
+  #assert oa_scx_pick_dispatch_dsq(1, cast(u32) inter_q, cast(u32) infer_q, cast(u32) bg_q, st) == SCX_DSQ_COMPOSITOR;
+}
+
+#forall "normalized class always maps to valid DSQ and bounded slice" raw: 0..<8, comp_q: 0..<2, inter_q: 0..<2 {
+  dsq := oa_scx_class_to_dsq(cast(u32) raw);
+  #assert dsq >= SCX_DSQ_COMPOSITOR && dsq <= SCX_DSQ_BACKGROUND;
+  sl := oa_scx_compute_slice_ns(cast(u32) raw, cast(u32) comp_q, cast(u32) inter_q);
+  #assert sl >= SCX_MIN_SLICE_NS && sl <= SCX_MAX_SLICE_NS;
+}

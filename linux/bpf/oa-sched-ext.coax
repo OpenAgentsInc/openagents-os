@@ -1,0 +1,99 @@
+// OpenAgents OS: Coax --bpf sched_ext frame-deadline scheduler hooks.
+// Loads the mutation-tested `#authority` scheduler policy (`core/policy/sched-ext-policy.coax`),
+// binds Linux BPF helpers + sched_ext kfuncs, and compiles via `coax c --bpf` + Clang `-target bpf`
+// into verifier-safe ELF64 BPF bytecode.
+#load "@os/policy/sched-ext-policy.coax";
+#bpf_license "GPL";
+
+SCX_KICK_PREEMPT :: 2;
+
+bpf_ktime_get_ns :: () -> u64 #foreign #bpf_helper(5) #effects(foreign, reads);
+bpf_get_smp_processor_id :: () -> u32 #foreign #bpf_helper(8) #effects(foreign, reads);
+scx_bpf_kick_cpu :: (cpu: s32, flags: u64) #foreign #bpf_helper("kfunc") #effects(foreign, writes);
+scx_bpf_dsq_nr_queued :: (dsq_id: u64) -> s32 #foreign #bpf_helper("kfunc") #effects(foreign, reads);
+scx_bpf_dsq_move_to_local :: (dsq_id: u64) -> bool #foreign #bpf_helper("kfunc") #effects(foreign, writes);
+scx_bpf_nr_cpu_ids :: () -> u32 #foreign #bpf_helper("kfunc") #effects(foreign, reads);
+
+// Select target CPU for waking task; issues SCX_KICK_PREEMPT under saturation for compositor/interactive.
+oa_select_cpu :: (
+  task_class: u32,
+  prev_cpu: s32,
+  is_idle: u32,
+  wake_flags: u64
+) -> s32
+  #bpf_sec("struct_ops/oa_select_cpu")
+  #effects(reads, writes, traps)
+{
+  _ = wake_flags;
+  nr_cpus := scx_bpf_nr_cpu_ids();
+  safe_cpu := oa_scx_sanitize_cpu(prev_cpu, nr_cpus);
+  comp_q_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_COMPOSITOR);
+  inter_q_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_INTERACTIVE);
+  comp_q: u32 = ifx comp_q_raw > 0 then cast(u32) comp_q_raw else 0;
+  inter_q: u32 = ifx inter_q_raw > 0 then cast(u32) inter_q_raw else 0;
+
+  action := oa_scx_decide_select_action(task_class, is_idle, comp_q, inter_q);
+  if action == SCX_SELECT_QUEUE_PREEMPT {
+    scx_bpf_kick_cpu(safe_cpu, 2);
+  }
+  return safe_cpu;
+}
+
+// Compute tier DSQ, throttled slice, and bounded vtime for task enqueue; kick CPU on compositor wakeup.
+oa_enqueue :: (
+  task_class: u32,
+  prev_cpu: s32,
+  prev_vtime_ns: u64,
+  exec_ns: u64,
+  wake_flags: u64
+) -> u64
+  #bpf_sec("struct_ops/oa_enqueue")
+  #effects(reads, writes, traps)
+{
+  now := bpf_ktime_get_ns();
+  comp_q_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_COMPOSITOR);
+  inter_q_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_INTERACTIVE);
+  comp_q: u32 = ifx comp_q_raw > 0 then cast(u32) comp_q_raw else 0;
+  inter_q: u32 = ifx inter_q_raw > 0 then cast(u32) inter_q_raw else 0;
+
+  slice_ns := oa_scx_clamp_slice_ns(oa_scx_compute_slice_ns(task_class, comp_q, inter_q));
+  vtime_ns := oa_scx_compute_vtime_ns(task_class, now, prev_vtime_ns, exec_ns);
+  if oa_scx_should_preempt_enqueue(task_class, wake_flags) != 0 {
+    nr_cpus := scx_bpf_nr_cpu_ids();
+    target := oa_scx_sanitize_cpu(prev_cpu, nr_cpus);
+    scx_bpf_kick_cpu(target, 2);
+  }
+  _ = slice_ns;
+  return vtime_ns;
+}
+
+// Strict 4-tier priority dispatch: compositor > interactive > inference > background.
+oa_dispatch :: (cpu: s32, bg_starve: u32) -> s32
+  #bpf_sec("struct_ops/oa_dispatch")
+  #effects(reads, writes, traps)
+{
+  _ = cpu;
+  comp_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_COMPOSITOR);
+  inter_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_INTERACTIVE);
+  infer_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_INFERENCE);
+  bg_raw := scx_bpf_dsq_nr_queued(SCX_DSQ_BACKGROUND);
+  comp_q: u32 = ifx comp_raw > 0 then cast(u32) comp_raw else 0;
+  inter_q: u32 = ifx inter_raw > 0 then cast(u32) inter_raw else 0;
+  infer_q: u32 = ifx infer_raw > 0 then cast(u32) infer_raw else 0;
+  bg_q: u32 = ifx bg_raw > 0 then cast(u32) bg_raw else 0;
+
+  dsq := oa_scx_pick_dispatch_dsq(comp_q, inter_q, infer_q, bg_q, bg_starve);
+  if dsq != SCX_DSQ_NONE && scx_bpf_dsq_move_to_local(dsq) {
+    return 1;
+  }
+  return 0;
+}
+
+// Classify exit reason for telemetry; kernel automatically restores CFS/EEVDF on any fault.
+oa_exit :: (exit_kind: u32) -> u32
+  #bpf_sec("struct_ops/oa_exit")
+  #effects(reads)
+{
+  _ = bpf_get_smp_processor_id();
+  return oa_scx_classify_exit_kind(exit_kind);
+}
