@@ -1,0 +1,523 @@
+// OpenAgents OS: Freestanding #script VM, 16-slot App Registry, Hot-Reload
+// Compatibility, and Ring-0 HTTP/SSE / Web-UI Patch Policy (#authority).
+//
+// Governs every safety bound for the M3 self-evolving OS loop:
+//   - Hard 500,000-op per-frame gas budget (`SVM_MAX_FRAME_OPS`)
+//   - Bytecode size, operand stack depth, call depth, and #persisted byte caps
+//   - Zero recursion (`E0983`) via iterative call-graph cycle detection
+//   - Effect allowlist (`E0981`: `reads | writes | traps` = 56) & `#script_api`
+//     call allowlist (`E0982`: strips `foreign` bit 2, checks declared effects)
+//   - `coax compat`-aligned `#persisted` AppState compatibility check (`E0985`):
+//     identical layout -> preserve_exact; additive defaulted trailing fields ->
+//     preserve_additive; any incompatible layout -> reset_incompatible
+//   - 16-slot app registry bounds & atomic hot-reload verdict (any compile
+//     error ALWAYS preserves prior running app intact)
+//   - HTTP/1.1 request framing bounds & safe `patch_web_ui` bounds (zero overflow)
+#authority;
+
+// ---- Policy Bounds & Coax Script-Profile Constants ----
+
+SVM_MAX_FRAME_OPS       :: 500000;
+SVM_MAX_CODE_INSNS      :: 4096;
+SVM_MAX_STACK_DEPTH     :: 128;
+SVM_MAX_CALL_DEPTH      :: 16;
+SVM_MAX_APPS            :: 16;
+SVM_MAX_STATE_FIELDS    :: 32;
+SVM_MAX_STATE_BYTES     :: 1024;
+
+// Matches Coax `effect-contract.coax` & `script-profile.coax`:
+// foreign=2, traps=8, reads=16, writes=32 -> allowed script bound = 56.
+SVM_EFFECT_FOREIGN      :: 2;
+SVM_EFFECTS_ALLOWED     :: 56;
+
+SVM_MAX_HTTP_REQ_BYTES  :: 8192;
+SVM_MAX_HTTP_BODY_BYTES :: 4096;
+SVM_MAX_HTTP_HEADERS    :: 32;
+SVM_MAX_WEB_UI_BYTES    :: 16384;
+SVM_MAX_PATCH_BYTES     :: 4096;
+
+// ---- Typed Verdicts & Error Codes (zero-initialized fails closed) ----
+
+SvmErrCode :: enum u16 {
+  ok = 0;
+  syntax = 100;
+  code_too_large = 101;
+  stack_limit = 102;
+  gas_exhausted = 103;
+  bounds_fault = 104;
+  div_zero = 105;
+  registry_full = 106;
+  http_invalid = 200;
+  patch_invalid = 201;
+  e0980_directive = 980;
+  e0981_effects = 981;
+  e0982_api = 982;
+  e0983_recursion = 983;
+  e0985_persisted = 985;
+}
+
+SvmStateCompat :: enum u8 {
+  invalid = 0;
+  preserve_exact = 1;
+  preserve_additive = 2;
+  reset_incompatible = 3;
+}
+
+SvmFieldDesc :: struct {
+  name_hash: u64;
+  type_tag: u8;
+  offset: u32;
+  size: u32;
+  defaulted: bool;
+}
+
+SvmCallEdge :: struct {
+  caller: int;
+  callee: int;
+}
+
+SvmReloadVerdict :: struct {
+  commit: bool;
+  keep_prior: bool;
+  compat: SvmStateCompat;
+  err: SvmErrCode;
+}
+
+// ---- Checks Written Before Implementations ----
+
+#forall "script effects allow only reads, writes and traps" bits: 0..<64, hi: 0..<4 {
+  all := cast(u32)bits | (cast(u32)hi << 6);
+  want := (all & 1) == 0 && (all & 2) == 0 && (all & 4) == 0 && hi == 0;
+  #assert svm_effects_allowed(all) == want;
+  #assert !svm_effects_allowed(all | 1024);
+}
+
+#forall "script_api calls check id bounds and declared effects minus foreign" id: -1..<4, bits: 0..<64 {
+  all := cast(u32)bits;
+  in_range := id >= 0 && id < 3;
+  eff_ok := (all & 1) == 0 && (all & 4) == 0;
+  #assert svm_api_call_allowed(id, 3, all) == (in_range && eff_ok);
+  #assert !svm_api_call_allowed(0, 0, all);
+  #assert !svm_api_call_allowed(0, 3, all | 512);
+}
+
+#test "recursion detector catches direct and mutual cycles and rejects bad graphs" {
+  state: [5] u8;
+  stack: [5] int;
+  cursor: [5] int;
+
+  // Acyclic graph with edges targeting 0 (1->0, 1->2, 2->0) and pre-dirtied scratch
+  for i: 0..<5 { state[i] = 7; cursor[i] = 7; }
+  dag0 := [3] SvmCallEdge.[
+    SvmCallEdge.{ caller = 1, callee = 0 },
+    SvmCallEdge.{ caller = 1, callee = 2 },
+    SvmCallEdge.{ caller = 2, callee = 0 },
+  ];
+  #assert svm_has_recursion(3, dag0[..], state[0..<3], stack[0..<3], cursor[0..<3]) == -1;
+  #assert state[0] == 2 && state[1] == 2 && state[2] == 2;
+
+  // Cycle 1->0->1 starting from root 1 visits unseen callee 0 (kills next<0 / next==0 mutants)
+  cyc_from_1 := [2] SvmCallEdge.[
+    SvmCallEdge.{ caller = 1, callee = 0 },
+    SvmCallEdge.{ caller = 0, callee = 1 },
+  ];
+  for i: 0..<2 { state[i] = 5; cursor[i] = 5; }
+  #assert svm_has_recursion(2, cyc_from_1[..], state[0..<2], stack[0..<2], cursor[0..<2]) == 1;
+
+  // From root 2: 2->0 (cycle 0->0) appears before 2->1 (cycle 1->1); stopping on next=0 returns 0, not 1
+  chain0 := [4] SvmCallEdge.[
+    SvmCallEdge.{ caller = 2, callee = 0 },
+    SvmCallEdge.{ caller = 2, callee = 1 },
+    SvmCallEdge.{ caller = 0, callee = 0 },
+    SvmCallEdge.{ caller = 1, callee = 1 },
+  ];
+  #assert svm_has_recursion(3, chain0[..], state[0..<3], stack[0..<3], cursor[0..<3]) == 0;
+
+  // Acyclic diamond: 0->1, 0->2, 1->3, 2->3, 3->4
+  dag := [5] SvmCallEdge.[
+    SvmCallEdge.{ caller = 0, callee = 1 },
+    SvmCallEdge.{ caller = 0, callee = 2 },
+    SvmCallEdge.{ caller = 1, callee = 3 },
+    SvmCallEdge.{ caller = 2, callee = 3 },
+    SvmCallEdge.{ caller = 3, callee = 4 },
+  ];
+  #assert svm_has_recursion(5, dag[..], state[..], stack[..], cursor[..]) == -1;
+  #assert svm_has_recursion(1, dag[0..<0], state[0..<1], stack[0..<1], cursor[0..<1]) == -1;
+
+  // Direct self-recursion on proc 2 (even when proc 0 doesn't reach proc 2)
+  self_e := [2] SvmCallEdge.[
+    SvmCallEdge.{ caller = 0, callee = 1 },
+    SvmCallEdge.{ caller = 2, callee = 2 },
+  ];
+  #assert svm_has_recursion(3, self_e[..], state[0..<3], stack[0..<3], cursor[0..<3]) == 2;
+
+  // Mutual recursion 1->2->3->1 (root=3 visits 3->1->2->3)
+  mut_e := [4] SvmCallEdge.[
+    SvmCallEdge.{ caller = 0, callee = 1 },
+    SvmCallEdge.{ caller = 1, callee = 2 },
+    SvmCallEdge.{ caller = 2, callee = 3 },
+    SvmCallEdge.{ caller = 3, callee = 1 },
+  ];
+  #assert svm_has_recursion(4, mut_e[..], state[0..<4], stack[0..<4], cursor[0..<4]) == 3;
+
+  // Isolated self-loop on proc 0 only (not reachable from root 2 or 1)
+  only0 := [1] SvmCallEdge.[SvmCallEdge.{ caller = 0, callee = 0 }];
+  #assert svm_has_recursion(3, only0[..], state[0..<3], stack[0..<3], cursor[0..<3]) == 0;
+
+  // Invalid inputs & short scratch buffers refuse with -2 before writing
+  for i: 0..<5 { state[i] = 9; stack[i] = 9; cursor[i] = 9; }
+  bad_lo := [1] SvmCallEdge.[SvmCallEdge.{ caller = -1, callee = 0 }];
+  bad_hi := [1] SvmCallEdge.[SvmCallEdge.{ caller = 0, callee = 3 }];
+  bad_c_hi := [1] SvmCallEdge.[SvmCallEdge.{ caller = 3, callee = 0 }];
+  bad_t_lo := [1] SvmCallEdge.[SvmCallEdge.{ caller = 0, callee = -1 }];
+  #assert svm_has_recursion(0, dag[0..<0], state[..], stack[..], cursor[..]) == -2;
+  #assert svm_has_recursion(3, dag[0..<1], state[0..<2], stack[0..<3], cursor[0..<3]) == -2;
+  #assert svm_has_recursion(3, dag[0..<1], state[0..<3], stack[0..<2], cursor[0..<3]) == -2;
+  #assert svm_has_recursion(3, dag[0..<1], state[0..<3], stack[0..<3], cursor[0..<2]) == -2;
+  #assert svm_has_recursion(3, bad_lo[..], state[0..<3], stack[0..<3], cursor[0..<3]) == -2;
+  #assert svm_has_recursion(3, bad_hi[..], state[0..<3], stack[0..<3], cursor[0..<3]) == -2;
+  #assert svm_has_recursion(3, bad_c_hi[..], state[0..<3], stack[0..<3], cursor[0..<3]) == -2;
+  #assert svm_has_recursion(3, bad_t_lo[..], state[0..<3], stack[0..<3], cursor[0..<3]) == -2;
+  #assert state[0] == 9 && stack[0] == 9 && cursor[0] == 9;
+}
+
+#test "VM admission enforces exact gas, bytecode, stack, call-depth, and state bounds" {
+  #assert svm_vm_admit(1, 1, 1, 1, 0) == SvmErrCode.ok;
+  #assert svm_vm_admit(SVM_MAX_CODE_INSNS, SVM_MAX_STACK_DEPTH, SVM_MAX_CALL_DEPTH, SVM_MAX_FRAME_OPS, SVM_MAX_STATE_BYTES) == SvmErrCode.ok;
+
+  #assert svm_vm_admit(0, 16, 4, 1000, 16) == SvmErrCode.code_too_large;
+  #assert svm_vm_admit(SVM_MAX_CODE_INSNS + 1, 16, 4, 1000, 16) == SvmErrCode.code_too_large;
+  #assert svm_vm_admit(16, 0, 4, 1000, 16) == SvmErrCode.stack_limit;
+  #assert svm_vm_admit(16, SVM_MAX_STACK_DEPTH + 1, 4, 1000, 16) == SvmErrCode.stack_limit;
+  #assert svm_vm_admit(16, 16, 0, 1000, 16) == SvmErrCode.stack_limit;
+  #assert svm_vm_admit(16, 16, SVM_MAX_CALL_DEPTH + 1, 1000, 16) == SvmErrCode.stack_limit;
+  #assert svm_vm_admit(16, 16, 4, 0, 16) == SvmErrCode.gas_exhausted;
+  #assert svm_vm_admit(16, 16, 4, SVM_MAX_FRAME_OPS + 1, 16) == SvmErrCode.gas_exhausted;
+  #assert svm_vm_admit(16, 16, 4, 1000, -1) == SvmErrCode.e0985_persisted;
+  #assert svm_vm_admit(16, 16, 4, 1000, SVM_MAX_STATE_BYTES + 1) == SvmErrCode.e0985_persisted;
+}
+
+#test "persisted state compatibility enforces coax compat rules" {
+  old := [2] SvmFieldDesc.[
+    SvmFieldDesc.{ name_hash = 101, type_tag = 1, offset = 0, size = 4, defaulted = true },
+    SvmFieldDesc.{ name_hash = 202, type_tag = 1, offset = 4, size = 4, defaulted = true },
+  ];
+  same := old;
+  #assert svm_check_state_compat(old[..], same[..], 8, 8) == SvmStateCompat.preserve_exact;
+  // Same field count with extra bytes is incompatible
+  #assert svm_check_state_compat(old[..], same[..], 8, 12) == SvmStateCompat.reset_incompatible;
+  // Shrinking bytes or field count (independently!) resets cleanly
+  #assert svm_check_state_compat(old[..], old[0..<1], 8, 8) == SvmStateCompat.reset_incompatible;
+  #assert svm_check_state_compat(old[..], same[..], 8, 4) == SvmStateCompat.reset_incompatible;
+
+  // Mutated field 0 resets cleanly
+  bad_f0 := same; bad_f0[0].name_hash = 777;
+  #assert svm_check_state_compat(old[..], bad_f0[..], 8, 8) == SvmStateCompat.reset_incompatible;
+
+  // Exact max bytes and max fields are accepted
+  max_f: [32] SvmFieldDesc;
+  for i: 0..<32 {
+    max_f[i] = SvmFieldDesc.{ name_hash = cast(u64)(i + 1), type_tag = 1, offset = cast(u32)(i * 32), size = 32, defaulted = true };
+  }
+  #assert svm_check_state_compat(max_f[..], max_f[..], cast(u32)SVM_MAX_STATE_BYTES, cast(u32)SVM_MAX_STATE_BYTES) == SvmStateCompat.preserve_exact;
+
+  // Additive trailing defaulted field preserves live bytes
+  add_ok := [3] SvmFieldDesc.[
+    old[0],
+    old[1],
+    SvmFieldDesc.{ name_hash = 303, type_tag = 1, offset = 8, size = 4, defaulted = true },
+  ];
+  #assert svm_check_state_compat(old[..], add_ok[..], 8, 12) == SvmStateCompat.preserve_additive;
+
+  // Non-defaulted trailing field is incompatible
+  add_nodef := add_ok;
+  add_nodef[2].defaulted = false;
+  #assert svm_check_state_compat(old[..], add_nodef[..], 8, 12) == SvmStateCompat.reset_incompatible;
+
+  // Trailing field overlapping old_bytes or exceeding new_bytes or zero size is incompatible
+  add_ov := add_ok;
+  add_ov[2].offset = 4;
+  #assert svm_check_state_compat(old[..], add_ov[..], 8, 12) == SvmStateCompat.reset_incompatible;
+  add_oob := add_ok;
+  add_oob[2].offset = 10;
+  #assert svm_check_state_compat(old[..], add_oob[..], 8, 12) == SvmStateCompat.reset_incompatible;
+  add_zero := add_ok;
+  add_zero[2].size = 0;
+  #assert svm_check_state_compat(old[..], add_zero[..], 8, 12) == SvmStateCompat.reset_incompatible;
+
+  // Mutated existing field (name, type, offset, or size) resets cleanly
+  bad_name := same; bad_name[1].name_hash = 999;
+  #assert svm_check_state_compat(old[..], bad_name[..], 8, 8) == SvmStateCompat.reset_incompatible;
+  bad_type := same; bad_type[1].type_tag = 2;
+  #assert svm_check_state_compat(old[..], bad_type[..], 8, 8) == SvmStateCompat.reset_incompatible;
+  bad_off := same; bad_off[1].offset = 8;
+  #assert svm_check_state_compat(old[..], bad_off[..], 8, 8) == SvmStateCompat.reset_incompatible;
+  bad_sz := same; bad_sz[1].size = 8;
+  #assert svm_check_state_compat(old[..], bad_sz[..], 8, 8) == SvmStateCompat.reset_incompatible;
+
+  // Oversized byte cap or field cap fails as invalid
+  #assert svm_check_state_compat(old[..], same[..], SVM_MAX_STATE_BYTES + 1, 8) == SvmStateCompat.invalid;
+  #assert svm_check_state_compat(old[..], same[..], 8, SVM_MAX_STATE_BYTES + 1) == SvmStateCompat.invalid;
+  big: [33] SvmFieldDesc;
+  #assert svm_check_state_compat(big[..], same[..], 8, 8) == SvmStateCompat.invalid;
+  #assert svm_check_state_compat(old[..], big[..], 8, 8) == SvmStateCompat.invalid;
+  #assert svm_check_state_compat(old[0..<0], old[0..<0], 0, 0) == SvmStateCompat.preserve_exact;
+}
+
+#test "hot-reload verdict keeps prior app intact on any compile or registry error" {
+  v_ok := svm_hot_reload_verdict(0, true, SvmErrCode.ok, SvmStateCompat.preserve_additive);
+  #assert v_ok.commit && !v_ok.keep_prior && v_ok.compat == SvmStateCompat.preserve_additive && v_ok.err == SvmErrCode.ok;
+
+  v_last := svm_hot_reload_verdict(SVM_MAX_APPS - 1, false, SvmErrCode.ok, SvmStateCompat.preserve_exact);
+  #assert v_last.commit && !v_last.keep_prior;
+
+  v_bad_lo := svm_hot_reload_verdict(-1, true, SvmErrCode.ok, SvmStateCompat.preserve_exact);
+  #assert !v_bad_lo.commit && v_bad_lo.keep_prior && v_bad_lo.err == SvmErrCode.registry_full;
+
+  v_bad_hi := svm_hot_reload_verdict(SVM_MAX_APPS, false, SvmErrCode.ok, SvmStateCompat.preserve_exact);
+  #assert !v_bad_hi.commit && !v_bad_hi.keep_prior && v_bad_hi.err == SvmErrCode.registry_full;
+
+  v_syn := svm_hot_reload_verdict(2, true, SvmErrCode.syntax, SvmStateCompat.preserve_exact);
+  #assert !v_syn.commit && v_syn.keep_prior && v_syn.err == SvmErrCode.syntax;
+
+  v_rec := svm_hot_reload_verdict(2, true, SvmErrCode.e0983_recursion, SvmStateCompat.preserve_exact);
+  #assert !v_rec.commit && v_rec.keep_prior && v_rec.err == SvmErrCode.e0983_recursion;
+
+  v_inv := svm_hot_reload_verdict(2, true, SvmErrCode.ok, SvmStateCompat.invalid);
+  #assert !v_inv.commit && v_inv.keep_prior && v_inv.err == SvmErrCode.e0985_persisted;
+}
+
+#test "HTTP/1.1 framing and patch_web_ui bounds reject all overflows and underflows" {
+  // HTTP valid edges
+  #assert svm_http_frame_ok(1, 1, 0, 0);
+  #assert svm_http_frame_ok(SVM_MAX_HTTP_REQ_BYTES, 128, SVM_MAX_HTTP_BODY_BYTES, SVM_MAX_HTTP_HEADERS);
+  #assert svm_http_frame_ok(200, 100, 100, 4);
+
+  // HTTP invalid edges
+  #assert !svm_http_frame_ok(0, 0, 0, 0);
+  #assert !svm_http_frame_ok(SVM_MAX_HTTP_REQ_BYTES + 1, 64, 0, 0);
+  #assert !svm_http_frame_ok(100, 0, 0, 0);
+  #assert !svm_http_frame_ok(100, 101, 0, 0);
+  #assert !svm_http_frame_ok(100, 50, -1, 0);
+  #assert !svm_http_frame_ok(SVM_MAX_HTTP_REQ_BYTES, 100, SVM_MAX_HTTP_BODY_BYTES + 1, 0);
+  #assert !svm_http_frame_ok(100, 60, 41, 0);
+  #assert !svm_http_frame_ok(100, 50, 0, -1);
+  #assert !svm_http_frame_ok(100, 50, 0, SVM_MAX_HTTP_HEADERS + 1);
+
+  // patch_web_ui valid edges
+  #assert svm_patch_web_ui_ok(1, 1, 0, 0);
+  #assert svm_patch_web_ui_ok(100, 10, 20, 90);
+  #assert svm_patch_web_ui_ok(SVM_MAX_WEB_UI_BYTES, SVM_MAX_PATCH_BYTES, SVM_MAX_PATCH_BYTES, 0);
+
+  // patch_web_ui invalid edges
+  #assert !svm_patch_web_ui_ok(0, 1, 0, 0);
+  #assert !svm_patch_web_ui_ok(SVM_MAX_WEB_UI_BYTES + 1, 10, 0, 0);
+  #assert !svm_patch_web_ui_ok(100, 0, 1, 0);
+  #assert !svm_patch_web_ui_ok(5000, SVM_MAX_PATCH_BYTES + 1, 1, 0);
+  #assert !svm_patch_web_ui_ok(100, 1, -1, 0);
+  #assert !svm_patch_web_ui_ok(100, 1, SVM_MAX_PATCH_BYTES + 1, 0);
+  #assert !svm_patch_web_ui_ok(100, 10, 10, -1);
+  #assert !svm_patch_web_ui_ok(100, 10, 10, 91);
+  #assert !svm_patch_web_ui_ok(SVM_MAX_WEB_UI_BYTES, 1, 2, 0);
+}
+
+// ---- Authoritative Implementations ----
+
+svm_effects_allowed :: (effect_bits: u32) -> bool #effects(computes) {
+  return (effect_bits & (cast(u32)4294967295 ^ cast(u32)SVM_EFFECTS_ALLOWED)) == 0;
+}
+
+svm_api_call_allowed :: (api_id: int, api_count: int, declared_effects: u32) -> bool #effects(computes) {
+  if api_id < 0 || api_id >= api_count {
+    return false;
+  }
+  charged := declared_effects & (cast(u32)4294967295 ^ cast(u32)SVM_EFFECT_FOREIGN);
+  return svm_effects_allowed(charged);
+}
+
+// Iterative DFS across all procedures `0..<proc_count`.
+// Returns -1 if acyclic, cyclic proc index `>= 0` on recursion (E0983), or -2 on invalid graph/scratch.
+svm_has_recursion :: (
+  proc_count: int,
+  edges: [] const SvmCallEdge,
+  state: [] u8,
+  stack: [] int,
+  cursor: [] int
+) -> int #effects(reads, writes, traps) {
+  if proc_count < 1 || state.count < proc_count || stack.count < proc_count || cursor.count < proc_count {
+    return -2;
+  }
+  for i: 0..<edges.count {
+    e := edges[i];
+    if e.caller < 0 || e.caller >= proc_count || e.callee < 0 || e.callee >= proc_count {
+      return -2;
+    }
+  }
+  for i: 0..<proc_count {
+    state[i] = 0;
+    cursor[i] = 0;
+  }
+  for r: 0..<proc_count {
+    root := proc_count - 1 - r;
+    if state[root] != 0 {
+      continue;
+    }
+    depth := 0;
+    stack[0] = root;
+    state[root] = 1;
+    while depth >= 0 {
+      at := stack[depth];
+      next := -1;
+      while cursor[at] < edges.count && next < 0 {
+        e := edges[cursor[at]];
+        cursor[at] += 1;
+        if e.caller != at {
+          continue;
+        }
+        if state[e.callee] == 1 {
+          return e.callee;
+        }
+        if state[e.callee] == 0 {
+          next = e.callee;
+        }
+      }
+      if next < 0 {
+        state[at] = 2;
+        depth -= 1;
+      } else {
+        state[next] = 1;
+        depth += 1;
+        stack[depth] = next;
+      }
+    }
+  }
+  return -1;
+}
+
+svm_vm_admit :: (
+  code_insns: int,
+  stack_depth: int,
+  call_depth: int,
+  gas_budget: int,
+  state_bytes: int
+) -> SvmErrCode #effects(computes) {
+  if code_insns < 1 || code_insns > SVM_MAX_CODE_INSNS {
+    return SvmErrCode.code_too_large;
+  }
+  if stack_depth < 1 || stack_depth > SVM_MAX_STACK_DEPTH {
+    return SvmErrCode.stack_limit;
+  }
+  if call_depth < 1 || call_depth > SVM_MAX_CALL_DEPTH {
+    return SvmErrCode.stack_limit;
+  }
+  if gas_budget < 1 || gas_budget > SVM_MAX_FRAME_OPS {
+    return SvmErrCode.gas_exhausted;
+  }
+  if state_bytes < 0 || state_bytes > SVM_MAX_STATE_BYTES {
+    return SvmErrCode.e0985_persisted;
+  }
+  return SvmErrCode.ok;
+}
+
+svm_check_state_compat :: (
+  old_fields: [] const SvmFieldDesc,
+  new_fields: [] const SvmFieldDesc,
+  old_bytes: u32,
+  new_bytes: u32
+) -> SvmStateCompat #effects(reads, traps) {
+  if old_bytes > cast(u32)SVM_MAX_STATE_BYTES || new_bytes > cast(u32)SVM_MAX_STATE_BYTES {
+    return SvmStateCompat.invalid;
+  }
+  if old_fields.count > SVM_MAX_STATE_FIELDS || new_fields.count > SVM_MAX_STATE_FIELDS {
+    return SvmStateCompat.invalid;
+  }
+  if new_fields.count < old_fields.count || new_bytes < old_bytes {
+    return SvmStateCompat.reset_incompatible;
+  }
+  for i: 0..<old_fields.count {
+    a := old_fields[i];
+    b := new_fields[i];
+    if a.name_hash != b.name_hash || a.type_tag != b.type_tag || a.offset != b.offset || a.size != b.size {
+      return SvmStateCompat.reset_incompatible;
+    }
+  }
+  if new_fields.count == old_fields.count {
+    if new_bytes == old_bytes {
+      return SvmStateCompat.preserve_exact;
+    }
+    return SvmStateCompat.reset_incompatible;
+  }
+  for i: old_fields.count..<new_fields.count {
+    f := new_fields[i];
+    if !f.defaulted || f.size == 0 || f.offset < old_bytes || f.offset + f.size > new_bytes {
+      return SvmStateCompat.reset_incompatible;
+    }
+  }
+  return SvmStateCompat.preserve_additive;
+}
+
+svm_hot_reload_verdict :: (
+  slot: int,
+  has_prior: bool,
+  compile_err: SvmErrCode,
+  compat: SvmStateCompat
+) -> SvmReloadVerdict #effects(computes) {
+  if slot < 0 || slot >= SVM_MAX_APPS {
+    return SvmReloadVerdict.{ commit = false, keep_prior = has_prior, compat = SvmStateCompat.invalid, err = SvmErrCode.registry_full };
+  }
+  if compile_err != SvmErrCode.ok {
+    return SvmReloadVerdict.{ commit = false, keep_prior = has_prior, compat = SvmStateCompat.invalid, err = compile_err };
+  }
+  if compat == SvmStateCompat.invalid {
+    return SvmReloadVerdict.{ commit = false, keep_prior = has_prior, compat = SvmStateCompat.invalid, err = SvmErrCode.e0985_persisted };
+  }
+  return SvmReloadVerdict.{ commit = true, keep_prior = false, compat = compat, err = SvmErrCode.ok };
+}
+
+svm_http_frame_ok :: (
+  total_len: int,
+  header_end: int,
+  content_len: int,
+  header_count: int
+) -> bool #effects(traps) {
+  if total_len < 1 || total_len > SVM_MAX_HTTP_REQ_BYTES {
+    return false;
+  }
+  if header_end < 1 || header_end > total_len {
+    return false;
+  }
+  if content_len < 0 || content_len > SVM_MAX_HTTP_BODY_BYTES {
+    return false;
+  }
+  if header_end + content_len > total_len {
+    return false;
+  }
+  if header_count < 0 || header_count > SVM_MAX_HTTP_HEADERS {
+    return false;
+  }
+  return true;
+}
+
+svm_patch_web_ui_ok :: (
+  cur_len: int,
+  find_len: int,
+  repl_len: int,
+  match_pos: int
+) -> bool #effects(traps) {
+  if cur_len > SVM_MAX_WEB_UI_BYTES {
+    return false;
+  }
+  if find_len < 1 || find_len > SVM_MAX_PATCH_BYTES {
+    return false;
+  }
+  if repl_len < 0 || repl_len > SVM_MAX_PATCH_BYTES {
+    return false;
+  }
+  if match_pos < 0 || match_pos + find_len > cur_len {
+    return false;
+  }
+  if cur_len - find_len + repl_len > SVM_MAX_WEB_UI_BYTES {
+    return false;
+  }
+  return true;
+}

@@ -1,0 +1,565 @@
+// OpenAgents OS: Split-Pane GOP Window Manager, Live Theme Compiler,
+// Telemetry HUD, 6-Tool Self-Evolution Executor, and 60 Hz Cooperative Loop.
+//
+// 100% `--freestanding --no-float` clean, zero libc, zero `#foreign`.
+// Composes a native 1280x800 (or any GOP >= 320x240) split-screen interface:
+//   - Top 32 px hardware telemetry strip (GPU C, W, VRAM MB, tok/s, ctx, :8080)
+//   - Left persistent chat pane (streaming LLM tokens + tool/self-repair log)
+//   - Right tabbed pane: [F1:HUD] [F2:APPS] [F3:<ActiveApp>] strictly clipped
+//   - Live theme compiler (`set_theme`) mutating palette/borders/accent in RAM
+//   - Live in-RAM Web UI (`read_web_ui` / `patch_web_ui` governed by `#authority`)
+//   - Cooperative tick loop interleaving 60 Hz `#script` app ticks between
+//     `core/hal/llm_ops.coax` decode steps so interactive apps never freeze.
+#load "../policy/script-vm-policy.coax";
+#load "../agent/tool_harness.coax";
+#load "../hal/gpu_ops.coax";
+#load "../hal/llm_ops.coax";
+#load "../apps/os_api.coax";
+#load "../apps/app_registry.coax";
+
+WM_TOP_STRIP_H   :: 32;
+WM_TAB_BAR_H     :: 28;
+WM_CHAT_MAX_LINE :: 24;
+WM_CHAT_LINE_LEN :: 96;
+
+WmRightTab :: enum u8 {
+  hud = 0;
+  apps = 1;
+  app = 2;
+}
+
+WmTheme :: struct {
+  name: [24] u8;
+  name_len: int;
+  bg: u32;
+  panel_bg: u32;
+  strip_bg: u32;
+  border: u32;
+  accent: u32;
+  text: u32;
+  muted: u32;
+  ok: u32;
+  warn: u32;
+  err: u32;
+  border_px: s32;
+}
+
+WmChatLine :: struct {
+  color: u32;
+  len: int;
+  text: [96] u8;
+}
+
+WmState :: struct {
+  initialized: bool;
+  fb_w: s32;
+  fb_h: s32;
+  fb_stride: s32;
+  split_x: s32;
+
+  tab: WmRightTab;
+  theme: WmTheme;
+  theme_changes: u32;
+
+  chat_count: int;
+  chat_lines: [24] WmChatLine;
+
+  api_ctx: [1] OsApiCtx;
+  gpu_tel: GpuTelemetry;
+  gpu_tdp_w: u32;
+  llm: LlmSessionState;
+
+  frames_rendered: u64;
+  coop_app_ticks: u64;
+  coop_llm_steps: u64;
+  last_frame_ms: s32;
+
+  http_requests: u64;
+  sse_tokens_sent: u64;
+  web_ui_patches: u32;
+  web_ui_len: int;
+  web_ui: [16384] u8;
+}
+
+WM_DEFAULT_WEB_UI :: "<!doctype html><html><head><meta charset=\"utf-8\"><title>OpenAgents OS Ring-0</title><style>body{background:#0b1018;color:#e2e8f0;font-family:monospace;padding:24px}h1{color:#38bdf8}.card{border:1px solid #334155;padding:16px;border-radius:8px;max-width:720px}</style></head><body><div class=\"card\"><h1>OpenAgents OS Ring-0 Console</h1><p id=\"status\">Profile A Bare-Metal UEFI Appliance (Zero Linux)</p><p>Endpoints: /health, /v1/models, /v1/chat/completions (SSE), /apps/sysmon</p></div></body></html>\n";
+
+// ---- Live Theme Compiler ----
+
+wm_set_theme_name :: (t: [] WmTheme, s: string) #effects(reads, writes, traps) {
+  n := ifx s.count < 24 then s.count else 24;
+  for i: 0..<n { t[0].name[i] = s[i]; }
+  t[0].name_len = n;
+}
+
+wm_theme_preset :: (preset: string) -> WmTheme #effects(reads, writes, traps) {
+  t: [1] WmTheme;
+  if preset == "amber" || preset == "phosphor" {
+    t[0] = WmTheme.{
+      bg = 0x120E08, panel_bg = 0x1A140B, strip_bg = 0x241B0E,
+      border = 0xD97706, accent = 0xF59E0B, text = 0xFEF3C7,
+      muted = 0xB45309, ok = 0x84CC16, warn = 0xFBBF24, err = 0xEF4444, border_px = 2,
+    };
+    wm_set_theme_name(t[..], "amber");
+    return t[0];
+  }
+  if preset == "emerald" || preset == "matrix" {
+    t[0] = WmTheme.{
+      bg = 0x06120B, panel_bg = 0x0A1C12, strip_bg = 0x0F291B,
+      border = 0x10B981, accent = 0x34D399, text = 0xD1FAE5,
+      muted = 0x059669, ok = 0x22C55E, warn = 0xF59E0B, err = 0xF87171, border_px = 2,
+    };
+    wm_set_theme_name(t[..], "emerald");
+    return t[0];
+  }
+  if preset == "solar" || preset == "daylight" {
+    t[0] = WmTheme.{
+      bg = 0xFDF6E3, panel_bg = 0xEEE8D5, strip_bg = 0xE2DCC8,
+      border = 0x268BD2, accent = 0xCB4B16, text = 0x073642,
+      muted = 0x586E75, ok = 0x859900, warn = 0xB58900, err = 0xDC322F, border_px = 2,
+    };
+    wm_set_theme_name(t[..], "solar");
+    return t[0];
+  }
+  if preset == "crimson" {
+    t[0] = WmTheme.{
+      bg = 0x16090C, panel_bg = 0x210D12, strip_bg = 0x2E1118,
+      border = 0xE11D48, accent = 0xFB7185, text = 0xFFE4E6,
+      muted = 0x9F1239, ok = 0x34D399, warn = 0xFBBF24, err = 0xF43F5E, border_px = 2,
+    };
+    wm_set_theme_name(t[..], "crimson");
+    return t[0];
+  }
+  // Default: midnight
+  t[0] = WmTheme.{
+    bg = 0x0B1018, panel_bg = 0x111827, strip_bg = 0x1E293B,
+    border = 0x334155, accent = 0x38BDF8, text = 0xE2E8F0,
+    muted = 0x94A3B8, ok = 0x22C55E, warn = 0xF59E0B, err = 0xEF4444, border_px = 2,
+  };
+  wm_set_theme_name(t[..], "midnight");
+  return t[0];
+}
+
+wm_apply_theme :: (wm: [] WmState, preset: string) -> bool #effects(reads, writes, traps) {
+  if wm.count < 1 { return false; }
+  if preset != "midnight" && preset != "default" && preset != "amber" && preset != "phosphor"
+  && preset != "emerald" && preset != "matrix" && preset != "solar" && preset != "daylight"
+  && preset != "crimson" {
+    return false;
+  }
+  wm[0].theme = wm_theme_preset(preset);
+  wm[0].theme_changes += 1;
+  return true;
+}
+
+// ---- Chat Log & Initialization ----
+
+wm_chat_push :: (wm: [] WmState, color: u32, line: string) #effects(reads, writes, traps) {
+  if wm.count < 1 { return; }
+  if wm[0].chat_count >= WM_CHAT_MAX_LINE {
+    for i: 0..<(WM_CHAT_MAX_LINE - 1) {
+      wm[0].chat_lines[i] = wm[0].chat_lines[i + 1];
+    }
+    wm[0].chat_count = WM_CHAT_MAX_LINE - 1;
+  }
+  idx := wm[0].chat_count;
+  wm[0].chat_lines[idx] = WmChatLine.{ color = color };
+  n := ifx line.count < WM_CHAT_LINE_LEN then line.count else WM_CHAT_LINE_LEN;
+  for i: 0..<n { wm[0].chat_lines[idx].text[i] = line[i]; }
+  wm[0].chat_lines[idx].len = n;
+  wm[0].chat_count += 1;
+}
+
+wm_default_llm_info :: () -> LlmModelInfo #effects(reads, writes, traps) {
+  info := LlmModelInfo.{
+    valid = true,
+    vocab_size = 248320,
+    context_length = 8192,
+    layer_count = 40,
+    mtp_layer_count = 1,
+    active_experts = 8,
+    total_experts = 256,
+    eos_token_id = 248044,
+    bos_token_id = 151643,
+    kv_bytes = 275873792,
+    tier = LlmTierStats.{
+      mode = LlmResidencyMode.hybrid_vram_ram,
+      vram_budget_bytes = 16 * 1024 * 1024 * 1024,
+      vram_used_bytes = 14336 * 1024 * 1024,
+      ram_budget_bytes = 64 * 1024 * 1024 * 1024,
+      ram_used_bytes = 20480 * 1024 * 1024,
+      vram_resident_experts = 6400,
+      ram_resident_experts = 3840,
+    },
+  };
+  info = llm_set_model_name(info, "qwen4-35b-a3b");
+  info = llm_set_arch_name(info, "qwen4exp");
+  return info;
+}
+
+wm_init :: (wm: [] WmState, fb_w: s32, fb_h: s32, fb_stride: s32) -> bool #effects(reads, writes, traps) {
+  if wm.count < 1 || fb_w < 320 || fb_h < 240 { return false; }
+  wm[0] = WmState.{
+    initialized = true,
+    fb_w = fb_w,
+    fb_h = fb_h,
+    fb_stride = ifx fb_stride >= fb_w then fb_stride else fb_w,
+    split_x = (fb_w * 46) / 100,
+    tab = WmRightTab.app,
+    theme = wm_theme_preset("midnight"),
+    gpu_tdp_w = 320,
+  };
+  wm[0].gpu_tel = GpuTelemetry.{
+    valid = true,
+    temp_c = 52,
+    pstate = 0,
+    gr_busy_samples = 72,
+    gr_total_samples = 100,
+    vram_total_bytes = 16 * 1024 * 1024 * 1024,
+    vram_used_bytes = 14336 * 1024 * 1024,
+  };
+
+  init_llm := llm_session_init(wm_default_llm_info());
+  wm[0].llm = init_llm.state;
+
+  rx := wm[0].split_x + 2;
+  ry := cast(s32)(WM_TOP_STRIP_H + WM_TAB_BAR_H + 2);
+  rw := fb_w - rx - 2;
+  rh := fb_h - ry - 2;
+  wm[0].api_ctx[0] = os_ctx_init(fb_w, fb_h, wm[0].fb_stride, rx, ry, rw, rh);
+  os_ctx_sync_telemetry(wm[0].api_ctx[..], wm[0].gpu_tel, wm[0].gpu_tdp_w, llm_state_get_info(wm[0].llm));
+
+  // Preload initial Ring-0 Web UI HTML
+  for i: 0..<WM_DEFAULT_WEB_UI.count { wm[0].web_ui[i] = WM_DEFAULT_WEB_UI[i]; }
+  wm[0].web_ui_len = WM_DEFAULT_WEB_UI.count;
+
+  wm_chat_push(wm, wm[0].theme.accent, "OPENAGENTS OS M3 RING-0 READY");
+  wm_chat_push(wm, wm[0].theme.muted, "QWEN4-35B-A3B HAL WIRED | #SCRIPT VM ONLINE");
+  return true;
+}
+
+// ---- Live Safe In-RAM `patch_web_ui` (governed by `#authority` `svm_patch_web_ui_ok`) ----
+
+wm_find_sub :: (hay: [] const u8, hay_len: int, needle: string) -> int #effects(reads, traps) {
+  if needle.count < 1 || needle.count > hay_len { return -1; }
+  limit := hay_len - needle.count + 1;
+  for i: 0..<limit {
+    matched := true;
+    for j: 0..<needle.count {
+      if hay[i + j] != needle[j] { matched = false; break; }
+    }
+    if matched { return i; }
+  }
+  return -1;
+}
+
+wm_patch_web_ui :: (wm: [] WmState, find: string, repl: string) -> bool #effects(reads, writes, traps) {
+  if wm.count < 1 { return false; }
+  pos := wm_find_sub(wm[0].web_ui[..], wm[0].web_ui_len, find);
+  if pos < 0 { return false; }
+  if !svm_patch_web_ui_ok(wm[0].web_ui_len, find.count, repl.count, pos) {
+    return false;
+  }
+  tail_start := pos + find.count;
+  tail_len := wm[0].web_ui_len - tail_start;
+  new_tail_start := pos + repl.count;
+  new_len := wm[0].web_ui_len - find.count + repl.count;
+
+  // Shift tail safely without overlap corruption
+  if new_tail_start > tail_start {
+    for k: 0..<tail_len {
+      idx := tail_len - 1 - k;
+      wm[0].web_ui[new_tail_start + idx] = wm[0].web_ui[tail_start + idx];
+    }
+  } else if new_tail_start < tail_start {
+    for k: 0..<tail_len {
+      wm[0].web_ui[new_tail_start + k] = wm[0].web_ui[tail_start + k];
+    }
+  }
+  for i: 0..<repl.count {
+    wm[0].web_ui[pos + i] = repl[i];
+  }
+  wm[0].web_ui_len = new_len;
+  wm[0].web_ui_patches += 1;
+  return true;
+}
+
+// ---- Unified 6-Tool Self-Evolution Executor (JSON + Qwen XML) ----
+
+wm_exec_tool_call :: (
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  comp: [] SvmCompiler,
+  scratch: [] SvmProgram,
+  wres: [] AppWriteResult,
+  tc: [] ToolCall,
+  raw_text: string,
+  out_msg: [] u8
+) -> int #effects(reads, writes, traps) {
+  perr := th_parse_tool_call(raw_text, tc);
+  if perr != ToolParseErr.ok {
+    return svm_append_str(out_msg, 0, "ERR: invalid or unknown tool call");
+  }
+
+  k := tc[0].kind;
+  a1 := cast(string)tc[0].arg1[0..<tc[0].arg1_len];
+  a2 := cast(string)tc[0].arg2[0..<tc[0].arg2_len];
+
+  if k == ToolKind.set_theme {
+    if wm_apply_theme(wm, a1) {
+      p := svm_append_str(out_msg, 0, "OK: theme=");
+      p = svm_append_str(out_msg, p, a1);
+      wm_chat_push(wm, wm[0].theme.ok, cast(string)out_msg[0..<p]);
+      return p;
+    }
+    return svm_append_str(out_msg, 0, "ERR: unknown theme preset");
+  }
+
+  if k == ToolKind.app_list {
+    return app_reg_list(reg, out_msg);
+  }
+
+  if k == ToolKind.app_read {
+    n := app_reg_read(reg, a1, out_msg);
+    if n < 0 {
+      return svm_append_str(out_msg, 0, "ERR: app not found");
+    }
+    return n;
+  }
+
+  if k == ToolKind.app_write {
+    ok := app_reg_write(reg, comp, scratch, a1, a2, wres);
+    n := svm_append_str(out_msg, 0, cast(string)wres[0].msg[0..<wres[0].msg_len]);
+    if ok {
+      wm[0].tab = WmRightTab.app;
+      wm_chat_push(wm, wm[0].theme.ok, cast(string)out_msg[0..<n]);
+    } else {
+      wm_chat_push(wm, wm[0].theme.err, cast(string)out_msg[0..<n]);
+    }
+    return n;
+  }
+
+  if k == ToolKind.read_web_ui {
+    n := ifx wm[0].web_ui_len < out_msg.count then wm[0].web_ui_len else out_msg.count;
+    for i: 0..<n { out_msg[i] = wm[0].web_ui[i]; }
+    return n;
+  }
+
+  if k == ToolKind.patch_web_ui {
+    if wm_patch_web_ui(wm, a1, a2) {
+      p := svm_append_str(out_msg, 0, "OK: web_ui patched (patches=");
+      p = svm_append_dec(out_msg, p, cast(int)wm[0].web_ui_patches);
+      p = svm_append_str(out_msg, p, ")");
+      wm_chat_push(wm, wm[0].theme.ok, cast(string)out_msg[0..<p]);
+      return p;
+    }
+    return svm_append_str(out_msg, 0, "ERR: patch_web_ui find string missing or exceeds bounds");
+  }
+
+  return svm_append_str(out_msg, 0, "ERR: unhandled tool");
+}
+
+// ---- Split-Pane GOP Frame Compositor (1280x800 or Native GOP) ----
+
+wm_render_frame :: (
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  fb: [] u32,
+  exec_res: [] SvmExecResult
+) #effects(reads, writes, traps) {
+  if wm.count < 1 || !wm[0].initialized { return; }
+  fw := wm[0].fb_w;
+  fh := wm[0].fb_h;
+  fs := wm[0].fb_stride;
+  sx := wm[0].split_x;
+  th := wm[0].theme;
+
+  os_ctx_sync_telemetry(wm[0].api_ctx[..], wm[0].gpu_tel, wm[0].gpu_tdp_w, llm_state_get_info(wm[0].llm));
+
+  // 1. Background + Top 32 px Hardware Telemetry Strip
+  os_fb_fill_rect(fb, fw, fh, fs, 0, 0, fw, fh, 0, 0, fw, fh, th.bg);
+  os_fb_fill_rect(fb, fw, fh, fs, 0, 0, fw, WM_TOP_STRIP_H, 0, 0, fw, WM_TOP_STRIP_H, th.strip_bg);
+  os_fb_fill_rect(fb, fw, fh, fs, 0, 0, fw, WM_TOP_STRIP_H, 0, WM_TOP_STRIP_H - 1, fw, 1, th.border);
+
+  strip: [128] u8;
+  sp := 0;
+  sp = svm_append_str(strip[..], sp, "OAOS M3 [");
+  sp = svm_append_str(strip[..], sp, cast(string)th.name[0..<th.name_len]);
+  sp = svm_append_str(strip[..], sp, "] GPU:");
+  sp = svm_append_dec(strip[..], sp, cast(int)wm[0].api_ctx[0].gpu_temp_c);
+  sp = svm_append_str(strip[..], sp, "C ");
+  sp = svm_append_dec(strip[..], sp, cast(int)wm[0].api_ctx[0].gpu_watts);
+  sp = svm_append_str(strip[..], sp, "W VRAM:");
+  sp = svm_append_dec(strip[..], sp, cast(int)wm[0].api_ctx[0].vram_used_mb);
+  sp = svm_append_str(strip[..], sp, "MB TPS:");
+  sp = svm_append_dec(strip[..], sp, cast(int)(wm[0].api_ctx[0].tps_x10 / 10));
+  sp = svm_append_str(strip[..], sp, " CTX:");
+  sp = svm_append_dec(strip[..], sp, cast(int)wm[0].api_ctx[0].ctx_pos);
+  os_fb_draw_text_scale(fb, fw, fh, fs, 0, 0, fw, WM_TOP_STRIP_H, 12, 8, cast(string)strip[0..<sp], th.accent, 1);
+
+  // 2. Left Persistent Chat Pane
+  left_w := sx - th.border_px;
+  os_fb_fill_rect(fb, fw, fh, fs, 0, WM_TOP_STRIP_H, left_w, fh - WM_TOP_STRIP_H, 0, WM_TOP_STRIP_H, left_w, fh - WM_TOP_STRIP_H, th.panel_bg);
+  os_fb_draw_text_scale(fb, fw, fh, fs, 0, WM_TOP_STRIP_H, left_w, 28, 12, WM_TOP_STRIP_H + 6, "CHAT: QWEN4-35B-A3B", th.accent, 1);
+  os_fb_fill_rect(fb, fw, fh, fs, 0, WM_TOP_STRIP_H, left_w, fh - WM_TOP_STRIP_H, 0, WM_TOP_STRIP_H + 27, left_w, 1, th.border);
+
+  for i: 0..<wm[0].chat_count {
+    ly := cast(s32)(WM_TOP_STRIP_H + 34 + i * 20);
+    if ly + 16 >= fh - 28 { break; }
+    cl := wm[0].chat_lines[i];
+    os_fb_draw_text_scale(fb, fw, fh, fs, 8, WM_TOP_STRIP_H + 30, left_w - 16, fh - WM_TOP_STRIP_H - 60, 12, ly, cast(string)cl.text[0..<cl.len], cl.color, 1);
+  }
+  os_fb_draw_text_scale(fb, fw, fh, fs, 0, fh - 28, left_w, 28, 12, fh - 22, "> RING0 READY", th.muted, 1);
+
+  // 3. Vertical Divider
+  os_fb_fill_rect(fb, fw, fh, fs, 0, WM_TOP_STRIP_H, fw, fh - WM_TOP_STRIP_H, left_w, WM_TOP_STRIP_H, th.border_px, fh - WM_TOP_STRIP_H, th.border);
+
+  // 4. Right Tab Bar: [F1:HUD] [F2:APPS] [F3:<ActiveApp>]
+  rw := fw - sx;
+  os_fb_fill_rect(fb, fw, fh, fs, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, th.strip_bg);
+  os_fb_fill_rect(fb, fw, fh, fs, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, sx, WM_TOP_STRIP_H + WM_TAB_BAR_H - 1, rw, 1, th.border);
+
+  c_f1 := ifx wm[0].tab == WmRightTab.hud then th.accent else th.muted;
+  c_f2 := ifx wm[0].tab == WmRightTab.apps then th.accent else th.muted;
+  c_f3 := ifx wm[0].tab == WmRightTab.app then th.accent else th.muted;
+  os_fb_draw_text_scale(fb, fw, fh, fs, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, sx + 10, WM_TOP_STRIP_H + 6, "[F1:HUD]", c_f1, 1);
+  os_fb_draw_text_scale(fb, fw, fh, fs, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, sx + 92, WM_TOP_STRIP_H + 6, "[F2:APPS]", c_f2, 1);
+
+  t3: [64] u8;
+  tp := svm_append_str(t3[..], 0, "[F3:");
+  aname := ifx reg.count > 0 && reg[0].active_slot >= 0 then app_slot_name(reg, reg[0].active_slot) else "NONE";
+  tp = svm_append_str(t3[..], tp, aname);
+  tp = svm_append_str(t3[..], tp, "]");
+  os_fb_draw_text_scale(fb, fw, fh, fs, sx, WM_TOP_STRIP_H, rw, WM_TAB_BAR_H, sx + 182, WM_TOP_STRIP_H + 6, cast(string)t3[0..<tp], c_f3, 1);
+
+  // 5. Right Clipped Viewport
+  vx := sx + 2;
+  vy := cast(s32)(WM_TOP_STRIP_H + WM_TAB_BAR_H + 2);
+  vw := fw - vx - 2;
+  vh := fh - vy - 2;
+
+  if wm[0].tab == WmRightTab.hud {
+    os_fb_fill_rect(fb, fw, fh, fs, vx, vy, vw, vh, vx, vy, vw, vh, th.bg);
+    os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 12, "TELEMETRY HUD", th.accent, 2);
+    os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 58, "GPU TEMP C:", th.muted, 1);
+    os_fb_draw_num(fb, fw, fh, fs, vx, vy, vw, vh, vx + 120, vy + 58, wm[0].api_ctx[0].gpu_temp_c, th.ok);
+    os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 82, "GPU WATTS:", th.muted, 1);
+    os_fb_draw_num(fb, fw, fh, fs, vx, vy, vw, vh, vx + 120, vy + 82, wm[0].api_ctx[0].gpu_watts, th.warn);
+    os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 106, "HTTP REQS:", th.muted, 1);
+    os_fb_draw_num(fb, fw, fh, fs, vx, vy, vw, vh, vx + 120, vy + 106, cast(s32)wm[0].http_requests, th.accent);
+  } else if wm[0].tab == WmRightTab.apps {
+    os_fb_fill_rect(fb, fw, fh, fs, vx, vy, vw, vh, vx, vy, vw, vh, th.bg);
+    os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 12, "APPS REGISTRY (16 SLOTS)", th.accent, 1);
+    row_y := vy + 40;
+    for i: 0..<SVM_MAX_APPS {
+      if reg.count < 1 || !reg[0].slots[i].occupied { continue; }
+      rcol := ifx reg[0].slots[i].faulted then th.err else ifx i == reg[0].active_slot then th.ok else th.text;
+      os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, row_y, app_slot_name(reg, i), rcol, 1);
+      row_y += 22;
+    }
+  } else if reg.count > 0 && reg[0].active_slot >= 0 {
+    wm[0].api_ctx[0].clip_x = vx;
+    wm[0].api_ctx[0].clip_y = vy;
+    wm[0].api_ctx[0].clip_w = vw;
+    wm[0].api_ctx[0].clip_h = vh;
+    slot := reg[0].active_slot;
+    if reg[0].slots[slot].faulted {
+      os_fb_fill_rect(fb, fw, fh, fs, vx, vy, vw, vh, vx, vy, vw, vh, th.bg);
+      os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 18, "APP ISOLATED FAULT:", th.err, 1);
+      os_fb_draw_text_scale(fb, fw, fh, fs, vx, vy, vw, vh, vx + 14, vy + 42, cast(string)reg[0].slots[slot].last_fault[0..<reg[0].slots[slot].last_fault_len], th.warn, 1);
+    } else {
+      _ = app_reg_draw_slot(reg, slot, wm[0].api_ctx[..], fb, exec_res);
+    }
+  }
+
+  wm[0].frames_rendered += 1;
+}
+
+// ---- Cooperative 60 Hz Tick Interleaved with `llm_ops.decode_step` ----
+
+wm_cooperative_step :: (
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  fb: [] u32,
+  token_id: u32,
+  elapsed_us: u64,
+  now_ms: s32,
+  exec_res: [] SvmExecResult
+) -> LlmStepResult #effects(reads, writes, traps) {
+  // 1. Execute one `llm_ops` decode_step + commit_last
+  toks := [1] u32.[token_id];
+  ds := llm_state_decode_step(wm[0].llm, toks[..], 0, 0, 0x40A00000, cast(u64)token_id * 31, elapsed_us);
+  if !ds.res.ok { return ds.res; }
+  cm := llm_state_commit_last(ds.state);
+  wm[0].llm = cm.state;
+  wm[0].coop_llm_steps += 1;
+
+  // 2. Cooperatively tick active right-pane `#script` app at 60 Hz (>= 16 ms) without freezing!
+  wm[0].api_ctx[0].now_ms = now_ms;
+  os_ctx_sync_telemetry(wm[0].api_ctx[..], wm[0].gpu_tel, wm[0].gpu_tdp_w, llm_state_get_info(wm[0].llm));
+  dt := now_ms - wm[0].last_frame_ms;
+  if dt >= 16 || wm[0].last_frame_ms == 0 {
+    wm[0].last_frame_ms = now_ms;
+    if reg.count > 0 && reg[0].active_slot >= 0 {
+      if app_reg_tick_slot(reg, reg[0].active_slot, ifx dt > 0 then dt else cast(s32)16, wm[0].api_ctx[..], fb, exec_res) {
+        wm[0].coop_app_ticks += 1;
+      }
+    }
+  }
+  return cm.res;
+}
+
+// ---- Unit Tests ----
+
+#test "split_wm renders split panes, switches theme via JSON & Qwen XML, patches web UI, and ticks cooperatively with llm_ops" {
+  wm: [1] WmState;
+  reg: [1] AppRegistry;
+  comp: [1] SvmCompiler;
+  scratch: [1] SvmProgram;
+  wres: [1] AppWriteResult;
+  eres: [1] SvmExecResult;
+  tc: [1] ToolCall;
+  msg: [512] u8;
+  fb: [320 * 240] u32;
+
+  #assert wm_init(wm[..], 320, 240, 320);
+  #assert app_reg_init(reg[..], comp[..], scratch[..], wres[..]);
+
+  // Prefill prompt into `llm_ops`
+  prompt := [3] u32.[151643, 9707, 11];
+  pf := llm_state_prefill(wm[0].llm, prompt[..], 0x40A00000, 0x1234, 2000);
+  #assert pf.res.ok;
+  wm[0].llm = pf.state;
+
+  // Switch theme via JSON tool call -> amber, then Qwen XML -> emerald
+  n1 := wm_exec_tool_call(wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..], "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", msg[..]);
+  #assert cast(string)msg[0..<n1] == "OK: theme=amber" && wm[0].theme.accent == 0xF59E0B;
+  n2 := wm_exec_tool_call(wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..], "<function=set_theme><parameter=theme>emerald</parameter></function>", msg[..]);
+  #assert cast(string)msg[0..<n2] == "OK: theme=emerald" && wm[0].theme.accent == 0x34D399 && wm[0].theme_changes == 2;
+
+  // Interleave 8 `llm_ops.decode_step` calls with 60 Hz active `sysmon` app ticks (20 ms per step)
+  for step: 0..<8 {
+    sr := wm_cooperative_step(wm[..], reg[..], fb[..], cast(u32)(1000 + step), 20000, cast(s32)((step + 1) * 20), eres[..]);
+    #assert sr.ok;
+  }
+  #assert wm[0].coop_llm_steps == 8 && wm[0].coop_app_ticks == 8;
+  #assert wm[0].llm.info.ctx_pos == 11 && reg[0].slots[0].state_mem[0] == 8;
+
+  // Render split pane across all 3 tabs [F1:HUD] [F2:APPS] [F3:sysmon]
+  wm[0].tab = WmRightTab.app;
+  wm_render_frame(wm[..], reg[..], fb[..], eres[..]);
+  // Verify top strip uses emerald strip_bg (0x0F291B) and left chat uses emerald panel_bg (0x0A1C12)
+  #assert fb[1 * 320 + 1] == 0x0F291B;
+  #assert fb[64 * 320 + 2] == 0x0A1C12;
+
+  wm[0].tab = WmRightTab.hud;
+  wm_render_frame(wm[..], reg[..], fb[..], eres[..]);
+  wm[0].tab = WmRightTab.apps;
+  wm_render_frame(wm[..], reg[..], fb[..], eres[..]);
+  #assert wm[0].frames_rendered == 3;
+
+  // Live patch_web_ui via Qwen XML tool call!
+  p_xml := "<function=patch_web_ui><parameter=find>OpenAgents OS Ring-0 Console</parameter><parameter=replace>OpenAgents OS Live Self-Evolved UI</parameter></function>";
+  np := wm_exec_tool_call(wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..], p_xml, msg[..]);
+  #assert np > 0 && wm[0].web_ui_patches == 1;
+  #assert wm_find_sub(wm[0].web_ui[..], wm[0].web_ui_len, "Live Self-Evolved UI") >= 0;
+}

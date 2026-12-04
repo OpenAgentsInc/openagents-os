@@ -1,0 +1,394 @@
+// OpenAgents OS: 16-Slot RAM App Registry & Atomic `coax compat` Hot-Reload.
+//
+// Preloads the live starter `sysmon` `#script` app, compiles/validates upgrades
+// off-slot into scratch storage, runs `#authority` `svm_check_state_compat` &
+// `svm_hot_reload_verdict`, preserves live `#persisted` state across compatible
+// (exact or additive defaulted) upgrades, keeps the prior running app 100%
+// untouched on any compile/policy error, and returns exact `Line N: E0xxx`
+// diagnostics for single-turn self-repair.
+//
+// 100% `--freestanding --no-float` clean, zero libc.
+#load "../policy/script-vm-policy.coax";
+#load "os_api.coax";
+#load "../../bare/vm/script_vm.coax";
+
+APP_MAX_SOURCE_BYTES :: 4096;
+
+AppSlot :: struct {
+  occupied: bool;
+  running: bool;
+  faulted: bool;
+  name: [48] u8;
+  name_len: int;
+  source: [4096] u8;
+  source_len: int;
+  state_mem: [256] s32;
+  reloads: u32;
+  ticks_run: u64;
+  last_ops: int;
+  last_compat: SvmStateCompat;
+  last_fault: [96] u8;
+  last_fault_len: int;
+}
+
+AppRegistry :: struct {
+  initialized: bool;
+  active_slot: int;
+  slot_count: int;
+  slots: [16] AppSlot;
+  progs: [16] SvmProgram;
+}
+
+AppWriteResult :: struct {
+  ok: bool;
+  slot: int;
+  kept_prior: bool;
+  compat: SvmStateCompat;
+  err: SvmErrCode;
+  msg: [160] u8;
+  msg_len: int;
+}
+
+// Built-in starter `#script` system monitor preloaded at slot 0 on OS boot.
+APP_STARTER_SYSMON :: "#script \"sysmon\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  ticks: s32 = 0;\n  peak_temp: s32 = 0;\n  peak_tps: s32 = 0;\n}\ndraw_bar :: (x: s32, y: s32, w: s32, color: s32) #effects(reads, writes, traps) {\n  os_box(x, y, 220, 18, 0x334155);\n  bw := w;\n  if bw < 2 { bw = 2; }\n  if bw > 216 { bw = 216; }\n  os_rect(x + 2, y + 2, bw, 14, color);\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].ticks += 1;\n  t := os_gpu_temp_c();\n  if t > st[0].peak_temp { st[0].peak_temp = t; }\n  tps := os_tps_x10();\n  if tps > st[0].peak_tps { st[0].peak_tps = tps; }\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x0B1018);\n  os_text2(16, 12, \"SYSMON\", 0x38BDF8);\n  os_text(16, 56, \"TICKS:\", 0x94A3B8);\n  os_num(96, 56, st[0].ticks, 0xE2E8F0);\n  os_text(16, 80, \"GPU C:\", 0x94A3B8);\n  os_num(96, 80, os_gpu_temp_c(), 0x22C55E);\n  draw_bar(16, 102, os_gpu_temp_c() * 2, 0x22C55E);\n  os_text(16, 132, \"WATTS:\", 0x94A3B8);\n  os_num(96, 132, os_gpu_watts(), 0xF59E0B);\n  os_text(16, 156, \"VRAM MB:\", 0x94A3B8);\n  os_num(96, 156, os_vram_used_mb(), 0x38BDF8);\n  os_text(16, 180, \"TPS X10:\", 0x94A3B8);\n  os_num(96, 180, os_tps_x10(), 0xA855F7);\n  os_text(16, 204, \"CTX POS:\", 0x94A3B8);\n  os_num(96, 204, os_ctx_pos(), 0xE2E8F0);\n}\n";
+
+// ---- Registry Lookup & Lifecycle ----
+
+app_slot_name :: (reg: [] AppRegistry, idx: int) -> string #effects(reads, traps) {
+  if reg.count < 1 || idx < 0 || idx >= SVM_MAX_APPS || !reg[0].slots[idx].occupied {
+    return "";
+  }
+  return cast(string)reg[0].slots[idx].name[0..<reg[0].slots[idx].name_len];
+}
+
+app_reg_find :: (reg: [] AppRegistry, name: string) -> int #effects(reads, traps) {
+  if reg.count < 1 || name.count < 1 { return -1; }
+  for i: 0..<SVM_MAX_APPS {
+    if reg[0].slots[i].occupied && app_slot_name(reg, i) == name {
+      return i;
+    }
+  }
+  return -1;
+}
+
+app_reg_init :: (reg: [] AppRegistry, comp: [] SvmCompiler, scratch: [] SvmProgram, out_res: [] AppWriteResult) -> bool #effects(reads, writes, traps) {
+  if reg.count < 1 { return false; }
+  reg[0] = AppRegistry.{ initialized = true, active_slot = -1, slot_count = 0 };
+  ok := app_reg_write(reg, comp, scratch, "sysmon", APP_STARTER_SYSMON, out_res);
+  return ok;
+}
+
+app_compat_name :: (c: SvmStateCompat) -> string #effects(computes) {
+  if c == SvmStateCompat.preserve_exact { return "preserve_exact"; }
+  if c == SvmStateCompat.preserve_additive { return "preserve_additive"; }
+  if c == SvmStateCompat.reset_incompatible { return "reset_incompatible"; }
+  return "invalid";
+}
+
+app_copy_program :: (dst: [] SvmProgram, src: [] SvmProgram) #effects(reads, writes, traps) {
+  dst[0].valid = src[0].valid;
+  dst[0].err = src[0].err;
+  dst[0].err_line = src[0].err_line;
+  dst[0].diag_len = src[0].diag_len;
+  for i: 0..<src[0].diag_len { dst[0].diag[i] = src[0].diag[i]; }
+  dst[0].script_name_len = src[0].script_name_len;
+  for i: 0..<src[0].script_name_len { dst[0].script_name[i] = src[0].script_name[i]; }
+  dst[0].has_state = src[0].has_state;
+  dst[0].state_type_hash = src[0].state_type_hash;
+  dst[0].state_bytes = src[0].state_bytes;
+  dst[0].state_words = src[0].state_words;
+  dst[0].field_count = src[0].field_count;
+  for i: 0..<src[0].field_count { dst[0].fields[i] = src[0].fields[i]; }
+  dst[0].proc_count = src[0].proc_count;
+  for i: 0..<src[0].proc_count { dst[0].procs[i] = src[0].procs[i]; }
+  dst[0].entry_on_tick = src[0].entry_on_tick;
+  dst[0].entry_on_draw = src[0].entry_on_draw;
+  dst[0].entry_on_key = src[0].entry_on_key;
+  dst[0].code_len = src[0].code_len;
+  for i: 0..<src[0].code_len { dst[0].code[i] = src[0].code[i]; }
+  dst[0].str_count = src[0].str_count;
+  for i: 0..<src[0].str_count { dst[0].str_spans[i] = src[0].str_spans[i]; }
+  dst[0].str_pool_len = src[0].str_pool_len;
+  for i: 0..<src[0].str_pool_len { dst[0].str_pool[i] = src[0].str_pool[i]; }
+}
+
+// Atomic compile + #authority compat check + hot-reload into the 16-slot registry.
+// On ANY compile/policy error, the prior running slot remains 100% untouched!
+app_reg_write :: (
+  reg: [] AppRegistry,
+  comp: [] SvmCompiler,
+  scratch: [] SvmProgram,
+  name: string,
+  source: string,
+  out_res: [] AppWriteResult
+) -> bool #effects(reads, writes, traps) {
+  if out_res.count < 1 { return false; }
+  out_res[0] = AppWriteResult.{ slot = -1, err = SvmErrCode.syntax };
+  if reg.count < 1 || comp.count < 1 || scratch.count < 1 { return false; }
+
+  if !svm_script_name_valid(name) {
+    out_res[0].err = SvmErrCode.e0980_directive;
+    out_res[0].msg_len = svm_append_str(out_res[0].msg[..], 0, "Line 1: E0980 invalid app name");
+    return false;
+  }
+  if source.count < 1 || source.count > APP_MAX_SOURCE_BYTES {
+    out_res[0].err = SvmErrCode.code_too_large;
+    out_res[0].msg_len = svm_append_str(out_res[0].msg[..], 0, "Line 1: E0101 source exceeds 4096-byte app buffer");
+    return false;
+  }
+
+  existing := app_reg_find(reg, name);
+  has_prior := existing >= 0;
+  target_slot := existing;
+  if !has_prior {
+    for i: 0..<SVM_MAX_APPS {
+      if !reg[0].slots[i].occupied {
+        target_slot = i;
+        break;
+      }
+    }
+  }
+
+  // Compile off-slot into scratch so live slot is NEVER dirtied on error.
+  compiled := svm_compile(source, comp, scratch);
+  comp_err := ifx compiled then SvmErrCode.ok else scratch[0].err;
+
+  compat := SvmStateCompat.preserve_exact;
+  old_field_count := 0;
+  if compiled && has_prior {
+    old_descs: [32] SvmFieldDesc;
+    new_descs: [32] SvmFieldDesc;
+    old_fc := reg[0].progs[target_slot].field_count;
+    new_fc := scratch[0].field_count;
+    old_field_count = old_fc;
+    for i: 0..<old_fc { old_descs[i] = reg[0].progs[target_slot].fields[i].desc; }
+    for i: 0..<new_fc { new_descs[i] = scratch[0].fields[i].desc; }
+    compat = svm_check_state_compat(
+      old_descs[0..<old_fc],
+      new_descs[0..<new_fc],
+      reg[0].progs[target_slot].state_bytes,
+      scratch[0].state_bytes
+    );
+  }
+
+  verdict := svm_hot_reload_verdict(target_slot, has_prior, comp_err, compat);
+  if !verdict.commit {
+    out_res[0].ok = false;
+    out_res[0].slot = target_slot;
+    out_res[0].kept_prior = verdict.keep_prior;
+    out_res[0].compat = verdict.compat;
+    out_res[0].err = verdict.err;
+    if !compiled && scratch[0].diag_len > 0 {
+      out_res[0].msg_len = svm_append_str(
+        out_res[0].msg[..],
+        0,
+        cast(string)scratch[0].diag[0..<scratch[0].diag_len]
+      );
+    } else if verdict.err == SvmErrCode.registry_full {
+      out_res[0].msg_len = svm_append_str(out_res[0].msg[..], 0, "Line 1: E0106 app registry full (max 16 slots)");
+    } else {
+      out_res[0].msg_len = svm_append_str(out_res[0].msg[..], 0, "Line 1: E0985 persisted state refused");
+    }
+    return false;
+  }
+
+  // Commit atomically into `target_slot`.
+  if !has_prior {
+    reg[0].slots[target_slot] = AppSlot.{};
+    reg[0].slot_count += 1;
+  }
+  reg[0].slots[target_slot].occupied = true;
+  reg[0].slots[target_slot].running = true;
+  reg[0].slots[target_slot].faulted = false;
+  reg[0].slots[target_slot].last_fault_len = 0;
+
+  for i: 0..<name.count { reg[0].slots[target_slot].name[i] = name[i]; }
+  reg[0].slots[target_slot].name_len = name.count;
+  for i: 0..<source.count { reg[0].slots[target_slot].source[i] = source[i]; }
+  reg[0].slots[target_slot].source_len = source.count;
+  app_copy_program(reg[0].progs[target_slot..<(target_slot + 1)], scratch);
+  reg[0].slots[target_slot].last_compat = verdict.compat;
+  reg[0].slots[target_slot].reloads += 1;
+
+  // Apply #persisted state migration according to #authority compat verdict!
+  if !has_prior || verdict.compat == SvmStateCompat.reset_incompatible {
+    for w: 0..<SVM_VM_MAX_STATE_W { reg[0].slots[target_slot].state_mem[w] = 0; }
+    svm_init_state_defaults(scratch, reg[0].slots[target_slot].state_mem[..], 0);
+  } else if verdict.compat == SvmStateCompat.preserve_additive {
+    // Existing live words `0..<old_words` stay 100% intact; initialize ONLY added trailing fields!
+    svm_init_state_defaults(scratch, reg[0].slots[target_slot].state_mem[..], old_field_count);
+  }
+  // `preserve_exact`: leave 100% of live `state_mem` untouched!
+
+  reg[0].active_slot = target_slot;
+
+  p := 0;
+  p = svm_append_str(out_res[0].msg[..], p, "OK: app '");
+  p = svm_append_str(out_res[0].msg[..], p, name);
+  p = svm_append_str(out_res[0].msg[..], p, "' slot=");
+  p = svm_append_dec(out_res[0].msg[..], p, target_slot);
+  p = svm_append_str(out_res[0].msg[..], p, " insns=");
+  p = svm_append_dec(out_res[0].msg[..], p, scratch[0].code_len);
+  p = svm_append_str(out_res[0].msg[..], p, " compat=");
+  p = svm_append_str(out_res[0].msg[..], p, app_compat_name(verdict.compat));
+
+  out_res[0].ok = true;
+  out_res[0].slot = target_slot;
+  out_res[0].kept_prior = false;
+  out_res[0].compat = verdict.compat;
+  out_res[0].err = SvmErrCode.ok;
+  out_res[0].msg_len = p;
+  return true;
+}
+
+app_reg_read :: (reg: [] AppRegistry, name: string, out_buf: [] u8) -> int #effects(reads, writes, traps) {
+  idx := app_reg_find(reg, name);
+  if idx < 0 { return -1; }
+  n := reg[0].slots[idx].source_len;
+  if n > out_buf.count { n = out_buf.count; }
+  for i: 0..<n { out_buf[i] = reg[0].slots[idx].source[i]; }
+  return n;
+}
+
+app_reg_list :: (reg: [] AppRegistry, out_buf: [] u8) -> int #effects(reads, writes, traps) {
+  if reg.count < 1 { return 0; }
+  p := 0;
+  for i: 0..<SVM_MAX_APPS {
+    if !reg[0].slots[i].occupied { continue; }
+    p = svm_append_str(out_buf, p, "[");
+    p = svm_append_dec(out_buf, p, i);
+    p = svm_append_str(out_buf, p, "] ");
+    p = svm_append_str(out_buf, p, app_slot_name(reg, i));
+    p = svm_append_str(out_buf, p, " insns=");
+    p = svm_append_dec(out_buf, p, reg[0].progs[i].code_len);
+    p = svm_append_str(out_buf, p, " state=");
+    p = svm_append_dec(out_buf, p, cast(int)reg[0].progs[i].state_bytes);
+    p = svm_append_str(out_buf, p, "B ");
+    if reg[0].slots[i].faulted {
+      p = svm_append_str(out_buf, p, "FAULT\n");
+    } else if i == reg[0].active_slot {
+      p = svm_append_str(out_buf, p, "ACTIVE\n");
+    } else {
+      p = svm_append_str(out_buf, p, "READY\n");
+    }
+  }
+  return p;
+}
+
+app_reg_record_fault :: (reg: [] AppRegistry, slot: int, res: [] SvmExecResult) #effects(reads, writes, traps) {
+  reg[0].slots[slot].faulted = true;
+  reg[0].slots[slot].running = false;
+  reg[0].slots[slot].last_ops = res[0].ops_used;
+  n := res[0].fault_len;
+  if n > 96 { n = 96; }
+  for i: 0..<n { reg[0].slots[slot].last_fault[i] = res[0].fault_msg[i]; }
+  reg[0].slots[slot].last_fault_len = n;
+}
+
+app_reg_tick_slot :: (
+  reg: [] AppRegistry,
+  slot: int,
+  dt_ms: s32,
+  api_ctx: [] OsApiCtx,
+  fb: [] u32,
+  exec_res: [] SvmExecResult
+) -> bool #effects(reads, writes, traps) {
+  if reg.count < 1 || slot < 0 || slot >= SVM_MAX_APPS { return false; }
+  if !reg[0].slots[slot].occupied || !reg[0].slots[slot].running || reg[0].slots[slot].faulted {
+    return false;
+  }
+  ep := reg[0].progs[slot].entry_on_tick;
+  if ep < 0 { return true; }
+  ok := svm_exec_proc(reg[0].progs[slot..<(slot + 1)], ep, dt_ms, SVM_MAX_FRAME_OPS, reg[0].slots[slot].state_mem[..], api_ctx, fb, exec_res);
+  reg[0].slots[slot].last_ops = exec_res[0].ops_used;
+  if !ok {
+    app_reg_record_fault(reg, slot, exec_res);
+    return false;
+  }
+  reg[0].slots[slot].ticks_run += 1;
+  return true;
+}
+
+app_reg_draw_slot :: (
+  reg: [] AppRegistry,
+  slot: int,
+  api_ctx: [] OsApiCtx,
+  fb: [] u32,
+  exec_res: [] SvmExecResult
+) -> bool #effects(reads, writes, traps) {
+  if reg.count < 1 || slot < 0 || slot >= SVM_MAX_APPS { return false; }
+  if !reg[0].slots[slot].occupied || !reg[0].slots[slot].running || reg[0].slots[slot].faulted {
+    return false;
+  }
+  ep := reg[0].progs[slot].entry_on_draw;
+  if ep < 0 { return true; }
+  ok := svm_exec_proc(reg[0].progs[slot..<(slot + 1)], ep, 0, SVM_MAX_FRAME_OPS, reg[0].slots[slot].state_mem[..], api_ctx, fb, exec_res);
+  reg[0].slots[slot].last_ops = exec_res[0].ops_used;
+  if !ok {
+    app_reg_record_fault(reg, slot, exec_res);
+    return false;
+  }
+  return true;
+}
+
+// ---- Unit Tests ----
+
+#test "app_registry preloads sysmon, preserves persisted state across hot-reload, and isolates errors/faults" {
+  reg: [1] AppRegistry;
+  comp: [1] SvmCompiler;
+  scratch: [1] SvmProgram;
+  wres: [1] AppWriteResult;
+  eres: [1] SvmExecResult;
+  fb: [4096] u32;
+  ctx := [1] OsApiCtx.[os_ctx_init(64, 64, 64, 0, 0, 64, 64)];
+  ctx[0].gpu_temp_c = 55;
+  ctx[0].tps_x10 = 380;
+
+  // 1. Preload starter sysmon at slot 0 and tick it
+  #assert app_reg_init(reg[..], comp[..], scratch[..], wres[..]);
+  #assert reg[0].slot_count == 1 && reg[0].active_slot == 0;
+  #assert app_slot_name(reg[..], 0) == "sysmon";
+  #assert app_reg_tick_slot(reg[..], 0, 16, ctx[..], fb[..], eres[..]);
+  #assert app_reg_draw_slot(reg[..], 0, ctx[..], fb[..], eres[..]);
+  #assert reg[0].slots[0].state_mem[0] == 1 && reg[0].slots[0].state_mem[1] == 55;
+
+  // 2. Write interactive game `pong` v1 to slot 1 and tick 5 times
+  pong_v1 := "#script \"pong\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  bx: s32 = 10;\n  score: s32 = 0;\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].bx += 4;\n  st[0].score += 1;\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x090D16);\n  os_rect(st[0].bx, 10, 8, 8, 0xF59E0B);\n}\n";
+  #assert app_reg_write(reg[..], comp[..], scratch[..], "pong", pong_v1, wres[..]);
+  #assert wres[0].slot == 1 && reg[0].active_slot == 1;
+  for i: 0..<5 {
+    #assert app_reg_tick_slot(reg[..], 1, 16, ctx[..], fb[..], eres[..]);
+  }
+  #assert reg[0].slots[1].state_mem[0] == 30 && reg[0].slots[1].state_mem[1] == 5;
+
+  // 3. Hot-reload `pong` v2 adding defaulted `combo: s32 = 7;` -> preserve_additive keeps bx=30, score=5!
+  pong_v2 := "#script \"pong\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  bx: s32 = 10;\n  score: s32 = 0;\n  combo: s32 = 7;\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].bx += 2;\n  st[0].score += st[0].combo;\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x090D16);\n  os_rect(st[0].bx, 10, 10, 10, 0x22C55E);\n}\n";
+  #assert app_reg_write(reg[..], comp[..], scratch[..], "pong", pong_v2, wres[..]);
+  #assert wres[0].compat == SvmStateCompat.preserve_additive;
+  #assert reg[0].slots[1].state_mem[0] == 30 && reg[0].slots[1].state_mem[1] == 5 && reg[0].slots[1].state_mem[2] == 7;
+  #assert app_reg_tick_slot(reg[..], 1, 16, ctx[..], fb[..], eres[..]);
+  #assert reg[0].slots[1].state_mem[0] == 32 && reg[0].slots[1].state_mem[1] == 12;
+
+  // 4. Inject syntax error & recursion into `pong` -> prior running v2 stays 100% alive!
+  bad_syn := "#script \"pong\";\non_tick :: (dt_ms: s32) {\n  x := 1\n}\n";
+  #assert !app_reg_write(reg[..], comp[..], scratch[..], "pong", bad_syn, wres[..]);
+  #assert wres[0].kept_prior && wres[0].err == SvmErrCode.syntax;
+  #assert reg[0].slots[1].running && reg[0].slots[1].state_mem[1] == 12;
+  #assert app_reg_tick_slot(reg[..], 1, 16, ctx[..], fb[..], eres[..]);
+  #assert reg[0].slots[1].state_mem[1] == 19;
+
+  bad_rec := "#script \"pong\";\nf :: (n: s32) -> s32 { return f(n); }\non_tick :: (dt_ms: s32) { y := f(dt_ms); }\n";
+  #assert !app_reg_write(reg[..], comp[..], scratch[..], "pong", bad_rec, wres[..]);
+  #assert wres[0].kept_prior && wres[0].err == SvmErrCode.e0983_recursion;
+  #assert reg[0].slots[1].state_mem[1] == 19;
+
+  // 5. Write a faulting app into slot 2 -> faults ONLY slot 2, leaving slot 0 (sysmon) & slot 1 (pong) alive!
+  fault_src := "#script \"faulty\";\nAppState :: struct #persisted { a: [2] s32; }\non_tick :: (st: [] AppState, dt_ms: s32) { st[0].a[9] = dt_ms; }\n";
+  #assert app_reg_write(reg[..], comp[..], scratch[..], "faulty", fault_src, wres[..]);
+  #assert wres[0].slot == 2;
+  #assert !app_reg_tick_slot(reg[..], 2, 16, ctx[..], fb[..], eres[..]);
+  #assert reg[0].slots[2].faulted && !reg[0].slots[2].running;
+  #assert reg[0].slots[0].running && reg[0].slots[1].running;
+  #assert app_reg_tick_slot(reg[..], 1, 16, ctx[..], fb[..], eres[..]);
+  #assert reg[0].slots[1].state_mem[1] == 26;
+}

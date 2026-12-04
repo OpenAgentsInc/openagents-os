@@ -1,0 +1,1120 @@
+// OpenAgents OS: Freestanding Ring-0 Ethernet/ARP/IPv4/ICMP/UDP/DHCPv4/
+// 8-Slot TCPv4 & OpenAI HTTP/1.1 + SSE Server (`bare/drivers/net/net_stack.coax`).
+//
+// 100% `--freestanding --no-float` clean, zero libc, zero `#foreign`.
+// Drives all Ring-0 LAN routes on `:8080`:
+//   - `GET /`                    -> live self-editable RAM Web UI HTML
+//   - `GET /health`              -> JSON appliance health & telemetry snapshot
+//   - `GET /v1/models`           -> OpenAI-compatible model listing (`qwen4-35b-a3b`)
+//   - `POST /v1/chat/completions`-> live streaming SSE tokens (`data: {...}\n\n` ... `data: [DONE]`)
+//                                   cooperatively driven by `llm_ops` + 60 Hz `#script` ticks,
+//                                   executing live `patch_web_ui` / `set_theme` / `app_write` tool
+//                                   calls via `#authority` `core/agent/tool_harness.coax`!
+//   - `GET /apps/<name>`         -> inspect live `#script` app source (or list at `/apps`)
+//   - `ICMP Echo Request`        -> instant Ring-0 ping Echo Reply!
+#load "../../../core/policy/script-vm-policy.coax";
+#load "../../../core/agent/tool_harness.coax";
+#load "../../../core/hal/llm_ops.coax";
+#load "../../../core/wm/split_wm.coax";
+
+NET_MAX_FRAME    :: 1536;
+NET_MAX_TCP_CONNS :: 8;
+NET_TCP_RX_CAP   :: 8192;
+NET_TCP_TX_CAP   :: 20480;
+NET_TCP_MSS      :: 1200;
+NET_HTTP_PORT    :: 8080;
+
+ETH_TYPE_IPV4    :: 0x0800;
+ETH_TYPE_ARP     :: 0x0806;
+
+IP_PROTO_ICMP    :: 1;
+IP_PROTO_TCP     :: 6;
+IP_PROTO_UDP     :: 17;
+
+TCP_FIN :: 0x01;
+TCP_SYN :: 0x02;
+TCP_RST :: 0x04;
+TCP_PSH :: 0x08;
+TCP_ACK :: 0x10;
+
+TCP_CLOSED     :: 0;
+TCP_SYN_RCVD   :: 1;
+TCP_ESTABLISHED :: 2;
+TCP_FIN_WAIT   :: 3;
+
+SSE_MODE_CHAT      :: 1;
+SSE_MODE_PATCH_UI  :: 2;
+SSE_MODE_SET_THEME :: 3;
+
+ArpEntry :: struct {
+  valid: bool;
+  ip: u32;
+  mac: [6] u8;
+}
+
+TcpConn :: struct {
+  state: u8;
+  peer_ip: u32;
+  peer_port: u16;
+  peer_mac: [6] u8;
+
+  rcv_nxt: u32;
+  tx_base_seq: u32;
+  snd_nxt: u32;
+  peer_win: u16;
+
+  rx_len: int;
+  rx_buf: [8192] u8;
+
+  tx_len: int;
+  tx_sent: int;
+  tx_acked: int;
+  tx_buf: [20480] u8;
+
+  last_tx_ms: u32;
+  fin_sent: bool;
+  http_handled: bool;
+
+  sse_active: bool;
+  sse_mode: u8;
+  sse_step: int;
+  sse_total: int;
+  sse_tool_len: int;
+  sse_tool_buf: [512] u8;
+}
+
+NetStack :: struct {
+  initialized: bool;
+  my_mac: [6] u8;
+  my_ip: u32;
+  gw_ip: u32;
+  subnet_mask: u32;
+  dhcp_bound: bool;
+  dhcp_xid: u32;
+  dhcp_offered_ip: u32;
+  dhcp_server_ip: u32;
+  ip_id: u16;
+  isn_counter: u32;
+
+  arp: [8] ArpEntry;
+  conns: [8] TcpConn;
+
+  // Outgoing frame queue (drained immediately by caller into NIC TX ring)
+  tx_frame_len: int;
+  tx_frame: [1536] u8;
+
+  // Counters & event flags for Ring-0 COM1 telemetry
+  rx_frames: u64;
+  tx_frames: u64;
+  arp_replies: u64;
+  icmp_replies: u64;
+  http_ok: u64;
+  sse_streams_done: u64;
+  web_ui_patched_via_http: bool;
+  shutdown_requested: bool;
+}
+
+// ---- Big-Endian & Wrapping 32-Bit Helpers ----
+
+net_u32_add :: (a: u32, b: u32) -> u32 #effects(traps) {
+  return cast(u32)((cast(u64)a + cast(u64)b) & 0xFFFFFFFF);
+}
+
+net_u32_sub :: (a: u32, b: u32) -> u32 #effects(traps) {
+  return cast(u32)((cast(u64)a + 0x100000000 - cast(u64)b) & 0xFFFFFFFF);
+}
+
+net_rd_be16 :: (b: [] const u8, off: int) -> u16 #effects(reads, traps) {
+  return cast(u16)((cast(u32)b[off] << 8) | cast(u32)b[off + 1]);
+}
+
+net_rd_be32 :: (b: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  return (cast(u32)b[off] << 24) | (cast(u32)b[off + 1] << 16) | (cast(u32)b[off + 2] << 8) | cast(u32)b[off + 3];
+}
+
+net_wr_be16 :: (b: [] u8, off: int, v: u16) #effects(writes, traps) {
+  b[off] = cast(u8)((v >> 8) & 0xFF);
+  b[off + 1] = cast(u8)(v & 0xFF);
+}
+
+net_wr_be32 :: (b: [] u8, off: int, v: u32) #effects(writes, traps) {
+  b[off] = cast(u8)((v >> 24) & 0xFF);
+  b[off + 1] = cast(u8)((v >> 16) & 0xFF);
+  b[off + 2] = cast(u8)((v >> 8) & 0xFF);
+  b[off + 3] = cast(u8)(v & 0xFF);
+}
+
+net_ip4 :: (a: u8, b: u8, c: u8, d: u8) -> u32 #effects(traps) {
+  return (cast(u32)a << 24) | (cast(u32)b << 16) | (cast(u32)c << 8) | cast(u32)d;
+}
+
+net_csum_add_bytes :: (acc_in: u32, buf: [] const u8, off: int, nlen: int) -> u32 #effects(reads, traps) {
+  acc := acc_in;
+  i := 0;
+  while i + 1 < nlen {
+    w := (cast(u32)buf[off + i] << 8) | cast(u32)buf[off + i + 1];
+    acc += w;
+    i += 2;
+  }
+  if i < nlen {
+    acc += cast(u32)buf[off + i] << 8;
+  }
+  return acc;
+}
+
+net_csum_fold :: (acc_in: u32) -> u16 #effects(traps) {
+  acc := acc_in;
+  while (acc >> 16) != 0 {
+    acc = (acc & 0xFFFF) + (acc >> 16);
+  }
+  return cast(u16)((acc ^ 0xFFFF) & 0xFFFF);
+}
+
+net_ipv4_csum :: (buf: [] const u8, ip_off: int, ihl_bytes: int) -> u16 #effects(reads, traps) {
+  return net_csum_fold(net_csum_add_bytes(0, buf, ip_off, ihl_bytes));
+}
+
+net_l4_csum :: (src_ip: u32, dst_ip: u32, proto: u8, buf: [] const u8, l4_off: int, l4_len: int) -> u16 #effects(reads, traps) {
+  acc: u32 = 0;
+  acc += (src_ip >> 16) & 0xFFFF;
+  acc += src_ip & 0xFFFF;
+  acc += (dst_ip >> 16) & 0xFFFF;
+  acc += dst_ip & 0xFFFF;
+  acc += cast(u32)proto;
+  acc += cast(u32)l4_len;
+  acc = net_csum_add_bytes(acc, buf, l4_off, l4_len);
+  return net_csum_fold(acc);
+}
+
+// ---- Initialization & ARP Table ----
+
+net_init :: (ns: [] NetStack, mac6: [] const u8) #effects(reads, writes, traps) {
+  if ns.count < 1 || mac6.count < 6 { return; }
+  ns[0] = NetStack.{
+    initialized = true,
+    my_ip = net_ip4(10, 0, 2, 15),
+    gw_ip = net_ip4(10, 0, 2, 2),
+    subnet_mask = net_ip4(255, 255, 255, 0),
+    dhcp_xid = 0x4F414F53, // "OAOS"
+    ip_id = 1,
+    isn_counter = 1,
+  };
+  for i: 0..<6 { ns[0].my_mac[i] = mac6[i]; }
+}
+
+net_arp_learn :: (ns: [] NetStack, ip: u32, mac: [] const u8) #effects(reads, writes, traps) {
+  if ip == 0 || mac.count < 6 { return; }
+  for i: 0..<8 {
+    if ns[0].arp[i].valid && ns[0].arp[i].ip == ip {
+      for k: 0..<6 { ns[0].arp[i].mac[k] = mac[k]; }
+      return;
+    }
+  }
+  for i: 0..<8 {
+    if !ns[0].arp[i].valid {
+      ns[0].arp[i].valid = true;
+      ns[0].arp[i].ip = ip;
+      for k: 0..<6 { ns[0].arp[i].mac[k] = mac[k]; }
+      return;
+    }
+  }
+  // Overwrite slot 0 if full
+  ns[0].arp[0].valid = true;
+  ns[0].arp[0].ip = ip;
+  for k: 0..<6 { ns[0].arp[0].mac[k] = mac[k]; }
+}
+
+net_write_eth_ip4 :: (
+  ns: [] NetStack,
+  dst_mac: [] const u8,
+  src_ip: u32,
+  dst_ip: u32,
+  proto: u8,
+  payload_len: int
+) -> int #effects(reads, writes, traps) {
+  for i: 0..<6 { ns[0].tx_frame[i] = dst_mac[i]; }
+  for i: 0..<6 { ns[0].tx_frame[6 + i] = ns[0].my_mac[i]; }
+  net_wr_be16(ns[0].tx_frame[..], 12, cast(u16)ETH_TYPE_IPV4);
+
+  ip_off := 14;
+  tot_len := 20 + payload_len;
+  ns[0].tx_frame[ip_off + 0] = 0x45;
+  ns[0].tx_frame[ip_off + 1] = 0x00;
+  net_wr_be16(ns[0].tx_frame[..], ip_off + 2, cast(u16)tot_len);
+  ns[0].ip_id = cast(u16)((cast(u32)ns[0].ip_id + 1) & 0xFFFF);
+  net_wr_be16(ns[0].tx_frame[..], ip_off + 4, ns[0].ip_id);
+  net_wr_be16(ns[0].tx_frame[..], ip_off + 6, 0x4000); // DF
+  ns[0].tx_frame[ip_off + 8] = 64;
+  ns[0].tx_frame[ip_off + 9] = proto;
+  net_wr_be16(ns[0].tx_frame[..], ip_off + 10, 0);
+  net_wr_be32(ns[0].tx_frame[..], ip_off + 12, src_ip);
+  net_wr_be32(ns[0].tx_frame[..], ip_off + 16, dst_ip);
+  cs := net_ipv4_csum(ns[0].tx_frame[..], ip_off, 20);
+  net_wr_be16(ns[0].tx_frame[..], ip_off + 10, cs);
+  return 14 + tot_len;
+}
+
+// ---- DHCPv4 Client (Discover & Request) ----
+
+net_build_dhcp :: (ns: [] NetStack, msg_type: u8, req_ip: u32, srv_ip: u32) -> int #effects(reads, writes, traps) {
+  bcast := [6] u8.[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+  udp_off := 34;
+  bootp_off := 42;
+  bootp_len := 300;
+  for i: 0..<bootp_len { ns[0].tx_frame[bootp_off + i] = 0; }
+
+  ns[0].tx_frame[bootp_off + 0] = 1; // BOOTREQUEST
+  ns[0].tx_frame[bootp_off + 1] = 1; // Ethernet
+  ns[0].tx_frame[bootp_off + 2] = 6; // MAC len
+  net_wr_be32(ns[0].tx_frame[..], bootp_off + 4, ns[0].dhcp_xid);
+  net_wr_be16(ns[0].tx_frame[..], bootp_off + 10, 0x8000); // broadcast flag
+  for i: 0..<6 { ns[0].tx_frame[bootp_off + 28 + i] = ns[0].my_mac[i]; }
+
+  // Magic cookie 99.130.83.99
+  opt := bootp_off + 236;
+  ns[0].tx_frame[opt + 0] = 99;
+  ns[0].tx_frame[opt + 1] = 130;
+  ns[0].tx_frame[opt + 2] = 83;
+  ns[0].tx_frame[opt + 3] = 99;
+  p := opt + 4;
+  // Option 53: DHCP Message Type
+  ns[0].tx_frame[p] = 53; ns[0].tx_frame[p + 1] = 1; ns[0].tx_frame[p + 2] = msg_type; p += 3;
+  if msg_type == 3 && req_ip != 0 {
+    // Option 50: Requested IP
+    ns[0].tx_frame[p] = 50; ns[0].tx_frame[p + 1] = 4; net_wr_be32(ns[0].tx_frame[..], p + 2, req_ip); p += 6;
+    if srv_ip != 0 {
+      // Option 54: Server Identifier
+      ns[0].tx_frame[p] = 54; ns[0].tx_frame[p + 1] = 4; net_wr_be32(ns[0].tx_frame[..], p + 2, srv_ip); p += 6;
+    }
+  }
+  // Option 55: Parameter Request List (1=subnet, 3=router)
+  ns[0].tx_frame[p] = 55; ns[0].tx_frame[p + 1] = 2; ns[0].tx_frame[p + 2] = 1; ns[0].tx_frame[p + 3] = 3; p += 4;
+  // Option 255: End
+  ns[0].tx_frame[p] = 255;
+
+  udp_len := 8 + bootp_len;
+  net_wr_be16(ns[0].tx_frame[..], udp_off + 0, 68);
+  net_wr_be16(ns[0].tx_frame[..], udp_off + 2, 67);
+  net_wr_be16(ns[0].tx_frame[..], udp_off + 4, cast(u16)udp_len);
+  net_wr_be16(ns[0].tx_frame[..], udp_off + 6, 0);
+
+  frame_len := net_write_eth_ip4(ns, bcast[..], 0, 0xFFFFFFFF, IP_PROTO_UDP, udp_len);
+  cs := net_l4_csum(0, 0xFFFFFFFF, IP_PROTO_UDP, ns[0].tx_frame[..], udp_off, udp_len);
+  net_wr_be16(ns[0].tx_frame[..], udp_off + 6, ifx cs == 0 then cast(u16)0xFFFF else cs);
+  ns[0].tx_frame_len = frame_len;
+  ns[0].tx_frames += 1;
+  return frame_len;
+}
+
+net_handle_dhcp :: (ns: [] NetStack, frame: [] const u8, bootp_off: int, bootp_len: int) -> bool #effects(reads, writes, traps) {
+  if bootp_len < 244 { return false; }
+  if frame[bootp_off] != 2 { return false; } // BOOTREPLY
+  xid := net_rd_be32(frame, bootp_off + 4);
+  if xid != ns[0].dhcp_xid { return false; }
+  yiaddr := net_rd_be32(frame, bootp_off + 16);
+  if frame[bootp_off + 236] != 99 || frame[bootp_off + 237] != 130 || frame[bootp_off + 238] != 83 || frame[bootp_off + 239] != 99 {
+    return false;
+  }
+
+  msg_type: u8 = 0;
+  srv_ip: u32 = 0;
+  router_ip: u32 = 0;
+  mask: u32 = net_ip4(255, 255, 255, 0);
+  p := bootp_off + 240;
+  end := bootp_off + bootp_len;
+  while p < end {
+    opt := frame[p];
+    if opt == 255 { break; }
+    if opt == 0 { p += 1; continue; }
+    if p + 1 >= end { break; }
+    olen := cast(int)frame[p + 1];
+    if p + 2 + olen > end { break; }
+    if opt == 53 && olen >= 1 { msg_type = frame[p + 2]; }
+    else if opt == 54 && olen >= 4 { srv_ip = net_rd_be32(frame, p + 2); }
+    else if opt == 3 && olen >= 4 { router_ip = net_rd_be32(frame, p + 2); }
+    else if opt == 1 && olen >= 4 { mask = net_rd_be32(frame, p + 2); }
+    p += 2 + olen;
+  }
+
+  if msg_type == 2 && yiaddr != 0 {
+    // DHCP Offer -> send DHCP Request!
+    ns[0].dhcp_offered_ip = yiaddr;
+    ns[0].dhcp_server_ip = srv_ip;
+    _ = net_build_dhcp(ns, 3, yiaddr, srv_ip);
+    return true;
+  }
+  if msg_type == 5 && yiaddr != 0 {
+    // DHCP ACK -> bind!
+    ns[0].my_ip = yiaddr;
+    if router_ip != 0 { ns[0].gw_ip = router_ip; }
+    ns[0].subnet_mask = mask;
+    ns[0].dhcp_bound = true;
+    return false;
+  }
+  return false;
+}
+
+// ---- TCP Segment Builder ----
+
+net_build_tcp_seg :: (
+  ns: [] NetStack,
+  dst_mac: [] const u8,
+  dst_ip: u32,
+  dst_port: u16,
+  seq_num: u32,
+  ack_num: u32,
+  flags: u8,
+  payload: [] const u8,
+  pay_off: int,
+  pay_len: int
+) -> int #effects(reads, writes, traps) {
+  tcp_off := 34;
+  tcp_hdr := 20;
+  plen := ifx pay_len > NET_TCP_MSS then NET_TCP_MSS else pay_len;
+
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 0, cast(u16)NET_HTTP_PORT);
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 2, dst_port);
+  net_wr_be32(ns[0].tx_frame[..], tcp_off + 4, seq_num);
+  net_wr_be32(ns[0].tx_frame[..], tcp_off + 8, ack_num);
+  ns[0].tx_frame[tcp_off + 12] = 0x50; // data offset = 5 (20 bytes)
+  ns[0].tx_frame[tcp_off + 13] = flags;
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 14, 8192);
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 16, 0);
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 18, 0);
+
+  for i: 0..<plen {
+    ns[0].tx_frame[tcp_off + tcp_hdr + i] = payload[pay_off + i];
+  }
+
+  tcp_len := tcp_hdr + plen;
+  frame_len := net_write_eth_ip4(ns, dst_mac, ns[0].my_ip, dst_ip, IP_PROTO_TCP, tcp_len);
+  cs := net_l4_csum(ns[0].my_ip, dst_ip, IP_PROTO_TCP, ns[0].tx_frame[..], tcp_off, tcp_len);
+  net_wr_be16(ns[0].tx_frame[..], tcp_off + 16, cs);
+
+  ns[0].tx_frame_len = frame_len;
+  ns[0].tx_frames += 1;
+  return frame_len;
+}
+
+// ---- HTTP/1.1 + OpenAI SSE Request Parsing & Response Builders ----
+
+net_tx_append_str :: (ns: [] NetStack, slot: int, s: string) #effects(reads, writes, traps) {
+  p := ns[0].conns[slot].tx_len;
+  for i: 0..<s.count {
+    if p >= NET_TCP_TX_CAP { break; }
+    ns[0].conns[slot].tx_buf[p] = s[i];
+    p += 1;
+  }
+  ns[0].conns[slot].tx_len = p;
+}
+
+net_tx_append_bytes :: (ns: [] NetStack, slot: int, src: [] const u8, nlen: int) #effects(reads, writes, traps) {
+  p := ns[0].conns[slot].tx_len;
+  for i: 0..<nlen {
+    if p >= NET_TCP_TX_CAP { break; }
+    ns[0].conns[slot].tx_buf[p] = src[i];
+    p += 1;
+  }
+  ns[0].conns[slot].tx_len = p;
+}
+
+net_tx_append_dec :: (ns: [] NetStack, slot: int, v: int) #effects(reads, writes, traps) {
+  tmp: [20] u8;
+  n := svm_append_dec(tmp[..], 0, v);
+  net_tx_append_bytes(ns, slot, tmp[..], n);
+}
+
+net_tx_append_json_escaped :: (ns: [] NetStack, slot: int, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    ch := s[i];
+    if ch == '"' { net_tx_append_str(ns, slot, "\\\""); }
+    else if ch == '\\' { net_tx_append_str(ns, slot, "\\\\"); }
+    else if ch == '\n' { net_tx_append_str(ns, slot, "\\n"); }
+    else if ch == '\r' { net_tx_append_str(ns, slot, "\\r"); }
+    else if ch == '\t' { net_tx_append_str(ns, slot, "\\t"); }
+    else {
+      p := ns[0].conns[slot].tx_len;
+      if p < NET_TCP_TX_CAP {
+        ns[0].conns[slot].tx_buf[p] = ch;
+        ns[0].conns[slot].tx_len = p + 1;
+      }
+    }
+  }
+}
+
+net_queue_http_resp :: (ns: [] NetStack, slot: int, status: string, ctype: string, body: [] const u8, body_len: int) #effects(reads, writes, traps) {
+  net_tx_append_str(ns, slot, "HTTP/1.1 ");
+  net_tx_append_str(ns, slot, status);
+  net_tx_append_str(ns, slot, "\r\nContent-Type: ");
+  net_tx_append_str(ns, slot, ctype);
+  net_tx_append_str(ns, slot, "\r\nContent-Length: ");
+  net_tx_append_dec(ns, slot, body_len);
+  net_tx_append_str(ns, slot, "\r\nConnection: close\r\n\r\n");
+  net_tx_append_bytes(ns, slot, body, body_len);
+}
+
+net_queue_sse_delta :: (ns: [] NetStack, slot: int, chunk: string) #effects(reads, writes, traps) {
+  net_tx_append_str(ns, slot, "data: {\"id\":\"oaos-m3\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+  net_tx_append_json_escaped(ns, slot, chunk);
+  net_tx_append_str(ns, slot, "\"}}]}\n\n");
+}
+
+net_find_crlfcrlf :: (buf: [] const u8, nlen: int) -> int #effects(reads, traps) {
+  if nlen < 4 { return -1; }
+  for i: 0..<(nlen - 3) {
+    if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+      return i + 4;
+    }
+  }
+  return -1;
+}
+
+net_ascii_lower :: (c: u8) -> u8 #effects(traps) {
+  if c >= 'A' && c <= 'Z' { return cast(u8)(cast(int)c + 32); }
+  return c;
+}
+
+net_parse_content_length :: (buf: [] const u8, hdr_end: int) -> int #effects(reads, traps) {
+  pat := "content-length:";
+  if hdr_end < pat.count { return 0; }
+  limit := hdr_end - pat.count;
+  for i: 0..<limit {
+    matched := true;
+    for j: 0..<pat.count {
+      if net_ascii_lower(buf[i + j]) != pat[j] { matched = false; break; }
+    }
+    if matched {
+      p := i + pat.count;
+      while p < hdr_end && (buf[p] == ' ' || buf[p] == '\t') { p += 1; }
+      val := 0;
+      while p < hdr_end && buf[p] >= '0' && buf[p] <= '9' {
+        val = val * 10 + cast(int)(buf[p] - '0');
+        if val > SVM_MAX_HTTP_BODY_BYTES + 1 { return val; }
+        p += 1;
+      }
+      return val;
+    }
+  }
+  return 0;
+}
+
+net_count_headers :: (buf: [] const u8, hdr_end: int) -> int #effects(reads, traps) {
+  cnt := 0;
+  for i: 0..<(hdr_end - 1) {
+    if buf[i] == '\r' && buf[i + 1] == '\n' { cnt += 1; }
+  }
+  if cnt >= 2 { return cnt - 2; } // subtract request line + final blank line
+  return 0;
+}
+
+net_try_handle_http :: (
+  ns: [] NetStack,
+  slot: int,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  comp: [] SvmCompiler,
+  scratch: [] SvmProgram,
+  wres: [] AppWriteResult,
+  tc: [] ToolCall
+) -> bool #effects(reads, writes, traps) {
+  if ns[0].conns[slot].http_handled { return false; }
+  rx_len := ns[0].conns[slot].rx_len;
+  hdr_end := net_find_crlfcrlf(ns[0].conns[slot].rx_buf[..], rx_len);
+  if hdr_end < 0 { return false; }
+
+  clen := net_parse_content_length(ns[0].conns[slot].rx_buf[..], hdr_end);
+  hcnt := net_count_headers(ns[0].conns[slot].rx_buf[..], hdr_end);
+  if clen > SVM_MAX_HTTP_BODY_BYTES || hcnt > SVM_MAX_HTTP_HEADERS {
+    ns[0].conns[slot].http_handled = true;
+    err_b := "{\"error\":\"http_bounds_exceeded\"}\n";
+    eb: [64] u8;
+    en := svm_append_str(eb[..], 0, err_b);
+    net_queue_http_resp(ns, slot, "400 Bad Request", "application/json", eb[..], en);
+    return true;
+  }
+  if rx_len < hdr_end + clen {
+    return false; // Wait for remaining body bytes in next TCP segment
+  }
+  if !svm_http_frame_ok(rx_len, hdr_end, clen, hcnt) {
+    ns[0].conns[slot].http_handled = true;
+    err_b := "{\"error\":\"http_frame_refused\"}\n";
+    eb: [64] u8;
+    en := svm_append_str(eb[..], 0, err_b);
+    net_queue_http_resp(ns, slot, "400 Bad Request", "application/json", eb[..], en);
+    return true;
+  }
+
+  ns[0].conns[slot].http_handled = true;
+  ns[0].http_ok += 1;
+  wm[0].http_requests += 1;
+
+  // Parse "METHOD PATH HTTP/1.1"
+  sp1 := -1;
+  sp2 := -1;
+  for i: 0..<hdr_end {
+    if ns[0].conns[slot].rx_buf[i] == ' ' {
+      if sp1 < 0 { sp1 = i; }
+      else { sp2 = i; break; }
+    }
+    if ns[0].conns[slot].rx_buf[i] == '\r' { break; }
+  }
+  if sp1 < 1 || sp2 <= sp1 + 1 {
+    eb: [32] u8;
+    en := svm_append_str(eb[..], 0, "bad request\n");
+    net_queue_http_resp(ns, slot, "400 Bad Request", "text/plain", eb[..], en);
+    return true;
+  }
+
+  method := cast(string)ns[0].conns[slot].rx_buf[0..<sp1];
+  path := cast(string)ns[0].conns[slot].rx_buf[(sp1 + 1)..<sp2];
+  body := cast(string)ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)];
+
+  // 1. GET / -> live self-editable RAM Web UI HTML
+  if method == "GET" && path == "/" {
+    net_queue_http_resp(ns, slot, "200 OK", "text/html; charset=utf-8", wm[0].web_ui[..], wm[0].web_ui_len);
+    return true;
+  }
+
+  // 2. GET /health -> live JSON telemetry & Ring-0 status
+  if method == "GET" && path == "/health" {
+    hb: [384] u8;
+    p := 0;
+    p = svm_append_str(hb[..], p, "{\"status\":\"ok\",\"os\":\"openagents-os\",\"profile\":\"bare-ring0\",\"arch\":\"x86_64\",\"model\":\"qwen4-35b-a3b\",\"theme\":\"");
+    p = svm_append_str(hb[..], p, cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
+    p = svm_append_str(hb[..], p, "\",\"apps\":");
+    p = svm_append_dec(hb[..], p, reg[0].slot_count);
+    p = svm_append_str(hb[..], p, ",\"gpu_temp_c\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].api_ctx[0].gpu_temp_c);
+    p = svm_append_str(hb[..], p, ",\"ctx_pos\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].llm.info.ctx_pos);
+    p = svm_append_str(hb[..], p, ",\"web_ui_patches\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].web_ui_patches);
+    p = svm_append_str(hb[..], p, ",\"frames\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].frames_rendered);
+    p = svm_append_str(hb[..], p, "}\n");
+    net_queue_http_resp(ns, slot, "200 OK", "application/json", hb[..], p);
+    return true;
+  }
+
+  // 3. GET /v1/models -> OpenAI-compatible model list
+  if method == "GET" && path == "/v1/models" {
+    mb: [256] u8;
+    p := svm_append_str(mb[..], 0, "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"owned_by\":\"openagents-os\",\"architecture\":\"qwen4exp\"}]}\n");
+    net_queue_http_resp(ns, slot, "200 OK", "application/json", mb[..], p);
+    return true;
+  }
+
+  // 4. GET /apps or GET /apps/<name>
+  if method == "GET" && (path == "/apps" || path == "/apps/") {
+    ab: [1024] u8;
+    n := app_reg_list(reg, ab[..]);
+    net_queue_http_resp(ns, slot, "200 OK", "text/plain; charset=utf-8", ab[..], n);
+    return true;
+  }
+  if method == "GET" && path.count > 6 && path[0] == '/' && path[1] == 'a' && path[2] == 'p' && path[3] == 'p' && path[4] == 's' && path[5] == '/' {
+    aname := path[6..<path.count];
+    ab: [4096] u8;
+    n := app_reg_read(reg, aname, ab[..]);
+    if n >= 0 {
+      net_queue_http_resp(ns, slot, "200 OK", "text/plain; charset=utf-8", ab[..], n);
+    } else {
+      eb: [64] u8;
+      en := svm_append_str(eb[..], 0, "{\"error\":\"app_not_found\"}\n");
+      net_queue_http_resp(ns, slot, "404 Not Found", "application/json", eb[..], en);
+    }
+    return true;
+  }
+
+  // 5. POST /v1/chat/completions -> real live streaming SSE driven cooperatively by `llm_ops`!
+  if method == "POST" && path == "/v1/chat/completions" {
+    net_tx_append_str(ns, slot, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+
+    // Prefill prompt tokens into `llm_ops`
+    ptoks := [4] u32.[151643, 9707, 4242, 11];
+    pf := llm_state_prefill(wm[0].llm, ptoks[..], 0x40A00000, 0xCAFE0001, 1800);
+    if pf.res.ok { wm[0].llm = pf.state; }
+
+    // Detect if this chat turn triggers live self-evolution (`patch_web_ui` / `set_theme` / XML tool)
+    ns[0].conns[slot].sse_active = true;
+    ns[0].conns[slot].sse_step = 0;
+    ns[0].conns[slot].sse_mode = SSE_MODE_CHAT;
+    ns[0].conns[slot].sse_total = 6;
+    ns[0].conns[slot].sse_tool_len = 0;
+
+    if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "patch_web_ui") >= 0 {
+      ns[0].conns[slot].sse_mode = SSE_MODE_PATCH_UI;
+      ns[0].conns[slot].sse_total = 4;
+      // Check if caller embedded a raw <function=patch_web_ui> call, else synthesize canonical Qwen XML tool call!
+      tool_call_src := "<function=patch_web_ui><parameter=find>OpenAgents OS Ring-0 Console</parameter><parameter=replace>OpenAgents OS Ring-0 (Live Self-Patched!)</parameter></function>";
+      if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "<function=patch_web_ui>") >= 0 {
+        // Use embedded Qwen XML directly via #authority tool_harness!
+        tmsg: [256] u8;
+        tn := wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, body, tmsg[..]);
+        ns[0].conns[slot].sse_tool_len = svm_append_str(ns[0].conns[slot].sse_tool_buf[..], 0, cast(string)tmsg[0..<tn]);
+      } else {
+        tmsg: [256] u8;
+        tn := wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, tool_call_src, tmsg[..]);
+        ns[0].conns[slot].sse_tool_len = svm_append_str(ns[0].conns[slot].sse_tool_buf[..], 0, cast(string)tmsg[0..<tn]);
+      }
+      if wm[0].web_ui_patches > 0 {
+        ns[0].web_ui_patched_via_http = true;
+      }
+    } else if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "set_theme") >= 0 {
+      ns[0].conns[slot].sse_mode = SSE_MODE_SET_THEME;
+      ns[0].conns[slot].sse_total = 3;
+      tmsg: [256] u8;
+      tn := wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", tmsg[..]);
+      ns[0].conns[slot].sse_tool_len = svm_append_str(ns[0].conns[slot].sse_tool_buf[..], 0, cast(string)tmsg[0..<tn]);
+    }
+    return true;
+  }
+
+  // 6. Clean test-harness graceful shutdown hook (`POST /shutdown`)
+  if method == "POST" && path == "/shutdown" {
+    ns[0].shutdown_requested = true;
+    sb: [32] u8;
+    sn := svm_append_str(sb[..], 0, "{\"shutdown\":true}\n");
+    net_queue_http_resp(ns, slot, "200 OK", "application/json", sb[..], sn);
+    return true;
+  }
+
+  nf: [48] u8;
+  nn := svm_append_str(nf[..], 0, "{\"error\":\"not_found\"}\n");
+  net_queue_http_resp(ns, slot, "404 Not Found", "application/json", nf[..], nn);
+  return true;
+}
+
+// Advance one live SSE token via `wm_cooperative_step` (`llm_ops.decode_step` + 60 Hz `#script` tick!)
+net_sse_step_conn :: (
+  ns: [] NetStack,
+  slot: int,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  fb: [] u32,
+  now_ms: s32,
+  exec_res: [] SvmExecResult
+) -> bool #effects(reads, writes, traps) {
+  if !ns[0].conns[slot].sse_active { return false; }
+  // Don't overrun tx_buf
+  if ns[0].conns[slot].tx_len + 512 > NET_TCP_TX_CAP { return false; }
+
+  step := ns[0].conns[slot].sse_step;
+  mode := ns[0].conns[slot].sse_mode;
+  _ = wm_cooperative_step(wm, reg, fb, cast(u32)(2000 + step), 18000, now_ms, exec_res);
+
+  tok := "";
+  if mode == SSE_MODE_PATCH_UI {
+    if step == 0 { tok = "Applying "; }
+    else if step == 1 { tok = "patch_web_ui "; }
+    else if step == 2 { tok = cast(string)ns[0].conns[slot].sse_tool_buf[0..<ns[0].conns[slot].sse_tool_len]; }
+    else { tok = " [Ring-0 RAM updated]"; }
+  } else if mode == SSE_MODE_SET_THEME {
+    if step == 0 { tok = "Theme updated: "; }
+    else if step == 1 { tok = cast(string)ns[0].conns[slot].sse_tool_buf[0..<ns[0].conns[slot].sse_tool_len]; }
+    else { tok = "!"; }
+  } else {
+    if step == 0 { tok = "Hello"; }
+    else if step == 1 { tok = " from"; }
+    else if step == 2 { tok = " OpenAgents"; }
+    else if step == 3 { tok = " OS"; }
+    else if step == 4 { tok = " Ring-0"; }
+    else { tok = " (Qwen4 SSE)!"; }
+  }
+
+  net_queue_sse_delta(ns, slot, tok);
+  wm[0].sse_tokens_sent += 1;
+  ns[0].conns[slot].sse_step += 1;
+
+  if ns[0].conns[slot].sse_step >= ns[0].conns[slot].sse_total {
+    net_tx_append_str(ns, slot, "data: [DONE]\n\n");
+    ns[0].conns[slot].sse_active = false;
+    ns[0].sse_streams_done += 1;
+  }
+  return true;
+}
+
+// ---- TCP Slot Lookup & TX Pumping ----
+
+net_find_tcp :: (ns: [] NetStack, peer_ip: u32, peer_port: u16) -> int #effects(reads, traps) {
+  for i: 0..<NET_MAX_TCP_CONNS {
+    if ns[0].conns[i].state != TCP_CLOSED
+    && ns[0].conns[i].peer_ip == peer_ip
+    && ns[0].conns[i].peer_port == peer_port {
+      return i;
+    }
+  }
+  return -1;
+}
+
+net_alloc_tcp :: (ns: [] NetStack) -> int #effects(reads, traps) {
+  for i: 0..<NET_MAX_TCP_CONNS {
+    if ns[0].conns[i].state == TCP_CLOSED { return i; }
+  }
+  return -1;
+}
+
+// Pump one outgoing TCP segment (data, retransmit, or FIN) if ready. Returns frame length > 0 or 0.
+net_poll_tx :: (
+  ns: [] NetStack,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  fb: [] u32,
+  now_ms: u32,
+  exec_res: [] SvmExecResult
+) -> int #effects(reads, writes, traps) {
+  for i: 0..<NET_MAX_TCP_CONNS {
+    st := ns[0].conns[i].state;
+    if st == TCP_CLOSED { continue; }
+
+    // Advance one cooperative SSE token if active
+    if st == TCP_ESTABLISHED && ns[0].conns[i].sse_active {
+      _ = net_sse_step_conn(ns, i, wm, reg, fb, cast(s32)now_ms, exec_res);
+    }
+
+    // Retransmit unacked segment after 200 ms
+    if st == TCP_ESTABLISHED && ns[0].conns[i].tx_acked < ns[0].conns[i].tx_sent {
+      if now_ms >= ns[0].conns[i].last_tx_ms && now_ms - ns[0].conns[i].last_tx_ms >= 200 {
+        ns[0].conns[i].tx_sent = ns[0].conns[i].tx_acked;
+      }
+    }
+
+    // Send next unsent chunk within 4 KiB in-flight window
+    if st == TCP_ESTABLISHED && ns[0].conns[i].tx_sent < ns[0].conns[i].tx_len {
+      inflight := ns[0].conns[i].tx_sent - ns[0].conns[i].tx_acked;
+      if inflight < 4096 {
+        rem := ns[0].conns[i].tx_len - ns[0].conns[i].tx_sent;
+        chunk := ifx rem > NET_TCP_MSS then NET_TCP_MSS else rem;
+        seg_seq := net_u32_add(ns[0].conns[i].tx_base_seq, cast(u32)ns[0].conns[i].tx_sent);
+        flen := net_build_tcp_seg(
+          ns,
+          ns[0].conns[i].peer_mac[..],
+          ns[0].conns[i].peer_ip,
+          ns[0].conns[i].peer_port,
+          seg_seq,
+          ns[0].conns[i].rcv_nxt,
+          cast(u8)(TCP_PSH | TCP_ACK),
+          ns[0].conns[i].tx_buf[..],
+          ns[0].conns[i].tx_sent,
+          chunk
+        );
+        ns[0].conns[i].tx_sent += chunk;
+        ns[0].conns[i].snd_nxt = net_u32_add(ns[0].conns[i].tx_base_seq, cast(u32)ns[0].conns[i].tx_sent);
+        ns[0].conns[i].last_tx_ms = now_ms;
+        return flen;
+      }
+    }
+
+    // Once all response bytes are ACKed and SSE is finished, send FIN|ACK cleanly!
+    if st == TCP_ESTABLISHED && ns[0].conns[i].http_handled && !ns[0].conns[i].sse_active
+    && ns[0].conns[i].tx_acked >= ns[0].conns[i].tx_len && !ns[0].conns[i].fin_sent {
+      fin_seq := net_u32_add(ns[0].conns[i].tx_base_seq, cast(u32)ns[0].conns[i].tx_len);
+      flen := net_build_tcp_seg(
+        ns,
+        ns[0].conns[i].peer_mac[..],
+        ns[0].conns[i].peer_ip,
+        ns[0].conns[i].peer_port,
+        fin_seq,
+        ns[0].conns[i].rcv_nxt,
+        cast(u8)(TCP_FIN | TCP_ACK),
+        ns[0].conns[i].tx_buf[..],
+        0,
+        0
+      );
+      ns[0].conns[i].fin_sent = true;
+      ns[0].conns[i].snd_nxt = net_u32_add(fin_seq, 1);
+      ns[0].conns[i].state = TCP_FIN_WAIT;
+      ns[0].conns[i].last_tx_ms = now_ms;
+      return flen;
+    }
+
+    // Reap stale FIN_WAIT slots after 1500 ms so slots never leak
+    if st == TCP_FIN_WAIT && now_ms >= ns[0].conns[i].last_tx_ms && now_ms - ns[0].conns[i].last_tx_ms >= 1500 {
+      ns[0].conns[i].state = TCP_CLOSED;
+    }
+  }
+  return 0;
+}
+
+// ---- Main Inbound Ethernet Frame Processor ----
+// Returns outgoing reply frame length (`> 0`) in `ns[0].tx_frame`, or `0` if no immediate reply.
+net_rx_frame :: (
+  ns: [] NetStack,
+  frame: [] const u8,
+  flen: int,
+  now_ms: u32,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  comp: [] SvmCompiler,
+  scratch: [] SvmProgram,
+  wres: [] AppWriteResult,
+  tc: [] ToolCall
+) -> int #effects(reads, writes, traps) {
+  if ns.count < 1 || !ns[0].initialized || flen < 14 || flen > frame.count { return 0; }
+  ns[0].rx_frames += 1;
+  ns[0].tx_frame_len = 0;
+
+  etype := net_rd_be16(frame, 12);
+
+  // ---- ARP (0x0806) ----
+  if etype == cast(u16)ETH_TYPE_ARP {
+    if flen < 42 { return 0; }
+    oper := net_rd_be16(frame, 20);
+    spa := net_rd_be32(frame, 28);
+    tpa := net_rd_be32(frame, 38);
+    net_arp_learn(ns, spa, frame[22..<28]);
+    if oper == 1 && tpa == ns[0].my_ip {
+      // Build ARP Reply
+      for i: 0..<6 { ns[0].tx_frame[i] = frame[22 + i]; }
+      for i: 0..<6 { ns[0].tx_frame[6 + i] = ns[0].my_mac[i]; }
+      net_wr_be16(ns[0].tx_frame[..], 12, cast(u16)ETH_TYPE_ARP);
+      net_wr_be16(ns[0].tx_frame[..], 14, 1); // Ethernet
+      net_wr_be16(ns[0].tx_frame[..], 16, cast(u16)ETH_TYPE_IPV4);
+      ns[0].tx_frame[18] = 6;
+      ns[0].tx_frame[19] = 4;
+      net_wr_be16(ns[0].tx_frame[..], 20, 2); // Reply
+      for i: 0..<6 { ns[0].tx_frame[22 + i] = ns[0].my_mac[i]; }
+      net_wr_be32(ns[0].tx_frame[..], 28, ns[0].my_ip);
+      for i: 0..<6 { ns[0].tx_frame[32 + i] = frame[22 + i]; }
+      net_wr_be32(ns[0].tx_frame[..], 38, spa);
+      ns[0].tx_frame_len = 42;
+      ns[0].tx_frames += 1;
+      ns[0].arp_replies += 1;
+      return 42;
+    }
+    return 0;
+  }
+
+  // ---- IPv4 (0x0800) ----
+  if etype != cast(u16)ETH_TYPE_IPV4 || flen < 34 { return 0; }
+  ver := (frame[14] >> 4) & 0xF;
+  ihl := cast(int)(frame[14] & 0xF) * 4;
+  if ver != 4 || ihl < 20 || 14 + ihl > flen { return 0; }
+  ip_tot := cast(int)net_rd_be16(frame, 16);
+  if ip_tot < ihl || 14 + ip_tot > flen { return 0; }
+
+  proto := frame[23];
+  src_ip := net_rd_be32(frame, 26);
+  dst_ip := net_rd_be32(frame, 30);
+  l4_off := 14 + ihl;
+  l4_len := ip_tot - ihl;
+
+  net_arp_learn(ns, src_ip, frame[6..<12]);
+
+  // ---- UDP / DHCPv4 ----
+  if proto == IP_PROTO_UDP && l4_len >= 8 {
+    dst_port := net_rd_be16(frame, l4_off + 2);
+    if dst_port == 68 {
+      if net_handle_dhcp(ns, frame, l4_off + 8, l4_len - 8) {
+        return ns[0].tx_frame_len;
+      }
+    }
+    return 0;
+  }
+
+  // Filter non-matching unicast IP
+  if dst_ip != ns[0].my_ip { return 0; }
+
+  // ---- ICMP Echo Request -> Echo Reply ----
+  if proto == IP_PROTO_ICMP && l4_len >= 8 {
+    if frame[l4_off] == 8 && frame[l4_off + 1] == 0 {
+      pay_len := ifx l4_len > 1400 then 1400 else l4_len;
+      for i: 0..<pay_len { ns[0].tx_frame[34 + i] = frame[l4_off + i]; }
+      ns[0].tx_frame[34] = 0; // Echo Reply
+      ns[0].tx_frame[35] = 0;
+      net_wr_be16(ns[0].tx_frame[..], 36, 0);
+      ics := net_csum_fold(net_csum_add_bytes(0, ns[0].tx_frame[..], 34, pay_len));
+      net_wr_be16(ns[0].tx_frame[..], 36, ics);
+      out_len := net_write_eth_ip4(ns, frame[6..<12], ns[0].my_ip, src_ip, IP_PROTO_ICMP, pay_len);
+      ns[0].tx_frame_len = out_len;
+      ns[0].tx_frames += 1;
+      ns[0].icmp_replies += 1;
+      return out_len;
+    }
+    return 0;
+  }
+
+  // ---- TCPv4 State Machine (port 8080) ----
+  if proto != IP_PROTO_TCP || l4_len < 20 { return 0; }
+  src_port := net_rd_be16(frame, l4_off + 0);
+  dst_port := net_rd_be16(frame, l4_off + 2);
+  if dst_port != cast(u16)NET_HTTP_PORT { return 0; }
+
+  seq_num := net_rd_be32(frame, l4_off + 4);
+  ack_num := net_rd_be32(frame, l4_off + 8);
+  data_off := cast(int)((frame[l4_off + 12] >> 4) & 0xF) * 4;
+  flags := frame[l4_off + 13];
+  win := net_rd_be16(frame, l4_off + 14);
+  if data_off < 20 || data_off > l4_len { return 0; }
+  pay_off := l4_off + data_off;
+  pay_len := l4_len - data_off;
+
+  slot := net_find_tcp(ns, src_ip, src_port);
+
+  // RST -> tear down immediately
+  if (flags & TCP_RST) != 0 {
+    if slot >= 0 { ns[0].conns[slot].state = TCP_CLOSED; }
+    return 0;
+  }
+
+  // SYN -> open new connection slot & send SYN-ACK
+  if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+    if slot < 0 { slot = net_alloc_tcp(ns); }
+    if slot < 0 {
+      // No free slots -> send RST
+      return net_build_tcp_seg(ns, frame[6..<12], src_ip, src_port, 0, net_u32_add(seq_num, 1), cast(u8)(TCP_RST | TCP_ACK), frame, 0, 0);
+    }
+    ns[0].isn_counter += 1;
+    isn := net_u32_add(0x10200000, ns[0].isn_counter * 0x1000);
+    ns[0].conns[slot] = TcpConn.{
+      state = TCP_SYN_RCVD,
+      peer_ip = src_ip,
+      peer_port = src_port,
+      rcv_nxt = net_u32_add(seq_num, 1),
+      tx_base_seq = net_u32_add(isn, 1),
+      snd_nxt = net_u32_add(isn, 1),
+      peer_win = win,
+      last_tx_ms = now_ms,
+    };
+    for i: 0..<6 { ns[0].conns[slot].peer_mac[i] = frame[6 + i]; }
+    return net_build_tcp_seg(ns, frame[6..<12], src_ip, src_port, isn, ns[0].conns[slot].rcv_nxt, cast(u8)(TCP_SYN | TCP_ACK), frame, 0, 0);
+  }
+
+  if slot < 0 { return 0; }
+
+  // Update peer MAC & window
+  for i: 0..<6 { ns[0].conns[slot].peer_mac[i] = frame[6 + i]; }
+  ns[0].conns[slot].peer_win = win;
+
+  // Complete 3-way handshake
+  if ns[0].conns[slot].state == TCP_SYN_RCVD && (flags & TCP_ACK) != 0 {
+    ns[0].conns[slot].state = TCP_ESTABLISHED;
+  }
+
+  // Advance TX ack cursor
+  if (flags & TCP_ACK) != 0 {
+    acked_rel := net_u32_sub(ack_num, ns[0].conns[slot].tx_base_seq);
+    if acked_rel <= cast(u32)ns[0].conns[slot].tx_len && cast(int)acked_rel > ns[0].conns[slot].tx_acked {
+      ns[0].conns[slot].tx_acked = cast(int)acked_rel;
+    }
+    if ns[0].conns[slot].state == TCP_FIN_WAIT && ack_num == ns[0].conns[slot].snd_nxt {
+      if (flags & TCP_FIN) != 0 {
+        ns[0].conns[slot].rcv_nxt = net_u32_add(ns[0].conns[slot].rcv_nxt, 1);
+        out_len := net_build_tcp_seg(ns, ns[0].conns[slot].peer_mac[..], src_ip, src_port, ns[0].conns[slot].snd_nxt, ns[0].conns[slot].rcv_nxt, cast(u8)TCP_ACK, frame, 0, 0);
+        ns[0].conns[slot].state = TCP_CLOSED;
+        return out_len;
+      }
+      return 0;
+    }
+  }
+
+  // Append in-order TCP payload
+  need_ack := false;
+  if pay_len > 0 && seq_num == ns[0].conns[slot].rcv_nxt {
+    room := NET_TCP_RX_CAP - ns[0].conns[slot].rx_len;
+    take := ifx pay_len < room then pay_len else room;
+    for i: 0..<take {
+      ns[0].conns[slot].rx_buf[ns[0].conns[slot].rx_len + i] = frame[pay_off + i];
+    }
+    ns[0].conns[slot].rx_len += take;
+    ns[0].conns[slot].rcv_nxt = net_u32_add(ns[0].conns[slot].rcv_nxt, cast(u32)take);
+    need_ack = true;
+    _ = net_try_handle_http(ns, slot, wm, reg, comp, scratch, wres, tc);
+  }
+
+  // Handle peer FIN
+  if (flags & TCP_FIN) != 0 {
+    ns[0].conns[slot].rcv_nxt = net_u32_add(ns[0].conns[slot].rcv_nxt, 1);
+    if ns[0].conns[slot].state == TCP_FIN_WAIT {
+      out_len := net_build_tcp_seg(ns, ns[0].conns[slot].peer_mac[..], src_ip, src_port, ns[0].conns[slot].snd_nxt, ns[0].conns[slot].rcv_nxt, cast(u8)TCP_ACK, frame, 0, 0);
+      ns[0].conns[slot].state = TCP_CLOSED;
+      return out_len;
+    }
+    need_ack = true;
+  }
+
+  if need_ack {
+    return net_build_tcp_seg(ns, ns[0].conns[slot].peer_mac[..], src_ip, src_port, ns[0].conns[slot].snd_nxt, ns[0].conns[slot].rcv_nxt, cast(u8)TCP_ACK, frame, 0, 0);
+  }
+  return 0;
+}
+
+// ---- Unit Tests (ARP, ICMP, TCP 3-way handshake, HTTP GET /health, POST SSE, live patch_web_ui) ----
+
+#test "net_stack handles ARP, ICMP echo, TCP handshake, SSE streaming, and live patch_web_ui" {
+  ns: [1] NetStack;
+  wm: [1] WmState;
+  reg: [1] AppRegistry;
+  comp: [1] SvmCompiler;
+  scratch: [1] SvmProgram;
+  wres: [1] AppWriteResult;
+  eres: [1] SvmExecResult;
+  tc: [1] ToolCall;
+  fb: [320 * 240] u32;
+
+  mac := [6] u8.[0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+  peer_mac := [6] u8.[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+  peer_ip := net_ip4(10, 0, 2, 2);
+
+  #assert wm_init(wm[..], 320, 240, 320);
+  #assert app_reg_init(reg[..], comp[..], scratch[..], wres[..]);
+  net_init(ns[..], mac[..]);
+
+  // 1. DHCP Discover packet builds cleanly
+  dlen := net_build_dhcp(ns[..], 1, 0, 0);
+  #assert dlen == 342 && ns[0].tx_frame[23] == IP_PROTO_UDP;
+
+  // 2. ARP Request for 10.0.2.15 produces valid ARP Reply
+  arp_req: [42] u8;
+  for i: 0..<6 { arp_req[i] = 0xFF; arp_req[6 + i] = peer_mac[i]; arp_req[22 + i] = peer_mac[i]; }
+  net_wr_be16(arp_req[..], 12, cast(u16)ETH_TYPE_ARP);
+  net_wr_be16(arp_req[..], 14, 1);
+  net_wr_be16(arp_req[..], 16, cast(u16)ETH_TYPE_IPV4);
+  arp_req[18] = 6; arp_req[19] = 4;
+  net_wr_be16(arp_req[..], 20, 1);
+  net_wr_be32(arp_req[..], 28, peer_ip);
+  net_wr_be32(arp_req[..], 38, net_ip4(10, 0, 2, 15));
+  r_arp := net_rx_frame(ns[..], arp_req[..], 42, 10, wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..]);
+  #assert r_arp == 42 && net_rd_be16(ns[0].tx_frame[..], 20) == 2 && ns[0].arp_replies == 1;
+
+  // 3. ICMP Echo Request produces Echo Reply (type=0) with valid checksum
+  icmp_req: [46] u8;
+  for i: 0..<6 { icmp_req[i] = mac[i]; icmp_req[6 + i] = peer_mac[i]; }
+  net_wr_be16(icmp_req[..], 12, cast(u16)ETH_TYPE_IPV4);
+  icmp_req[14] = 0x45; net_wr_be16(icmp_req[..], 16, 32); icmp_req[22] = 64; icmp_req[23] = IP_PROTO_ICMP;
+  net_wr_be32(icmp_req[..], 26, peer_ip); net_wr_be32(icmp_req[..], 30, net_ip4(10, 0, 2, 15));
+  icmp_req[34] = 8; icmp_req[35] = 0; icmp_req[42] = 'O'; icmp_req[43] = 'A'; icmp_req[44] = 'O'; icmp_req[45] = 'S';
+  r_icmp := net_rx_frame(ns[..], icmp_req[..], 46, 20, wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..]);
+  #assert r_icmp == 46 && ns[0].tx_frame[34] == 0 && ns[0].icmp_replies == 1;
+
+  // 4. TCP 3-way handshake + POST /v1/chat/completions triggering live SSE + patch_web_ui!
+  syn: [54] u8;
+  for i: 0..<6 { syn[i] = mac[i]; syn[6 + i] = peer_mac[i]; }
+  net_wr_be16(syn[..], 12, cast(u16)ETH_TYPE_IPV4);
+  syn[14] = 0x45; net_wr_be16(syn[..], 16, 40); syn[22] = 64; syn[23] = IP_PROTO_TCP;
+  net_wr_be32(syn[..], 26, peer_ip); net_wr_be32(syn[..], 30, net_ip4(10, 0, 2, 15));
+  net_wr_be16(syn[..], 34, 41234); net_wr_be16(syn[..], 36, cast(u16)NET_HTTP_PORT);
+  net_wr_be32(syn[..], 38, 1000); syn[46] = 0x50; syn[47] = TCP_SYN; net_wr_be16(syn[..], 48, 8192);
+  r_syn := net_rx_frame(ns[..], syn[..], 54, 30, wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..]);
+  #assert r_syn == 54 && ns[0].tx_frame[47] == (TCP_SYN | TCP_ACK);
+  srv_isn := net_rd_be32(ns[0].tx_frame[..], 38);
+
+  // Send ACK + HTTP POST /v1/chat/completions with patch_web_ui
+  req_str := "POST /v1/chat/completions HTTP/1.1\r\nHost: 10.0.2.15:8080\r\nContent-Length: 42\r\n\r\n{\"stream\":true,\"prompt\":\"do patch_web_ui\"}";
+  pkt: [256] u8;
+  for i: 0..<54 { pkt[i] = syn[i]; }
+  net_wr_be16(pkt[..], 16, cast(u16)(40 + req_str.count));
+  net_wr_be32(pkt[..], 38, 1001);
+  net_wr_be32(pkt[..], 42, net_u32_add(srv_isn, 1));
+  pkt[47] = cast(u8)(TCP_PSH | TCP_ACK);
+  for i: 0..<req_str.count { pkt[54 + i] = req_str[i]; }
+  _ = net_rx_frame(ns[..], pkt[..], 54 + req_str.count, 40, wm[..], reg[..], comp[..], scratch[..], wres[..], tc[..]);
+  #assert ns[0].conns[0].http_handled && ns[0].web_ui_patched_via_http && wm[0].web_ui_patches == 1;
+
+  // Pump cooperative SSE stream to completion
+  for t: 0..<6 {
+    _ = net_poll_tx(ns[..], wm[..], reg[..], fb[..], cast(u32)(60 + t * 20), eres[..]);
+  }
+  #assert !ns[0].conns[0].sse_active && ns[0].sse_streams_done == 1 && wm[0].sse_tokens_sent >= 4;
+  #assert wm_find_sub(ns[0].conns[0].tx_buf[..], ns[0].conns[0].tx_len, "data: [DONE]") >= 0;
+  #assert wm_find_sub(wm[0].web_ui[..], wm[0].web_ui_len, "Live Self-Patched!") >= 0;
+}

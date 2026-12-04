@@ -1,0 +1,805 @@
+// OpenAgents OS: Shared `<os.coax>` `#script_api` runtime, 8x16 bitmap font,
+// strictly clipped canvas primitives, timing/RNG, and read-only GPU/LLM telemetry.
+//
+// 100% `--freestanding --no-float` clean, zero libc, zero `#foreign`.
+// Reused by both the `#script` bytecode VM (`bare/vm/script_vm.coax`) and the
+// split-pane GOP WM / Telemetry HUD (`core/wm/split_wm.coax`).
+#load "../policy/script-vm-policy.coax";
+#load "../hal/gpu_ops.coax";
+#load "../hal/llm_ops.coax";
+
+// ---- Canonical `<os.coax>` `#script_api` Table (16 Host Calls) ----
+
+OS_API_CLEAR        :: 0;
+OS_API_RECT         :: 1;
+OS_API_BOX          :: 2;
+OS_API_LINE         :: 3;
+OS_API_TEXT         :: 4;
+OS_API_TEXT2        :: 5;
+OS_API_NUM          :: 6;
+OS_API_WIN_W        :: 7;
+OS_API_WIN_H        :: 8;
+OS_API_TIME_MS      :: 9;
+OS_API_RAND         :: 10;
+OS_API_GPU_TEMP_C   :: 11;
+OS_API_GPU_WATTS    :: 12;
+OS_API_VRAM_USED_MB :: 13;
+OS_API_TPS_X10      :: 14;
+OS_API_CTX_POS      :: 15;
+OS_API_COUNT        :: 16;
+
+// Declared effect bits per API (matching Coax effect-contract.coax: foreign=2, traps=8, reads=16, writes=32).
+OS_EFF_DRAW   :: 58; // foreign | reads | writes | traps
+OS_EFF_READ   :: 18; // foreign | reads
+OS_EFF_RNG    :: 50; // foreign | reads | writes
+
+OsApiDesc :: struct {
+  valid: bool;
+  id: int;
+  arity: int;
+  returns_val: bool;
+  str_arg_idx: int; // -1 if no string argument, else 0-based arg index taking string pool handle
+  effects: u32;
+}
+
+os_api_lookup :: (name: string) -> OsApiDesc #effects(reads, traps) {
+  if name == "os_clear"        { return OsApiDesc.{ valid = true, id = OS_API_CLEAR,        arity = 1, returns_val = false, str_arg_idx = -1, effects = OS_EFF_DRAW }; }
+  if name == "os_rect"         { return OsApiDesc.{ valid = true, id = OS_API_RECT,         arity = 5, returns_val = false, str_arg_idx = -1, effects = OS_EFF_DRAW }; }
+  if name == "os_box"          { return OsApiDesc.{ valid = true, id = OS_API_BOX,          arity = 5, returns_val = false, str_arg_idx = -1, effects = OS_EFF_DRAW }; }
+  if name == "os_line"         { return OsApiDesc.{ valid = true, id = OS_API_LINE,         arity = 5, returns_val = false, str_arg_idx = -1, effects = OS_EFF_DRAW }; }
+  if name == "os_text"         { return OsApiDesc.{ valid = true, id = OS_API_TEXT,         arity = 4, returns_val = false, str_arg_idx = 2,  effects = OS_EFF_DRAW }; }
+  if name == "os_text2"        { return OsApiDesc.{ valid = true, id = OS_API_TEXT2,        arity = 4, returns_val = false, str_arg_idx = 2,  effects = OS_EFF_DRAW }; }
+  if name == "os_num"          { return OsApiDesc.{ valid = true, id = OS_API_NUM,          arity = 4, returns_val = false, str_arg_idx = -1, effects = OS_EFF_DRAW }; }
+  if name == "os_win_w"        { return OsApiDesc.{ valid = true, id = OS_API_WIN_W,        arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_win_h"        { return OsApiDesc.{ valid = true, id = OS_API_WIN_H,        arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_time_ms"      { return OsApiDesc.{ valid = true, id = OS_API_TIME_MS,      arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_rand"         { return OsApiDesc.{ valid = true, id = OS_API_RAND,         arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_RNG  }; }
+  if name == "os_gpu_temp_c"   { return OsApiDesc.{ valid = true, id = OS_API_GPU_TEMP_C,   arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_gpu_watts"    { return OsApiDesc.{ valid = true, id = OS_API_GPU_WATTS,    arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_vram_used_mb" { return OsApiDesc.{ valid = true, id = OS_API_VRAM_USED_MB, arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_tps_x10"      { return OsApiDesc.{ valid = true, id = OS_API_TPS_X10,      arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  if name == "os_ctx_pos"      { return OsApiDesc.{ valid = true, id = OS_API_CTX_POS,      arity = 0, returns_val = true,  str_arg_idx = -1, effects = OS_EFF_READ }; }
+  return OsApiDesc.{};
+}
+
+// ---- Runtime Context & Read-Only Telemetry Bridge ----
+
+OsApiCtx :: struct {
+  fb_w: s32;
+  fb_h: s32;
+  fb_stride: s32;
+  clip_x: s32;
+  clip_y: s32;
+  clip_w: s32;
+  clip_h: s32;
+  now_ms: s32;
+  rng_state: u32;
+  gpu_temp_c: s32;
+  gpu_watts: s32;
+  vram_used_mb: s32;
+  tps_x10: s32;
+  ctx_pos: s32;
+  draw_ops: u64;
+  clipped_writes: u64;
+}
+
+os_ctx_init :: (
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  clip_x: s32,
+  clip_y: s32,
+  clip_w: s32,
+  clip_h: s32
+) -> OsApiCtx #effects(computes) {
+  return OsApiCtx.{
+    fb_w = fb_w,
+    fb_h = fb_h,
+    fb_stride = fb_stride,
+    clip_x = clip_x,
+    clip_y = clip_y,
+    clip_w = clip_w,
+    clip_h = clip_h,
+    now_ms = 0,
+    rng_state = 0x5A17C0DE,
+  };
+}
+
+os_ctx_sync_telemetry :: (ctx: [] OsApiCtx, gpu: GpuTelemetry, gpu_tdp_w: u32, llm: LlmModelInfo) #effects(reads, writes, traps) {
+  if ctx.count < 1 { return; }
+  if gpu.valid {
+    ctx[0].gpu_temp_c = cast(s32)gpu.temp_c;
+    busy := gpu_telemetry_busy_pct(gpu);
+    // Estimate live board power from TDP & GR busy % (idle floor ~15% TDP).
+    watts := ifx gpu_tdp_w > 0 then (gpu_tdp_w * (15 + (busy * 85) / 100)) / 100 else 0;
+    ctx[0].gpu_watts = cast(s32)watts;
+    ctx[0].vram_used_mb = cast(s32)(gpu.vram_used_bytes / (1024 * 1024));
+  }
+  if llm.valid {
+    ctx[0].tps_x10 = cast(s32)llm.last_toks_x10;
+    ctx[0].ctx_pos = cast(s32)llm.ctx_pos;
+    if !gpu.valid {
+      ctx[0].vram_used_mb = cast(s32)(llm.tier.vram_used_bytes / (1024 * 1024));
+    }
+  }
+}
+
+os_ctx_rand_next :: (ctx: [] OsApiCtx) -> s32 #effects(reads, writes, traps) {
+  if ctx.count < 1 { return 0; }
+  x := ctx[0].rng_state;
+  if x == 0 { x = 0x5A17C0DE; }
+  x = x ^ (x << 13);
+  x = x ^ (x >> 17);
+  x = x ^ (x << 5);
+  ctx[0].rng_state = x;
+  return cast(s32)(x & 0x7FFFFFFF);
+}
+
+// ---- Built-in Freestanding 8x16 Bitmap Font (ASCII 32..126, 8x8 doubled to 8x16) ----
+
+os_font_row8 :: (ch: u8, row8: int) -> u8 #effects(traps) {
+  c := ch;
+  if c >= 'a' && c <= 'z' { c = cast(u8)(cast(int)c - 32); } // clean crisp uppercase bitmap fallback
+  if row8 < 0 || row8 > 7 { return 0; }
+
+  // Space
+  if c == ' ' { return 0x00; }
+
+  // Digits 0..9
+  if c == '0' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 || row8 == 5 { return 0x66; }
+    if row8 == 2 { return 0x6E; }
+    if row8 == 3 { return 0x76; }
+    if row8 == 4 { return 0x66; }
+    return 0;
+  }
+  if c == '1' {
+    if row8 == 0 { return 0x18; }
+    if row8 == 1 { return 0x38; }
+    if row8 >= 2 && row8 <= 5 { return 0x18; }
+    if row8 == 6 { return 0x7E; }
+    return 0;
+  }
+  if c == '2' {
+    if row8 == 0 { return 0x3C; }
+    if row8 == 1 { return 0x66; }
+    if row8 == 2 { return 0x06; }
+    if row8 == 3 { return 0x1C; }
+    if row8 == 4 { return 0x30; }
+    if row8 == 5 { return 0x60; }
+    if row8 == 6 { return 0x7E; }
+    return 0;
+  }
+  if c == '3' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 || row8 == 5 { return 0x66; }
+    if row8 == 2 || row8 == 4 { return 0x06; }
+    if row8 == 3 { return 0x1C; }
+    return 0;
+  }
+  if c == '4' {
+    if row8 == 0 { return 0x0C; }
+    if row8 == 1 { return 0x1C; }
+    if row8 == 2 { return 0x3C; }
+    if row8 == 3 { return 0x6C; }
+    if row8 == 4 { return 0x7E; }
+    if row8 == 5 || row8 == 6 { return 0x0C; }
+    return 0;
+  }
+  if c == '5' {
+    if row8 == 0 { return 0x7E; }
+    if row8 == 1 { return 0x60; }
+    if row8 == 2 { return 0x7C; }
+    if row8 == 3 || row8 == 4 { return 0x06; }
+    if row8 == 5 { return 0x66; }
+    if row8 == 6 { return 0x3C; }
+    return 0;
+  }
+  if c == '6' {
+    if row8 == 0 { return 0x3C; }
+    if row8 == 1 { return 0x60; }
+    if row8 == 2 { return 0x7C; }
+    if row8 == 3 || row8 == 4 || row8 == 5 { return 0x66; }
+    if row8 == 6 { return 0x3C; }
+    return 0;
+  }
+  if c == '7' {
+    if row8 == 0 { return 0x7E; }
+    if row8 == 1 { return 0x06; }
+    if row8 == 2 { return 0x0C; }
+    if row8 == 3 { return 0x18; }
+    if row8 >= 4 && row8 <= 6 { return 0x30; }
+    return 0;
+  }
+  if c == '8' {
+    if row8 == 0 || row8 == 3 || row8 == 6 { return 0x3C; }
+    if row8 == 1 || row8 == 2 || row8 == 4 || row8 == 5 { return 0x66; }
+    return 0;
+  }
+  if c == '9' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 || row8 == 2 { return 0x66; }
+    if row8 == 3 { return 0x3E; }
+    if row8 == 4 { return 0x06; }
+    if row8 == 5 { return 0x0C; }
+    return 0;
+  }
+
+  // Letters A..Z
+  if c == 'A' {
+    if row8 == 0 { return 0x18; }
+    if row8 == 1 { return 0x3C; }
+    if row8 == 2 || row8 == 4 || row8 == 5 || row8 == 6 { return 0x66; }
+    if row8 == 3 { return 0x7E; }
+    return 0;
+  }
+  if c == 'B' {
+    if row8 == 0 || row8 == 3 || row8 == 6 { return 0x7C; }
+    if row8 >= 1 && row8 <= 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'C' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 || row8 == 5 { return 0x66; }
+    if row8 >= 2 && row8 <= 4 { return 0x60; }
+    return 0;
+  }
+  if c == 'D' {
+    if row8 == 0 || row8 == 6 { return 0x78; }
+    if row8 == 1 || row8 == 5 { return 0x6C; }
+    if row8 >= 2 && row8 <= 4 { return 0x66; }
+    return 0;
+  }
+  if c == 'E' {
+    if row8 == 0 || row8 == 6 { return 0x7E; }
+    if row8 == 3 { return 0x78; }
+    if row8 >= 1 && row8 <= 5 { return 0x60; }
+    return 0;
+  }
+  if c == 'F' {
+    if row8 == 0 { return 0x7E; }
+    if row8 == 3 { return 0x78; }
+    if row8 >= 1 && row8 <= 6 { return 0x60; }
+    return 0;
+  }
+  if c == 'G' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 { return 0x66; }
+    if row8 == 2 { return 0x60; }
+    if row8 == 3 { return 0x6E; }
+    if row8 == 4 || row8 == 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'H' {
+    if row8 == 3 { return 0x7E; }
+    if row8 <= 6 { return 0x66; }
+    return 0;
+  }
+  if c == 'I' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 <= 5 { return 0x18; }
+    return 0;
+  }
+  if c == 'J' {
+    if row8 == 0 { return 0x1E; }
+    if row8 >= 1 && row8 <= 4 { return 0x0C; }
+    if row8 == 5 { return 0x6C; }
+    if row8 == 6 { return 0x38; }
+    return 0;
+  }
+  if c == 'K' {
+    if row8 == 0 || row8 == 6 { return 0x66; }
+    if row8 == 1 || row8 == 5 { return 0x6C; }
+    if row8 == 2 || row8 == 4 { return 0x78; }
+    if row8 == 3 { return 0x70; }
+    return 0;
+  }
+  if c == 'L' {
+    if row8 == 6 { return 0x7E; }
+    if row8 <= 5 { return 0x60; }
+    return 0;
+  }
+  if c == 'M' {
+    if row8 == 0 || row8 == 4 || row8 == 5 || row8 == 6 { return 0x63; }
+    if row8 == 1 { return 0x77; }
+    if row8 == 2 { return 0x7F; }
+    if row8 == 3 { return 0x6B; }
+    return 0;
+  }
+  if c == 'N' {
+    if row8 == 0 || row8 == 6 { return 0x66; }
+    if row8 == 1 { return 0x76; }
+    if row8 == 2 { return 0x7E; }
+    if row8 == 3 { return 0x7E; }
+    if row8 == 4 { return 0x6E; }
+    if row8 == 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'O' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 <= 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'P' {
+    if row8 == 0 || row8 == 3 { return 0x7C; }
+    if row8 == 1 || row8 == 2 { return 0x66; }
+    if row8 >= 4 && row8 <= 6 { return 0x60; }
+    return 0;
+  }
+  if c == 'Q' {
+    if row8 == 0 { return 0x3C; }
+    if row8 >= 1 && row8 <= 3 { return 0x66; }
+    if row8 == 4 { return 0x6A; }
+    if row8 == 5 { return 0x6C; }
+    if row8 == 6 { return 0x36; }
+    return 0;
+  }
+  if c == 'R' {
+    if row8 == 0 || row8 == 3 { return 0x7C; }
+    if row8 == 1 || row8 == 2 || row8 == 6 { return 0x66; }
+    if row8 == 4 { return 0x6C; }
+    if row8 == 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'S' {
+    if row8 == 0 || row8 == 6 { return 0x3C; }
+    if row8 == 1 { return 0x66; }
+    if row8 == 2 { return 0x60; }
+    if row8 == 3 { return 0x3C; }
+    if row8 == 4 { return 0x06; }
+    if row8 == 5 { return 0x66; }
+    return 0;
+  }
+  if c == 'T' {
+    if row8 == 0 { return 0x7E; }
+    if row8 <= 6 { return 0x18; }
+    return 0;
+  }
+  if c == 'U' {
+    if row8 <= 5 { return 0x66; }
+    if row8 == 6 { return 0x3C; }
+    return 0;
+  }
+  if c == 'V' {
+    if row8 <= 3 { return 0x66; }
+    if row8 == 4 { return 0x66; }
+    if row8 == 5 { return 0x3C; }
+    if row8 == 6 { return 0x18; }
+    return 0;
+  }
+  if c == 'W' {
+    if row8 <= 2 { return 0x63; }
+    if row8 == 3 { return 0x6B; }
+    if row8 == 4 { return 0x7F; }
+    if row8 == 5 { return 0x77; }
+    if row8 == 6 { return 0x63; }
+    return 0;
+  }
+  if c == 'X' {
+    if row8 == 0 || row8 == 6 { return 0x66; }
+    if row8 == 1 || row8 == 5 { return 0x66; }
+    if row8 == 2 || row8 == 4 { return 0x3C; }
+    if row8 == 3 { return 0x18; }
+    return 0;
+  }
+  if c == 'Y' {
+    if row8 == 0 || row8 == 1 { return 0x66; }
+    if row8 == 2 { return 0x3C; }
+    if row8 >= 3 && row8 <= 6 { return 0x18; }
+    return 0;
+  }
+  if c == 'Z' {
+    if row8 == 0 || row8 == 6 { return 0x7E; }
+    if row8 == 1 { return 0x06; }
+    if row8 == 2 { return 0x0C; }
+    if row8 == 3 { return 0x18; }
+    if row8 == 4 { return 0x30; }
+    if row8 == 5 { return 0x60; }
+    return 0;
+  }
+
+  // Punctuation
+  if c == ':' { return ifx row8 == 2 || row8 == 5 then cast(u8)0x18 else cast(u8)0; }
+  if c == '.' { return ifx row8 == 5 || row8 == 6 then cast(u8)0x18 else cast(u8)0; }
+  if c == ',' { return ifx row8 == 5 then cast(u8)0x18 else ifx row8 == 6 then cast(u8)0x30 else cast(u8)0; }
+  if c == '-' { return ifx row8 == 3 then cast(u8)0x7E else cast(u8)0; }
+  if c == '_' { return ifx row8 == 6 then cast(u8)0x7E else cast(u8)0; }
+  if c == '+' { return ifx row8 == 3 then cast(u8)0x7E else ifx row8 >= 1 && row8 <= 5 then cast(u8)0x18 else cast(u8)0; }
+  if c == '=' { return ifx row8 == 2 || row8 == 4 then cast(u8)0x7E else cast(u8)0; }
+  if c == '/' {
+    if row8 == 1 { return 0x06; }
+    if row8 == 2 { return 0x0C; }
+    if row8 == 3 { return 0x18; }
+    if row8 == 4 { return 0x30; }
+    if row8 == 5 { return 0x60; }
+    return 0;
+  }
+  if c == '[' { return ifx row8 == 0 || row8 == 6 then cast(u8)0x3C else ifx row8 <= 5 then cast(u8)0x30 else cast(u8)0; }
+  if c == ']' { return ifx row8 == 0 || row8 == 6 then cast(u8)0x3C else ifx row8 <= 5 then cast(u8)0x0C else cast(u8)0; }
+  if c == '(' { return ifx row8 == 0 || row8 == 6 then cast(u8)0x0C else ifx row8 == 1 || row8 == 5 then cast(u8)0x18 else ifx row8 <= 4 then cast(u8)0x30 else cast(u8)0; }
+  if c == ')' { return ifx row8 == 0 || row8 == 6 then cast(u8)0x30 else ifx row8 == 1 || row8 == 5 then cast(u8)0x18 else ifx row8 <= 4 then cast(u8)0x0C else cast(u8)0; }
+  if c == '>' {
+    if row8 == 1 || row8 == 5 { return 0x60; }
+    if row8 == 2 || row8 == 4 { return 0x30; }
+    if row8 == 3 { return 0x18; }
+    return 0;
+  }
+  if c == '<' {
+    if row8 == 1 || row8 == 5 { return 0x0C; }
+    if row8 == 2 || row8 == 4 { return 0x18; }
+    if row8 == 3 { return 0x30; }
+    return 0;
+  }
+  if c == '%' {
+    if row8 == 1 { return 0x62; }
+    if row8 == 2 { return 0x64; }
+    if row8 == 3 { return 0x18; }
+    if row8 == 4 { return 0x26; }
+    if row8 == 5 { return 0x46; }
+    return 0;
+  }
+  if c == '|' { return ifx row8 <= 6 then cast(u8)0x18 else cast(u8)0; }
+  if c == '!' { return ifx row8 <= 4 then cast(u8)0x18 else ifx row8 == 6 then cast(u8)0x18 else cast(u8)0; }
+  if c == '#' { return ifx row8 == 2 || row8 == 4 then cast(u8)0x7E else ifx row8 >= 1 && row8 <= 5 then cast(u8)0x24 else cast(u8)0; }
+
+  // Unknown visible glyph -> small hollow box
+  if row8 == 1 || row8 == 5 { return 0x3C; }
+  if row8 >= 2 && row8 <= 4 { return 0x24; }
+  return 0;
+}
+
+// ---- Low-Level Clipped Framebuffer Drawing Primitives ----
+
+os_fb_put_clipped :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x: s32,
+  y: s32,
+  color: u32
+) -> bool #effects(writes, traps) {
+  if x < cx || y < cy || x >= cx + cw || y >= cy + ch {
+    return false;
+  }
+  if x < 0 || y < 0 || x >= fb_w || y >= fb_h {
+    return false;
+  }
+  idx := cast(int)y * cast(int)fb_stride + cast(int)x;
+  if idx < 0 || idx >= fb.count {
+    return false;
+  }
+  fb[idx] = color & 0x00FFFFFF;
+  return true;
+}
+
+os_fb_fill_rect :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x: s32,
+  y: s32,
+  w: s32,
+  h: s32,
+  color: u32
+) #effects(writes, traps) {
+  if w <= 0 || h <= 0 || cw <= 0 || ch <= 0 { return; }
+  x0 := ifx x > cx then x else cx;
+  y0 := ifx y > cy then y else cy;
+  x1 := ifx x + w < cx + cw then x + w else cx + cw;
+  y1 := ifx y + h < cy + ch then y + h else cy + ch;
+  if x0 < 0 { x0 = 0; }
+  if y0 < 0 { y0 = 0; }
+  if x1 > fb_w { x1 = fb_w; }
+  if y1 > fb_h { y1 = fb_h; }
+  if x0 >= x1 || y0 >= y1 { return; }
+  rgb := color & 0x00FFFFFF;
+  for py: cast(int)y0..<cast(int)y1 {
+    row_base := py * cast(int)fb_stride;
+    for px: cast(int)x0..<cast(int)x1 {
+      idx := row_base + px;
+      if idx >= 0 && idx < fb.count {
+        fb[idx] = rgb;
+      }
+    }
+  }
+}
+
+os_fb_draw_box :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x: s32,
+  y: s32,
+  w: s32,
+  h: s32,
+  color: u32
+) #effects(writes, traps) {
+  if w <= 0 || h <= 0 { return; }
+  os_fb_fill_rect(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x, y, w, 1, color);
+  os_fb_fill_rect(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x, y + h - 1, w, 1, color);
+  os_fb_fill_rect(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x, y, 1, h, color);
+  os_fb_fill_rect(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x + w - 1, y, 1, h, color);
+}
+
+os_fb_draw_line :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x0_in: s32,
+  y0_in: s32,
+  x1_in: s32,
+  y1_in: s32,
+  color: u32
+) #effects(writes, traps) {
+  x0 := x0_in;
+  y0 := y0_in;
+  dx := ifx x1_in >= x0 then x1_in - x0 else x0 - x1_in;
+  dy := ifx y1_in >= y0 then y1_in - y0 else y0 - y1_in;
+  sx: s32 = ifx x0 < x1_in then 1 else -1;
+  sy: s32 = ifx y0 < y1_in then 1 else -1;
+  err := dx - dy;
+  // Hard iteration cap prevents runaway loops on extreme coordinates.
+  steps := 0;
+  while steps < 4096 {
+    _ = os_fb_put_clipped(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x0, y0, color);
+    if x0 == x1_in && y0 == y1_in { break; }
+    e2 := err * 2;
+    if e2 > -dy {
+      err -= dy;
+      x0 += sx;
+    }
+    if e2 < dx {
+      err += dx;
+      y0 += sy;
+    }
+    steps += 1;
+  }
+}
+
+os_fb_draw_text_scale :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x: s32,
+  y: s32,
+  s: string,
+  color: u32,
+  scale: s32
+) #effects(reads, writes, traps) {
+  sc := ifx scale < 1 then cast(s32)1 else scale;
+  cur_x := x;
+  for i: 0..<s.count {
+    c := s[i];
+    if c == '\n' {
+      cur_x = x;
+      continue;
+    }
+    for r8: 0..<8 {
+      bits := os_font_row8(c, r8);
+      if bits != 0 {
+        for bit: 0..<8 {
+          if ((bits >> cast(u8)(7 - bit)) & 1) != 0 {
+            px := cur_x + cast(s32)bit * sc;
+            py := y + cast(s32)(r8 * 2) * sc;
+            os_fb_fill_rect(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, px, py, sc, sc * 2, color);
+          }
+        }
+      }
+    }
+    cur_x += 8 * sc;
+  }
+}
+
+os_fb_draw_num :: (
+  fb: [] u32,
+  fb_w: s32,
+  fb_h: s32,
+  fb_stride: s32,
+  cx: s32,
+  cy: s32,
+  cw: s32,
+  ch: s32,
+  x: s32,
+  y: s32,
+  val: s32,
+  color: u32
+) #effects(reads, writes, traps) {
+  buf: [16] u8;
+  n := 0;
+  if val == 0 {
+    buf[0] = '0';
+    n = 1;
+  } else {
+    neg := val < 0;
+    u: u32 = ifx neg then cast(u32)(0 - cast(s64)val) else cast(u32)val;
+    rev: [16] u8;
+    rn := 0;
+    while u > 0 && rn < 14 {
+      rev[rn] = cast(u8)(48 + (u % 10));
+      rn += 1;
+      u = u / 10;
+    }
+    if neg {
+      buf[n] = '-';
+      n += 1;
+    }
+    for i: 0..<rn {
+      buf[n] = rev[rn - 1 - i];
+      n += 1;
+    }
+  }
+  os_fb_draw_text_scale(fb, fb_w, fb_h, fb_stride, cx, cy, cw, ch, x, y, cast(string)buf[0..<n], color, 1);
+}
+
+// ---- Viewport-Clipped `<os.coax>` Host Dispatch for `#script` VM ----
+
+os_api_dispatch :: (
+  ctx: [] OsApiCtx,
+  fb: [] u32,
+  api_id: int,
+  a0: s32,
+  a1: s32,
+  a2: s32,
+  a3: s32,
+  a4: s32,
+  str_val: string
+) -> s32 #effects(reads, writes, traps) {
+  if ctx.count < 1 { return 0; }
+  cx := ctx[0].clip_x;
+  cy := ctx[0].clip_y;
+  cw := ctx[0].clip_w;
+  ch := ctx[0].clip_h;
+  fw := ctx[0].fb_w;
+  fh := ctx[0].fb_h;
+  fs := ctx[0].fb_stride;
+
+  if api_id == OS_API_CLEAR {
+    ctx[0].draw_ops += 1;
+    os_fb_fill_rect(fb, fw, fh, fs, cx, cy, cw, ch, cx, cy, cw, ch, cast(u32)a0);
+    return 0;
+  }
+  if api_id == OS_API_RECT {
+    ctx[0].draw_ops += 1;
+    os_fb_fill_rect(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, a2, a3, cast(u32)a4);
+    return 0;
+  }
+  if api_id == OS_API_BOX {
+    ctx[0].draw_ops += 1;
+    os_fb_draw_box(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, a2, a3, cast(u32)a4);
+    return 0;
+  }
+  if api_id == OS_API_LINE {
+    ctx[0].draw_ops += 1;
+    os_fb_draw_line(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, cx + a2, cy + a3, cast(u32)a4);
+    return 0;
+  }
+  if api_id == OS_API_TEXT {
+    ctx[0].draw_ops += 1;
+    os_fb_draw_text_scale(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, str_val, cast(u32)a3, 1);
+    return 0;
+  }
+  if api_id == OS_API_TEXT2 {
+    ctx[0].draw_ops += 1;
+    os_fb_draw_text_scale(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, str_val, cast(u32)a3, 2);
+    return 0;
+  }
+  if api_id == OS_API_NUM {
+    ctx[0].draw_ops += 1;
+    os_fb_draw_num(fb, fw, fh, fs, cx, cy, cw, ch, cx + a0, cy + a1, a2, cast(u32)a3);
+    return 0;
+  }
+  if api_id == OS_API_WIN_W { return cw; }
+  if api_id == OS_API_WIN_H { return ch; }
+  if api_id == OS_API_TIME_MS { return ctx[0].now_ms; }
+  if api_id == OS_API_RAND { return os_ctx_rand_next(ctx); }
+  if api_id == OS_API_GPU_TEMP_C { return ctx[0].gpu_temp_c; }
+  if api_id == OS_API_GPU_WATTS { return ctx[0].gpu_watts; }
+  if api_id == OS_API_VRAM_USED_MB { return ctx[0].vram_used_mb; }
+  if api_id == OS_API_TPS_X10 { return ctx[0].tps_x10; }
+  if api_id == OS_API_CTX_POS { return ctx[0].ctx_pos; }
+  return 0;
+}
+
+// ---- Unit Tests ----
+
+#test "os_api enforces viewport clipping, renders 8x16 glyphs, and bridges GPU/LLM telemetry" {
+  // All 16 canonical APIs pass #authority svm_api_call_allowed
+  names := [16] string.[
+    "os_clear", "os_rect", "os_box", "os_line", "os_text", "os_text2", "os_num",
+    "os_win_w", "os_win_h", "os_time_ms", "os_rand",
+    "os_gpu_temp_c", "os_gpu_watts", "os_vram_used_mb", "os_tps_x10", "os_ctx_pos",
+  ];
+  for i: 0..<16 {
+    d := os_api_lookup(names[i]);
+    #assert d.valid && d.id == i;
+    #assert svm_api_call_allowed(d.id, OS_API_COUNT, d.effects);
+  }
+  #assert !os_api_lookup("system").valid;
+
+  // Clipping check: 64x64 fb, viewport clipped to (20, 10, 30, 30)
+  fb: [4096] u32;
+  for i: 0..<4096 { fb[i] = 0x00111111; }
+  ctx := [1] OsApiCtx.[os_ctx_init(64, 64, 64, 20, 10, 30, 30)];
+
+  // Sync GPU + LLM telemetry
+  gpu := GpuTelemetry.{
+    valid = true,
+    temp_c = 62,
+    pstate = 0,
+    gr_busy_samples = 80,
+    gr_total_samples = 100,
+    vram_total_bytes = 16 * 1024 * 1024 * 1024,
+    vram_used_bytes = 14336 * 1024 * 1024,
+  };
+  llm := LlmModelInfo.{
+    valid = true,
+    vocab_size = 248320,
+    context_length = 8192,
+    layer_count = 40,
+    active_experts = 8,
+    total_experts = 256,
+    eos_token_id = 2,
+    bos_token_id = 1,
+    last_toks_x10 = 425,
+    ctx_pos = 128,
+    tier = LlmTierStats.{ mode = LlmResidencyMode.hybrid_vram_ram },
+  };
+  os_ctx_sync_telemetry(ctx[..], gpu, 320, llm);
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_GPU_TEMP_C, 0, 0, 0, 0, 0, "") == 62;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_GPU_WATTS, 0, 0, 0, 0, 0, "") == 265;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_VRAM_USED_MB, 0, 0, 0, 0, 0, "") == 14336;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_TPS_X10, 0, 0, 0, 0, 0, "") == 425;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_CTX_POS, 0, 0, 0, 0, 0, "") == 128;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_WIN_W, 0, 0, 0, 0, 0, "") == 30;
+  #assert os_api_dispatch(ctx[..], fb[..], OS_API_WIN_H, 0, 0, 0, 0, 0, "") == 30;
+
+  // Attempt to draw an oversized rect extending outside the clip box (-10,-10,100,100)
+  _ = os_api_dispatch(ctx[..], fb[..], OS_API_RECT, -10, -10, 100, 100, 0x00224466, "");
+  // Outside clip box MUST remain untouched (0x00111111)!
+  #assert fb[10 * 64 + 19] == 0x00111111;
+  #assert fb[9 * 64 + 20] == 0x00111111;
+  #assert fb[10 * 64 + 50] == 0x00111111;
+  #assert fb[40 * 64 + 20] == 0x00111111;
+  // Inside clip box MUST be filled (0x00224466)!
+  #assert fb[10 * 64 + 20] == 0x00224466;
+  #assert fb[39 * 64 + 49] == 0x00224466;
+
+  // Draw text & num & line inside viewport
+  _ = os_api_dispatch(ctx[..], fb[..], OS_API_TEXT, 2, 2, 0, 0x00FFFFFF, 0, "HI");
+  _ = os_api_dispatch(ctx[..], fb[..], OS_API_NUM, 2, 18, 42, 0x0000FF00, 0, "");
+  _ = os_api_dispatch(ctx[..], fb[..], OS_API_LINE, 0, 0, 29, 29, 0x00FF0000, "");
+  #assert fb[10 * 64 + 20] == 0x00FF0000;
+  #assert fb[39 * 64 + 49] == 0x00FF0000;
+  #assert ctx[0].draw_ops == 4;
+
+  // PRNG produces deterministic non-zero distinct values
+  r1 := os_api_dispatch(ctx[..], fb[..], OS_API_RAND, 0, 0, 0, 0, 0, "");
+  r2 := os_api_dispatch(ctx[..], fb[..], OS_API_RAND, 0, 0, 0, 0, 0, "");
+  #assert r1 >= 0 && r2 >= 0 && r1 != r2;
+}

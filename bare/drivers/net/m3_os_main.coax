@@ -1,0 +1,334 @@
+// OpenAgents OS: Freestanding Ring-0 M3 Self-Evolving OS Entry (`bare/drivers/net/m3_os_main.coax`).
+//
+// 100% `--freestanding --no-float` clean, zero libc.
+// Boots straight from UEFI PE32+ (`m3_os_efi.c`) into Ring-0 with:
+//   - Native 1280x800 GOP split-pane WM, live theme compiler & telemetry HUD
+//   - Freestanding in-RAM `#script` compiler & 500k-op bounded bytecode VM
+//   - 16-slot RAM app registry (preloaded `sysmon`, `coax compat` hot-reload, fault isolation)
+//   - `core/hal/llm_ops.coax` cooperative decode loop + `#authority` JSON/Qwen XML tool harness
+//   - Ring-0 PCI `e1000` / `virtio-net` Ethernet/ARP/IPv4/ICMP/UDP/DHCPv4/TCPv4/HTTP/1.1 + SSE `:8080`
+#load "net_stack.coax";
+
+// ---- Narrow `#foreign` Hardware Boundary Hooks (provided by m3_os_efi.c + nic_boundary.c) ----
+
+com1_putc      :: (ch: u8) #foreign #effects(foreign);
+gop_present_fb :: (fb: [] const u32, w: u32, h: u32, stride: u32) #foreign #effects(foreign, reads);
+gop_get_pixel  :: (x: u32, y: u32) -> u32 #foreign #effects(foreign);
+oa_nic_init    :: (ecam_base: u64, out_mac6: [] u8) -> u32 #foreign #effects(foreign, writes);
+oa_nic_rx_poll :: (dst: [] u8) -> u32 #foreign #effects(foreign, writes);
+oa_nic_tx_send :: (frame: [] const u8, flen: u32) -> u32 #foreign #effects(foreign, reads);
+oa_now_ms      :: () -> u32 #foreign #effects(foreign);
+oa_cpu_relax   :: () #foreign #effects(foreign);
+
+// ---- Freestanding COM1 Serial Formatting ----
+
+os_puts :: (s: string) #effects(foreign, reads, traps) {
+  for i: 0..<s.count { com1_putc(s[i]); }
+}
+
+os_put_hex_byte :: (b: u8) #effects(foreign, traps) {
+  hi := (b >> 4) & 0xF;
+  lo := b & 0xF;
+  com1_putc(cast(u8)(ifx hi < 10 then 48 + hi else 97 + hi - 10));
+  com1_putc(cast(u8)(ifx lo < 10 then 48 + lo else 97 + lo - 10));
+}
+
+os_put_hex64 :: (v: u64) #effects(foreign, reads, traps) {
+  os_puts("0x");
+  for i: 0..<16 {
+    sh := cast(u64)((15 - i) * 4);
+    d := cast(u8)((v >> sh) & 0xF);
+    com1_putc(cast(u8)(ifx d < 10 then 48 + d else 97 + d - 10));
+  }
+}
+
+os_put_dec :: (v: u64) #effects(foreign, reads, writes, traps) {
+  if v == 0 { com1_putc('0'); return; }
+  buf: [20] u8;
+  n := 0;
+  cur := v;
+  while cur > 0 {
+    buf[n] = cast(u8)(48 + (cur % 10));
+    n += 1;
+    cur = cur / 10;
+  }
+  for i: 0..<n { com1_putc(buf[n - 1 - i]); }
+}
+
+os_put_ip :: (ip: u32) #effects(foreign, reads, writes, traps) {
+  os_put_dec(cast(u64)((ip >> 24) & 0xFF)); com1_putc('.');
+  os_put_dec(cast(u64)((ip >> 16) & 0xFF)); com1_putc('.');
+  os_put_dec(cast(u64)((ip >> 8) & 0xFF));  com1_putc('.');
+  os_put_dec(cast(u64)(ip & 0xFF));
+}
+
+os_put_mac :: (mac: [] const u8) #effects(foreign, reads, traps) {
+  for i: 0..<6 {
+    if i > 0 { com1_putc(':'); }
+    os_put_hex_byte(mac[i]);
+  }
+}
+
+// ---- Ring-0 Entry Point (invoked by m3_os_efi.c after ExitBootServices + GDT/IDT/SSE) ----
+
+oa_m3_os_main :: (
+  gop_w: u32,
+  gop_h: u32,
+  gop_stride: u32,
+  gop_fmt: u32,
+  gop_base: u64,
+  ecam_base: u64,
+  cr3: u64,
+  ia32_pat: u64,
+  fb: [] u32,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  comp: [] SvmCompiler,
+  scratch: [] SvmProgram,
+  wres: [] AppWriteResult,
+  eres: [] SvmExecResult,
+  tc: [] ToolCall,
+  ns: [] NetStack
+) -> u32 #export_c #effects(all) {
+  os_puts("OPENAGENTS_OS_M3_SELF_EVOLVING\r\n");
+  os_puts("UEFI_RING0: cr3="); os_put_hex64(cr3);
+  os_puts(" ia32_pat="); os_put_hex64(ia32_pat);
+  os_puts(" ecam="); os_put_hex64(ecam_base);
+  os_puts("\r\n");
+
+  os_puts("GOP: "); os_put_dec(cast(u64)gop_w); os_puts("x"); os_put_dec(cast(u64)gop_h);
+  os_puts(" stride="); os_put_dec(cast(u64)gop_stride);
+  os_puts(" fmt="); os_put_dec(cast(u64)gop_fmt);
+  os_puts(" base="); os_put_hex64(gop_base);
+  os_puts("\r\n");
+
+  // Use native GOP dimensions clamped to our 1280x800 shadow framebuffer arena.
+  ren_w: s32 = ifx gop_w >= 320 && gop_w <= 1280 then cast(s32)gop_w else cast(s32)1280;
+  ren_h: s32 = ifx gop_h >= 240 && gop_h <= 800 then cast(s32)gop_h else cast(s32)800;
+
+  if !wm_init(wm, ren_w, ren_h, ren_w) {
+    os_puts("M3_SELF_EVOLVING_OS_FAIL reason=wm_init\r\n");
+    return 1;
+  }
+  if !app_reg_init(reg, comp, scratch, wres) {
+    os_puts("M3_SELF_EVOLVING_OS_FAIL reason=app_reg_init\r\n");
+    return 2;
+  }
+
+  // Prefill initial prompt into `llm_ops`
+  p0 := [3] u32.[151643, 9707, 11];
+  pf := llm_state_prefill(wm[0].llm, p0[..], 0x40A00000, 0xABCD0001, 2000);
+  if pf.res.ok { wm[0].llm = pf.state; }
+
+  // ---- Stage A: Ring-0 Self-Evolving Loop Proof ----
+  msg: [512] u8;
+  all_boot_ok := true;
+
+  // 1. Live theme switching via BOTH JSON and Qwen XML tool calls
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", msg[..]);
+  amber_ok := wm[0].theme.accent == 0xF59E0B;
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "<function=set_theme><parameter=theme>emerald</parameter></function>", msg[..]);
+  emerald_ok := wm[0].theme.accent == 0x34D399;
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"midnight\"}}", msg[..]);
+  if amber_ok && emerald_ok && wm[0].theme_changes == 3 {
+    os_puts("THEME_SWITCH: PASS json=amber xml=emerald changes=3\r\n");
+  } else {
+    os_puts("THEME_SWITCH: FAIL\r\n");
+    all_boot_ok = false;
+  }
+
+  // 2. Tick starter `sysmon`, write interactive `pong` v1 via Qwen XML `app_write`, tick cooperatively with `llm_ops`
+  sysmon_ok := app_reg_tick_slot(reg, 0, 16, wm[0].api_ctx[..], fb, eres) && reg[0].slots[0].state_mem[0] == 1;
+  pong_v1_xml := "<function=app_write><parameter=name>pong</parameter><parameter=source>#script \"pong\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  ball_x: s32 = 40;\n  ball_y: s32 = 30;\n  vx: s32 = 6;\n  vy: s32 = 4;\n  score: s32 = 0;\n  frames: s32 = 0;\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].frames += 1;\n  st[0].ball_x += st[0].vx;\n  st[0].ball_y += st[0].vy;\n  st[0].score += 1;\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x090D16);\n  os_box(4, 4, os_win_w() - 8, os_win_h() - 8, 0x38BDF8);\n  os_rect(st[0].ball_x, st[0].ball_y, 16, 16, 0xF59E0B);\n  os_text(16, 16, \"PONG SCORE:\", 0xE2E8F0);\n  os_num(112, 16, st[0].score, 0x22C55E);\n}\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, pong_v1_xml, msg[..]);
+  pong_slot := app_reg_find(reg, "pong");
+
+  for step: 0..<6 {
+    _ = wm_cooperative_step(wm, reg, fb, cast(u32)(3000 + step), 18000, cast(s32)((step + 1) * 20), eres);
+  }
+  if sysmon_ok && pong_slot == 1 && wm[0].coop_llm_steps == 6 && wm[0].coop_app_ticks == 6 && reg[0].slots[1].state_mem[4] == 6 {
+    os_puts("COOP_LOOP: PASS sysmon=1 pong_slot=1 llm_steps=6 app_ticks=6 score=6\r\n");
+  } else {
+    os_puts("COOP_LOOP: FAIL\r\n");
+    all_boot_ok = false;
+  }
+
+  // 3. Hot-reload `pong` v2 adding defaulted trailing `#persisted` field `combo: s32 = 5;`
+  pong_v2_xml := "<function=app_write><parameter=name>pong</parameter><parameter=source>#script \"pong\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  ball_x: s32 = 40;\n  ball_y: s32 = 30;\n  vx: s32 = 6;\n  vy: s32 = 4;\n  score: s32 = 0;\n  frames: s32 = 0;\n  combo: s32 = 5;\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].frames += 1;\n  st[0].ball_x += st[0].vx;\n  st[0].score += st[0].combo;\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x090D16);\n  os_box(4, 4, os_win_w() - 8, os_win_h() - 8, 0x22C55E);\n  os_rect(st[0].ball_x, st[0].ball_y, 18, 18, 0x22C55E);\n  os_text(16, 16, \"PONG V2 SCORE:\", 0xE2E8F0);\n  os_num(136, 16, st[0].score, 0x22C55E);\n}\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, pong_v2_xml, msg[..]);
+  preserved_ok := wres[0].ok && wres[0].compat == SvmStateCompat.preserve_additive
+    && reg[0].slots[1].state_mem[4] == 6 && reg[0].slots[1].state_mem[6] == 5;
+  _ = app_reg_tick_slot(reg, 1, 16, wm[0].api_ctx[..], fb, eres);
+  if preserved_ok && reg[0].slots[1].state_mem[4] == 11 {
+    os_puts("HOT_RELOAD_PERSIST: PASS compat=preserve_additive prior_score=6 combo=5 new_score=11\r\n");
+  } else {
+    os_puts("HOT_RELOAD_PERSIST: FAIL\r\n");
+    all_boot_ok = false;
+  }
+
+  // 4. Fault & error isolation: syntax error (Line N: E0100), recursion (E0983), runtime bounds & gas fault!
+  bad_syn_xml := "<function=app_write><parameter=name>pong</parameter><parameter=source>#script \"pong\";\non_tick :: (dt_ms: s32) {\n  x := 1\n}\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, bad_syn_xml, msg[..]);
+  syn_ok := !wres[0].ok && wres[0].kept_prior && wres[0].err == SvmErrCode.syntax && reg[0].slots[1].state_mem[4] == 11;
+
+  bad_rec_xml := "<function=app_write><parameter=name>pong</parameter><parameter=source>#script \"pong\";\nf :: (n: s32) -> s32 { return f(n); }\non_tick :: (dt_ms: s32) { y := f(dt_ms); }\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, bad_rec_xml, msg[..]);
+  rec_ok := !wres[0].ok && wres[0].kept_prior && wres[0].err == SvmErrCode.e0983_recursion && reg[0].slots[1].state_mem[4] == 11;
+
+  oob_xml := "<function=app_write><parameter=name>bad_oob</parameter><parameter=source>#script \"bad_oob\";\nAppState :: struct #persisted { a: [2] s32; }\non_tick :: (st: [] AppState, dt_ms: s32) { st[0].a[42] = dt_ms; }\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, oob_xml, msg[..]);
+  oob_slot := app_reg_find(reg, "bad_oob");
+  oob_trapped := oob_slot >= 0 && !app_reg_tick_slot(reg, oob_slot, 16, wm[0].api_ctx[..], fb, eres) && eres[0].err == SvmErrCode.bounds_fault;
+
+  gas_xml := "<function=app_write><parameter=name>bad_gas</parameter><parameter=source>#script \"bad_gas\";\non_tick :: (dt_ms: s32) { x := 0; while 1 == 1 { x += 1; } }\n</parameter></function>";
+  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, gas_xml, msg[..]);
+  gas_slot := app_reg_find(reg, "bad_gas");
+  gas_trapped := gas_slot >= 0 && !app_reg_tick_slot(reg, gas_slot, 16, wm[0].api_ctx[..], fb, eres)
+    && eres[0].err == SvmErrCode.gas_exhausted && eres[0].ops_used == SVM_MAX_FRAME_OPS;
+
+  // Restore active slot to healthy `pong` (slot 1) and prove it keeps ticking untouched!
+  reg[0].active_slot = 1;
+  pong_alive := app_reg_tick_slot(reg, 1, 16, wm[0].api_ctx[..], fb, eres) && reg[0].slots[1].state_mem[4] == 16;
+
+  if syn_ok && rec_ok && oob_trapped && gas_trapped && pong_alive {
+    os_puts("FAULT_ISOLATION: PASS kept_prior=1 syntax=E0100 recursion=E0983 bounds=OK gas=500000 pong_alive=1\r\n");
+  } else {
+    os_puts("FAULT_ISOLATION: FAIL\r\n");
+    all_boot_ok = false;
+  }
+
+  // 5. Render full split-pane GOP frame & verify real GOP MMIO framebuffer readback!
+  wm[0].tab = WmRightTab.app;
+  wm_render_frame(wm, reg, fb, eres);
+  if gop_base != 0 && gop_w >= 320 && gop_h >= 240 && gop_fmt != 3 {
+    gop_present_fb(fb, cast(u32)ren_w, cast(u32)ren_h, cast(u32)ren_w);
+    p_strip := gop_get_pixel(2, 2) & 0x00FFFFFF;
+    p_left := gop_get_pixel(2, 64) & 0x00FFFFFF;
+    if p_strip == (wm[0].theme.strip_bg & 0x00FFFFFF) && p_left == (wm[0].theme.panel_bg & 0x00FFFFFF) {
+      os_puts("GOP_SPLIT_PANE: PASS ");
+      os_put_dec(cast(u64)ren_w); os_puts("x"); os_put_dec(cast(u64)ren_h);
+      os_puts(" readback=OK\r\n");
+    } else {
+      os_puts("GOP_SPLIT_PANE: FAIL\r\n");
+      all_boot_ok = false;
+    }
+  } else {
+    os_puts("GOP_SPLIT_PANE: SKIP\r\n");
+  }
+
+  // ---- Stage B: Ring-0 PCI NIC + DHCPv4 + Live HTTP/1.1 SSE Server on :8080 ----
+  mac: [6] u8;
+  nic_kind := oa_nic_init(ecam_base, mac[..]);
+  if nic_kind == 0 {
+    os_puts("RING0_NET: FAIL no_pci_nic\r\n");
+    return 3;
+  }
+  net_init(ns, mac[..]);
+
+  // Send initial DHCP Discover and poll up to 1500 ms for DHCP Offer -> Request -> ACK!
+  rx_buf: [1536] u8;
+  dlen := net_build_dhcp(ns, 1, 0, 0);
+  _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
+  dhcp_start := oa_now_ms();
+  dhcp_last_tx := dhcp_start;
+  while !ns[0].dhcp_bound {
+    now := oa_now_ms();
+    if now - dhcp_start >= 1500 { break; }
+    if now - dhcp_last_tx >= 450 {
+      dlen = net_build_dhcp(ns, 1, 0, 0);
+      _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
+      dhcp_last_tx = now;
+    }
+    rlen := oa_nic_rx_poll(rx_buf[..]);
+    if rlen > 0 {
+      txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
+      if txl > 0 {
+        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+      }
+    } else {
+      oa_cpu_relax();
+    }
+  }
+
+  os_puts("RING0_NET: PASS nic=");
+  if nic_kind == 1 { os_puts("e1000"); }
+  else if nic_kind == 2 { os_puts("virtio-net-legacy"); }
+  else { os_puts("virtio-net-modern"); }
+  os_puts(" mac="); os_put_mac(ns[0].my_mac[..]);
+  os_puts(" ip="); os_put_ip(ns[0].my_ip);
+  os_puts(" dhcp="); os_puts(ifx ns[0].dhcp_bound then "BOUND" else "STATIC_FALLBACK");
+  os_puts("\r\n");
+
+  os_puts("RING0_HTTP_READY ip="); os_put_ip(ns[0].my_ip); os_puts(" port=8080\r\n");
+
+  // Cooperative Ring-0 service loop: poll NIC RX/TX, drive SSE + 60 Hz `#script` ticks, serve live curl!
+  loop_start := oa_now_ms();
+  last_ui_ms := loop_start;
+  logged_sse := false;
+  logged_patch := false;
+  logged_pass := false;
+  shutdown_at: u32 = 0;
+
+  while true {
+    now := oa_now_ms();
+    if now - loop_start >= 45000 {
+      break; // Hard 45s safety watchdog inside Ring-0
+    }
+    if ns[0].shutdown_requested {
+      if shutdown_at == 0 { shutdown_at = now; }
+      if now - shutdown_at >= 250 { break; }
+    }
+
+    // Drain up to 8 RX frames per cycle
+    for rx_i: 0..<8 {
+      rlen := oa_nic_rx_poll(rx_buf[..]);
+      if rlen == 0 { break; }
+      txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
+      if txl > 0 {
+        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+      }
+    }
+
+    // Pump up to 8 TX / SSE segments per cycle
+    for tx_i: 0..<8 {
+      txl := net_poll_tx(ns, wm, reg, fb, now, eres);
+      if txl <= 0 { break; }
+      _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+    }
+
+    // Log live HTTP/SSE milestones on COM1 as they happen!
+    if !logged_sse && ns[0].sse_streams_done > 0 {
+      logged_sse = true;
+      os_puts("HTTP_SSE_DONE: PASS streams="); os_put_dec(ns[0].sse_streams_done);
+      os_puts(" tokens="); os_put_dec(wm[0].sse_tokens_sent);
+      os_puts("\r\n");
+    }
+    if !logged_patch && ns[0].web_ui_patched_via_http {
+      logged_patch = true;
+      os_puts("HTTP_PATCH_WEB_UI: PASS patches="); os_put_dec(cast(u64)wm[0].web_ui_patches);
+      os_puts("\r\n");
+    }
+    if !logged_pass && all_boot_ok && logged_sse && logged_patch {
+      logged_pass = true;
+      os_puts("M3_SELF_EVOLVING_OS_PASS\r\n");
+    }
+
+    // Refresh GOP split-pane + tick active `#script` app periodically during idle polling
+    if now - last_ui_ms >= 200 {
+      last_ui_ms = now;
+      wm[0].api_ctx[0].now_ms = cast(s32)now;
+      _ = app_reg_tick_slot(reg, reg[0].active_slot, 16, wm[0].api_ctx[..], fb, eres);
+      wm_render_frame(wm, reg, fb, eres);
+      if gop_base != 0 && gop_w >= 320 && gop_h >= 240 && gop_fmt != 3 {
+        gop_present_fb(fb, cast(u32)ren_w, cast(u32)ren_h, cast(u32)ren_w);
+      }
+    }
+
+    oa_cpu_relax();
+  }
+
+  os_puts("RING0_SHUTDOWN http_ok="); os_put_dec(ns[0].http_ok);
+  os_puts(" sse_done="); os_put_dec(ns[0].sse_streams_done);
+  os_puts("\r\n");
+  return 0;
+}

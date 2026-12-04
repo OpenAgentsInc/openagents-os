@@ -1,0 +1,659 @@
+// OpenAgents OS: Model-agnostic freestanding tool-call parser (#authority).
+// Parses BOTH JSON tool calls (`{"name":"...","arguments":{...}}`) AND
+// Qwen XML tool calls (`<function=name><parameter=k>v</parameter></function>`)
+// across all 6 self-evolving OS tools:
+//   1. `set_theme`    (theme)
+//   2. `app_list`     ()
+//   3. `app_read`     (name)
+//   4. `app_write`    (name, source)
+//   5. `read_web_ui`  ()
+//   6. `patch_web_ui` (find, replace)
+//
+// Fail-closed, zero-libc, `--freestanding --no-float` clean, 0 surviving mutants.
+#authority;
+
+TH_MAX_INPUT_BYTES :: 8192;
+TH_MAX_KEY_BYTES   :: 32;
+TH_MAX_ARG1_BYTES  :: 512;
+TH_MAX_ARG2_BYTES  :: 4096;
+
+ToolKind :: enum u8 {
+  none = 0;
+  set_theme = 1;
+  app_list = 2;
+  app_read = 3;
+  app_write = 4;
+  read_web_ui = 5;
+  patch_web_ui = 6;
+}
+
+ToolWireFormat :: enum u8 {
+  none = 0;
+  json = 1;
+  qwen_xml = 2;
+}
+
+ToolParseErr :: enum u8 {
+  ok = 0;
+  empty_or_too_long = 1;
+  no_tool_call = 2;
+  malformed = 3;
+  unknown_tool = 4;
+  missing_param = 5;
+  unknown_param = 6;
+  value_too_long = 7;
+}
+
+ToolCall :: struct {
+  ok: bool;
+  err: ToolParseErr;
+  format: ToolWireFormat;
+  kind: ToolKind;
+  has_arg1: bool;
+  has_arg2: bool;
+  arg1_len: int;
+  arg2_len: int;
+  arg1: [512] u8;
+  arg2: [4096] u8;
+}
+
+ThStrRes :: struct {
+  err: ToolParseErr;
+  next_pos: int;
+  out_len: int;
+}
+
+// ---- Checks Written Before Implementations ----
+
+#test "tool name and parameter slot tables cover all 6 tools and reject unknowns" {
+  #assert th_resolve_tool("set_theme") == ToolKind.set_theme;
+  #assert th_resolve_tool("app_list") == ToolKind.app_list;
+  #assert th_resolve_tool("app_read") == ToolKind.app_read;
+  #assert th_resolve_tool("app_write") == ToolKind.app_write;
+  #assert th_resolve_tool("read_web_ui") == ToolKind.read_web_ui;
+  #assert th_resolve_tool("patch_web_ui") == ToolKind.patch_web_ui;
+  #assert th_resolve_tool("set_them") == ToolKind.none;
+  #assert th_resolve_tool("shell_exec") == ToolKind.none;
+  #assert th_resolve_tool("") == ToolKind.none;
+
+  #assert th_param_slot(ToolKind.set_theme, "theme") == 1;
+  #assert th_param_slot(ToolKind.set_theme, "name") == 0;
+  #assert th_param_slot(ToolKind.app_read, "name") == 1;
+  #assert th_param_slot(ToolKind.app_read, "source") == 0;
+  #assert th_param_slot(ToolKind.app_write, "name") == 1;
+  #assert th_param_slot(ToolKind.app_write, "source") == 2;
+  #assert th_param_slot(ToolKind.app_write, "find") == 0;
+  #assert th_param_slot(ToolKind.patch_web_ui, "find") == 1;
+  #assert th_param_slot(ToolKind.patch_web_ui, "replace") == 2;
+  #assert th_param_slot(ToolKind.patch_web_ui, "theme") == 0;
+  #assert th_param_slot(ToolKind.app_list, "name") == 0;
+  #assert th_param_slot(ToolKind.read_web_ui, "find") == 0;
+  #assert th_param_slot(ToolKind.none, "theme") == 0;
+}
+
+#forall "required parameter completeness holds for all tools" t: 0..<7, h1: bool, h2: bool {
+  k := cast(ToolKind)t;
+  got := th_params_complete(k, h1, h2);
+  want := false;
+  if k == ToolKind.app_list || k == ToolKind.read_web_ui {
+    want = true;
+  } else if k == ToolKind.set_theme || k == ToolKind.app_read {
+    want = h1;
+  } else if k == ToolKind.app_write || k == ToolKind.patch_web_ui {
+    want = h1 && h2;
+  }
+  #assert got == want;
+}
+
+#test "JSON parser handles all 6 tools, whitespace, wrappers, and escape sequences" {
+  tc: [1] ToolCall;
+
+  // set_theme with leading wrapper prose and whitespace
+  s1 := "Sure! <tool_call>\n  { \"name\" : \"set_theme\" , \"arguments\" : { \"theme\" : \"amber\" } }\n</tool_call>";
+  #assert th_parse_tool_call(s1, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].ok && tc[0].format == ToolWireFormat.json && tc[0].kind == ToolKind.set_theme;
+  #assert tc[0].has_arg1 && !tc[0].has_arg2;
+  #assert cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "amber";
+
+  // app_list with empty arguments object and tab/CR whitespace
+  s2 := "{\t\"name\":\"app_list\",\r\n\"arguments\":{}}";
+  #assert th_parse_tool_call(s2, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.app_list && !tc[0].has_arg1 && !tc[0].has_arg2;
+
+  // read_web_ui without arguments key (zero-arg tool)
+  s3 := "{\"name\":\"read_web_ui\"}";
+  #assert th_parse_tool_call(s3, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.read_web_ui;
+
+  // app_read
+  s4 := "{\"name\":\"app_read\",\"arguments\":{\"name\":\"sysmon\"}}";
+  #assert th_parse_tool_call(s4, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.app_read && cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "sysmon";
+
+  // app_write with escapes (\", \\, \n, \r, \t)
+  s5 := "{\"name\":\"app_write\",\"arguments\":{\"name\":\"pong\",\"source\":\"#script \\\"pong\\\";\\n\\t\\\\\\r\"}}";
+  #assert th_parse_tool_call(s5, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.app_write && tc[0].has_arg1 && tc[0].has_arg2;
+  #assert cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "pong";
+  #assert tc[0].arg2_len == 19;
+  #assert tc[0].arg2[8] == '"' && tc[0].arg2[15] == '\n' && tc[0].arg2[16] == '\t' && tc[0].arg2[17] == '\\' && tc[0].arg2[18] == '\r';
+
+  // patch_web_ui with empty replacement (valid!)
+  s6 := "{\"name\":\"patch_web_ui\",\"arguments\":{\"find\":\"<h1>Old</h1>\",\"replace\":\"\"}}";
+  #assert th_parse_tool_call(s6, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.patch_web_ui && tc[0].has_arg1 && tc[0].has_arg2;
+  #assert cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "<h1>Old</h1>";
+  #assert tc[0].arg2_len == 0;
+}
+
+#test "Qwen XML parser handles all 6 tools and multiline bodies" {
+  tc: [1] ToolCall;
+
+  // app_write with leading prose and multiline Coax source
+  x1 := "Updating app:\n<tool_call>\n<function=app_write>\n  <parameter=name>pong</parameter>\n  <parameter=source>#script \"pong\";\non_tick :: () {}</parameter>\n</function>\n</tool_call>";
+  #assert th_parse_tool_call(x1, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].ok && tc[0].format == ToolWireFormat.qwen_xml && tc[0].kind == ToolKind.app_write;
+  #assert cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "pong";
+  #assert cast(string)tc[0].arg2[0..<tc[0].arg2_len] == "#script \"pong\";\non_tick :: () {}";
+
+  // set_theme starting at index 0 (kills start=0 mutants)
+  x2 := "<function=set_theme><parameter=theme>emerald</parameter></function>";
+  #assert th_parse_tool_call(x2, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.set_theme && cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "emerald";
+
+  // zero-arg tools
+  x3 := "<function=app_list></function>";
+  #assert th_parse_tool_call(x3, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.app_list;
+
+  x4 := "<function=read_web_ui> </function>";
+  #assert th_parse_tool_call(x4, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.read_web_ui;
+
+  // patch_web_ui with reverse parameter order (replace before find)
+  x5 := "<function=patch_web_ui><parameter=replace><b>New</b></parameter><parameter=find><b>Old</b></parameter></function>";
+  #assert th_parse_tool_call(x5, tc[..]) == ToolParseErr.ok;
+  #assert tc[0].kind == ToolKind.patch_web_ui;
+  #assert cast(string)tc[0].arg1[0..<tc[0].arg1_len] == "<b>Old</b>";
+  #assert cast(string)tc[0].arg2[0..<tc[0].arg2_len] == "<b>New</b>";
+}
+
+#test "fail-closed parser rejects malformed, truncated, unknown, and oversized calls" {
+  tc: [1] ToolCall;
+
+  // Empty out slice fails closed
+  #assert th_parse_tool_call("{\"name\":\"app_list\"}", tc[0..<0]) == ToolParseErr.malformed;
+
+  // Empty & oversized input
+  #assert th_parse_tool_call("", tc[..]) == ToolParseErr.empty_or_too_long;
+  #assert !tc[0].ok && tc[0].err == ToolParseErr.empty_or_too_long;
+  big: [8193] u8;
+  for i: 0..<8193 { big[i] = ' '; }
+  #assert th_parse_tool_call(cast(string)big[..], tc[..]) == ToolParseErr.empty_or_too_long;
+  // Exact 8192 bytes is accepted for size check (hits no_tool_call since spaces)
+  #assert th_parse_tool_call(cast(string)big[0..<8192], tc[..]) == ToolParseErr.no_tool_call;
+
+  // Plain prose with no tool call (including near-miss byte 0 "Xfunction=" and truncated "</functio")
+  #assert th_parse_tool_call("Hello world, Xfunction=set_theme> no tools.", tc[..]) == ToolParseErr.no_tool_call;
+  #assert !tc[0].ok && tc[0].err == ToolParseErr.no_tool_call;
+  #assert th_parse_tool_call("short", tc[..]) == ToolParseErr.no_tool_call;
+
+  // Unknown tools in both JSON and XML (also verify tc[0].err is set for both formats)
+  #assert th_parse_tool_call("{\"name\":\"rm_rf\",\"arguments\":{}}", tc[..]) == ToolParseErr.unknown_tool;
+  #assert !tc[0].ok && tc[0].err == ToolParseErr.unknown_tool;
+  #assert th_parse_tool_call("<function=rm_rf></function>", tc[..]) == ToolParseErr.unknown_tool;
+  #assert !tc[0].ok && tc[0].err == ToolParseErr.unknown_tool;
+
+  // Missing required params
+  #assert th_parse_tool_call("{\"name\":\"app_write\",\"arguments\":{\"name\":\"x\"}}", tc[..]) == ToolParseErr.missing_param;
+  #assert th_parse_tool_call("<function=set_theme></function>", tc[..]) == ToolParseErr.missing_param;
+  #assert th_parse_tool_call("<function=patch_web_ui><parameter=find>a</parameter></function>", tc[..]) == ToolParseErr.missing_param;
+
+  // Unknown params
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"bogus\":\"1\"}}", tc[..]) == ToolParseErr.unknown_param;
+  #assert th_parse_tool_call("<function=set_theme><parameter=bogus>1</parameter></function>", tc[..]) == ToolParseErr.unknown_param;
+
+  // Malformed / truncated JSON cases
+  #assert th_parse_tool_call("{", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\"", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":123}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\"", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\" \"arguments\":{}}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\",}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\",", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"other\":\"x\"}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"arguments\":{},\"name\":\"app_list\"}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\",\"arguments\":", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\",\"arguments\":[]}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_list\",\"arguments\":{", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"a\\q\"}}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"a\\", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\"", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\"}}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"set_theme\",\"arguments\":{\"theme\":1}}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_write\",\"arguments\":{\"name\":\"a\" \"source\":\"b\"}}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_write\",\"arguments\":{\"name\":\"a\",}", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"app_write\",\"arguments\":{\"name\":\"a\",", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("{\"name\":\"unterminated", tc[..]) == ToolParseErr.malformed;
+
+  // Malformed / truncated XML cases (including exact end-of-string pat match & near-miss byte 0)
+  #assert th_parse_tool_call("<function=", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=app_list", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=app_list>", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=app_list></functio", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=app_list>junk</function>", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=set_theme><parameter=theme", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=set_theme><parameter=theme>amber", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=set_theme><parameter=theme>amberX/parameter>", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=set_theme><parameter=theme>amber</parameter>", tc[..]) == ToolParseErr.malformed;
+  #assert th_parse_tool_call("<function=set_theme><parameter=theme></parameter>", tc[..]) == ToolParseErr.malformed;
+
+  // Oversized arg1 (513 bytes) in both JSON and XML
+  long_j: [600] u8;
+  jpre := "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"";
+  jsuf := "\"}}";
+  pos := 0;
+  for i: 0..<jpre.count { long_j[pos] = jpre[i]; pos += 1; }
+  for i: 0..<513 { long_j[pos] = 'a'; pos += 1; }
+  for i: 0..<jsuf.count { long_j[pos] = jsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_j[0..<pos], tc[..]) == ToolParseErr.value_too_long;
+
+  // Exact 512 bytes in JSON succeeds
+  pos = 0;
+  for i: 0..<jpre.count { long_j[pos] = jpre[i]; pos += 1; }
+  for i: 0..<512 { long_j[pos] = 'a'; pos += 1; }
+  for i: 0..<jsuf.count { long_j[pos] = jsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_j[0..<pos], tc[..]) == ToolParseErr.ok && tc[0].arg1_len == 512;
+
+  // Oversized arg1 in XML (513 bytes) fails, 512 succeeds
+  long_x: [600] u8;
+  xpre := "<function=set_theme><parameter=theme>";
+  xsuf := "</parameter></function>";
+  pos = 0;
+  for i: 0..<xpre.count { long_x[pos] = xpre[i]; pos += 1; }
+  for i: 0..<513 { long_x[pos] = 'b'; pos += 1; }
+  for i: 0..<xsuf.count { long_x[pos] = xsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_x[0..<pos], tc[..]) == ToolParseErr.value_too_long;
+
+  pos = 0;
+  for i: 0..<xpre.count { long_x[pos] = xpre[i]; pos += 1; }
+  for i: 0..<512 { long_x[pos] = 'b'; pos += 1; }
+  for i: 0..<xsuf.count { long_x[pos] = xsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_x[0..<pos], tc[..]) == ToolParseErr.ok && tc[0].arg1_len == 512;
+
+  // Oversized arg2 in JSON (4097 bytes) fails, 4096 succeeds
+  long_a2: [4200] u8;
+  a2pre := "{\"name\":\"app_write\",\"arguments\":{\"name\":\"g\",\"source\":\"";
+  pos = 0;
+  for i: 0..<a2pre.count { long_a2[pos] = a2pre[i]; pos += 1; }
+  for i: 0..<4097 { long_a2[pos] = 'z'; pos += 1; }
+  for i: 0..<jsuf.count { long_a2[pos] = jsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_a2[0..<pos], tc[..]) == ToolParseErr.value_too_long;
+
+  pos = 0;
+  for i: 0..<a2pre.count { long_a2[pos] = a2pre[i]; pos += 1; }
+  for i: 0..<4096 { long_a2[pos] = 'z'; pos += 1; }
+  for i: 0..<jsuf.count { long_a2[pos] = jsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_a2[0..<pos], tc[..]) == ToolParseErr.ok && tc[0].arg2_len == 4096;
+
+  // Oversized arg2 in XML (4097 bytes) fails, 4096 succeeds
+  x2pre := "<function=app_write><parameter=name>g</parameter><parameter=source>";
+  pos = 0;
+  for i: 0..<x2pre.count { long_a2[pos] = x2pre[i]; pos += 1; }
+  for i: 0..<4097 { long_a2[pos] = 'y'; pos += 1; }
+  for i: 0..<xsuf.count { long_a2[pos] = xsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_a2[0..<pos], tc[..]) == ToolParseErr.value_too_long;
+
+  pos = 0;
+  for i: 0..<x2pre.count { long_a2[pos] = x2pre[i]; pos += 1; }
+  for i: 0..<4096 { long_a2[pos] = 'y'; pos += 1; }
+  for i: 0..<xsuf.count { long_a2[pos] = xsuf[i]; pos += 1; }
+  #assert th_parse_tool_call(cast(string)long_a2[0..<pos], tc[..]) == ToolParseErr.ok && tc[0].arg2_len == 4096;
+
+  // Oversized key (> 32 bytes) in JSON
+  #assert th_parse_tool_call("{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":\"x\"}", tc[..]) == ToolParseErr.value_too_long;
+  // Oversized tool name (> 32 bytes) in JSON
+  #assert th_parse_tool_call("{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", tc[..]) == ToolParseErr.value_too_long;
+}
+
+// ---- Authoritative Implementations ----
+
+th_is_ws :: (c: u8) -> bool #effects(computes) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+th_skip_ws :: (raw: string, start: int) -> int #effects(reads, traps) {
+  p := start;
+  while p < raw.count && th_is_ws(raw[p]) {
+    p += 1;
+  }
+  return p;
+}
+
+th_starts_at :: (raw: string, pos: int, pat: string) -> bool #effects(reads, traps) {
+  if raw.count - pos < pat.count {
+    return false;
+  }
+  for i: 0..<pat.count {
+    if raw[pos + i] != pat[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+th_find_pat :: (raw: string, start: int, pat: string) -> int #effects(reads, traps) {
+  for i: start..<raw.count {
+    if th_starts_at(raw, i, pat) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+th_find_byte :: (raw: string, start: int, needle: u8) -> int #effects(reads, traps) {
+  for i: start..<raw.count {
+    if raw[i] == needle {
+      return i;
+    }
+  }
+  return -1;
+}
+
+th_resolve_tool :: (name: string) -> ToolKind #effects(reads, traps) {
+  if name == "set_theme" { return ToolKind.set_theme; }
+  if name == "app_list" { return ToolKind.app_list; }
+  if name == "app_read" { return ToolKind.app_read; }
+  if name == "app_write" { return ToolKind.app_write; }
+  if name == "read_web_ui" { return ToolKind.read_web_ui; }
+  if name == "patch_web_ui" { return ToolKind.patch_web_ui; }
+  return ToolKind.none;
+}
+
+th_param_slot :: (kind: ToolKind, key: string) -> int #effects(reads, traps) {
+  if kind == ToolKind.set_theme {
+    if key == "theme" { return 1; }
+    return 0;
+  }
+  if kind == ToolKind.app_read {
+    if key == "name" { return 1; }
+    return 0;
+  }
+  if kind == ToolKind.app_write {
+    if key == "name" { return 1; }
+    if key == "source" { return 2; }
+    return 0;
+  }
+  if kind == ToolKind.patch_web_ui {
+    if key == "find" { return 1; }
+    if key == "replace" { return 2; }
+    return 0;
+  }
+  return 0;
+}
+
+th_params_complete :: (kind: ToolKind, has1: bool, has2: bool) -> bool #effects(computes) {
+  if kind == ToolKind.app_list || kind == ToolKind.read_web_ui {
+    return true;
+  }
+  if kind == ToolKind.set_theme || kind == ToolKind.app_read {
+    return has1;
+  }
+  if kind == ToolKind.app_write || kind == ToolKind.patch_web_ui {
+    return has1 && has2;
+  }
+  return false;
+}
+
+th_read_json_string :: (raw: string, start: int, dst: [] u8) -> ThStrRes #effects(reads, writes, traps) {
+  if start >= raw.count || raw[start] != '"' {
+    return ThStrRes.{ err = ToolParseErr.malformed };
+  }
+  p := start + 1;
+  n := 0;
+  while p < raw.count {
+    c := raw[p];
+    if c == '"' {
+      return ThStrRes.{ err = ToolParseErr.ok, next_pos = p + 1, out_len = n };
+    }
+    ch := c;
+    if c == '\\' {
+      p += 1;
+      if p >= raw.count {
+        return ThStrRes.{ err = ToolParseErr.malformed };
+      }
+      esc := raw[p];
+      if esc == '"' || esc == '\\' {
+        ch = esc;
+      } else if esc == 'n' {
+        ch = '\n';
+      } else if esc == 'r' {
+        ch = '\r';
+      } else if esc == 't' {
+        ch = '\t';
+      } else {
+        return ThStrRes.{ err = ToolParseErr.malformed };
+      }
+    }
+    if n >= dst.count {
+      return ThStrRes.{ err = ToolParseErr.value_too_long };
+    }
+    dst[n] = ch;
+    n += 1;
+    p += 1;
+  }
+  return ThStrRes.{ err = ToolParseErr.malformed };
+}
+
+th_copy_raw_param :: (src: string, dst: [] u8) -> ToolParseErr #effects(reads, writes, traps) {
+  if src.count > dst.count {
+    return ToolParseErr.value_too_long;
+  }
+  for i: 0..<src.count {
+    dst[i] = src[i];
+  }
+  return ToolParseErr.ok;
+}
+
+th_parse_qwen_xml :: (raw: string, start: int, out: [] ToolCall) -> ToolParseErr #effects(reads, writes, traps) {
+  name_start := start + 10; // length of "<function="
+  gt := th_find_byte(raw, name_start, '>');
+  if gt == -1 {
+    return ToolParseErr.malformed;
+  }
+  kind := th_resolve_tool(raw[name_start..<gt]);
+  if kind == ToolKind.none {
+    return ToolParseErr.unknown_tool;
+  }
+  out[0].format = ToolWireFormat.qwen_xml;
+  out[0].kind = kind;
+
+  p := gt + 1;
+  while true {
+    p = th_skip_ws(raw, p);
+    if th_starts_at(raw, p, "</function>") {
+      if !th_params_complete(kind, out[0].has_arg1, out[0].has_arg2) {
+        return ToolParseErr.missing_param;
+      }
+      out[0].ok = true;
+      return ToolParseErr.ok;
+    }
+    if !th_starts_at(raw, p, "<parameter=") {
+      return ToolParseErr.malformed;
+    }
+    k_start := p + 11; // length of "<parameter="
+    k_gt := th_find_byte(raw, k_start, '>');
+    if k_gt == -1 {
+      return ToolParseErr.malformed;
+    }
+    slot := th_param_slot(kind, raw[k_start..<k_gt]);
+    if slot == 0 {
+      return ToolParseErr.unknown_param;
+    }
+    val_start := k_gt + 1;
+    val_end := th_find_pat(raw, val_start, "</parameter>");
+    if val_end == -1 {
+      return ToolParseErr.malformed;
+    }
+    val := raw[val_start..<val_end];
+    if slot == 1 {
+      err := th_copy_raw_param(val, out[0].arg1[..]);
+      if err != ToolParseErr.ok {
+        return err;
+      }
+      out[0].arg1_len = val.count;
+      out[0].has_arg1 = true;
+    } else {
+      err := th_copy_raw_param(val, out[0].arg2[..]);
+      if err != ToolParseErr.ok {
+        return err;
+      }
+      out[0].arg2_len = val.count;
+      out[0].has_arg2 = true;
+    }
+    p = val_end + 12; // length of "</parameter>"
+  }
+  return ToolParseErr.malformed;
+}
+
+th_parse_json_args :: (raw: string, start: int, kind: ToolKind, out: [] ToolCall) -> ThStrRes #effects(reads, writes, traps) {
+  p := th_skip_ws(raw, start);
+  if p >= raw.count || raw[p] != '{' {
+    return ThStrRes.{ err = ToolParseErr.malformed };
+  }
+  p = th_skip_ws(raw, p + 1);
+  if p < raw.count && raw[p] == '}' {
+    return ThStrRes.{ err = ToolParseErr.ok, next_pos = p + 1 };
+  }
+  key_buf: [32] u8;
+  while true {
+    kr := th_read_json_string(raw, p, key_buf[..]);
+    if kr.err != ToolParseErr.ok {
+      return ThStrRes.{ err = kr.err };
+    }
+    p = th_skip_ws(raw, kr.next_pos);
+    if p >= raw.count || raw[p] != ':' {
+      return ThStrRes.{ err = ToolParseErr.malformed };
+    }
+    p = th_skip_ws(raw, p + 1);
+    slot := th_param_slot(kind, cast(string)key_buf[0..<kr.out_len]);
+    if slot == 0 {
+      return ThStrRes.{ err = ToolParseErr.unknown_param };
+    }
+    if slot == 1 {
+      vr := th_read_json_string(raw, p, out[0].arg1[..]);
+      if vr.err != ToolParseErr.ok {
+        return ThStrRes.{ err = vr.err };
+      }
+      out[0].arg1_len = vr.out_len;
+      out[0].has_arg1 = true;
+      p = vr.next_pos;
+    } else {
+      vr := th_read_json_string(raw, p, out[0].arg2[..]);
+      if vr.err != ToolParseErr.ok {
+        return ThStrRes.{ err = vr.err };
+      }
+      out[0].arg2_len = vr.out_len;
+      out[0].has_arg2 = true;
+      p = vr.next_pos;
+    }
+    p = th_skip_ws(raw, p);
+    if p >= raw.count {
+      return ThStrRes.{ err = ToolParseErr.malformed };
+    }
+    if raw[p] == '}' {
+      return ThStrRes.{ err = ToolParseErr.ok, next_pos = p + 1 };
+    }
+    if raw[p] != ',' {
+      return ThStrRes.{ err = ToolParseErr.malformed };
+    }
+    p = th_skip_ws(raw, p + 1);
+  }
+  return ThStrRes.{ err = ToolParseErr.malformed };
+}
+
+th_parse_json_call :: (raw: string, start: int, out: [] ToolCall) -> ToolParseErr #effects(reads, writes, traps) {
+  out[0].format = ToolWireFormat.json;
+  p := th_skip_ws(raw, start + 1);
+  key_buf: [32] u8;
+  val_buf: [32] u8;
+  while true {
+    kr := th_read_json_string(raw, p, key_buf[..]);
+    if kr.err != ToolParseErr.ok {
+      return kr.err;
+    }
+    p = th_skip_ws(raw, kr.next_pos);
+    if p >= raw.count || raw[p] != ':' {
+      return ToolParseErr.malformed;
+    }
+    p = th_skip_ws(raw, p + 1);
+    key := cast(string)key_buf[0..<kr.out_len];
+    if key == "name" {
+      nr := th_read_json_string(raw, p, val_buf[..]);
+      if nr.err != ToolParseErr.ok {
+        return nr.err;
+      }
+      kind := th_resolve_tool(cast(string)val_buf[0..<nr.out_len]);
+      if kind == ToolKind.none {
+        return ToolParseErr.unknown_tool;
+      }
+      out[0].kind = kind;
+      p = nr.next_pos;
+    } else if key == "arguments" {
+      if out[0].kind == ToolKind.none {
+        return ToolParseErr.malformed;
+      }
+      ar := th_parse_json_args(raw, p, out[0].kind, out);
+      if ar.err != ToolParseErr.ok {
+        return ar.err;
+      }
+      p = ar.next_pos;
+    } else {
+      return ToolParseErr.malformed;
+    }
+    p = th_skip_ws(raw, p);
+    if p >= raw.count {
+      return ToolParseErr.malformed;
+    }
+    if raw[p] == '}' {
+      if !th_params_complete(out[0].kind, out[0].has_arg1, out[0].has_arg2) {
+        return ToolParseErr.missing_param;
+      }
+      out[0].ok = true;
+      return ToolParseErr.ok;
+    }
+    if raw[p] != ',' {
+      return ToolParseErr.malformed;
+    }
+    p = th_skip_ws(raw, p + 1);
+  }
+  return ToolParseErr.malformed;
+}
+
+th_parse_tool_call :: (raw: string, out: [] ToolCall) -> ToolParseErr #effects(reads, writes, traps) {
+  if out.count < 1 {
+    return ToolParseErr.malformed;
+  }
+  out[0] = ToolCall.{};
+  if raw.count < 1 || raw.count > TH_MAX_INPUT_BYTES {
+    out[0].err = ToolParseErr.empty_or_too_long;
+    return ToolParseErr.empty_or_too_long;
+  }
+  xml_pos := th_find_pat(raw, 0, "<function=");
+  if xml_pos >= 0 {
+    err := th_parse_qwen_xml(raw, xml_pos, out);
+    out[0].err = err;
+    return err;
+  }
+  json_pos := th_find_byte(raw, 0, '{');
+  if json_pos >= 0 {
+    err := th_parse_json_call(raw, json_pos, out);
+    out[0].err = err;
+    return err;
+  }
+  out[0].err = ToolParseErr.no_tool_call;
+  return ToolParseErr.no_tool_call;
+}

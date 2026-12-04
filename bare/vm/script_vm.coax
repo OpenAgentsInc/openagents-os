@@ -1,0 +1,1908 @@
+// OpenAgents OS: Freestanding in-RAM Coax `#script` Compiler & Bounded Bytecode VM.
+//
+// 100% `--freestanding --no-float` clean, zero libc, zero heap allocation.
+// Compiles Coax `#script` source in RAM into compact 8-byte bytecode while enforcing
+// every `#authority` rule from `core/policy/script-vm-policy.coax`:
+//   - E0980: `#script "name";` & `<os.coax>` load rules
+//   - E0981: `#effects(reads, writes, traps)` only (`svm_effects_allowed`)
+//   - E0982: `#script_api` host calls only (`svm_api_call_allowed`), no `#foreign`
+//   - E0983: Zero direct or mutual recursion (`svm_has_recursion`)
+//   - E0985: `#persisted` state struct layout & bounds (`svm_vm_admit`)
+//   - Exact `Line N: E0xxx <reason>` diagnostics for single-turn agent self-repair
+//
+// Executes compiled bytecode under a hard 500,000-op per-frame gas budget with
+// bounds-checked state arrays, div-by-zero trapping, clipped canvas drawing,
+// and clean per-app fault isolation.
+#load "../../core/policy/script-vm-policy.coax";
+#load "../../core/apps/os_api.coax";
+
+// ---- VM Bytecode & Compiler Limits ----
+
+SVM_VM_MAX_INSNS    :: 2048;
+SVM_VM_MAX_STR_POOL :: 2048;
+SVM_VM_MAX_STRS     :: 64;
+SVM_VM_MAX_PROCS    :: 16;
+SVM_VM_MAX_LOCALS   :: 32;
+SVM_VM_MAX_EDGES    :: 64;
+SVM_VM_MAX_TOKENS   :: 1024;
+SVM_VM_MAX_STATE_W  :: 256; // 256 * 4 = 1024 bytes = SVM_MAX_STATE_BYTES
+SVM_VM_MAX_EXPR_DEP :: 16;
+
+// Bytecode opcodes
+OP_NOP            :: 0;
+OP_PUSH_I32       :: 1;
+OP_PUSH_STR       :: 2;
+OP_LOAD_LOCAL     :: 3;
+OP_STORE_LOCAL    :: 4;
+OP_LOAD_STATE     :: 5;
+OP_STORE_STATE    :: 6;
+OP_LOAD_STATE_IDX :: 7;  // a = base word slot, imm = array len; pops index, pushes val
+OP_STORE_STATE_IDX :: 8; // a = base word slot, imm = array len; pops val, pops index
+OP_ADD            :: 9;
+OP_SUB            :: 10;
+OP_MUL            :: 11;
+OP_DIV            :: 12;
+OP_MOD            :: 13;
+OP_NEG            :: 14;
+OP_BIT_AND        :: 15;
+OP_BIT_OR         :: 16;
+OP_BIT_XOR        :: 17;
+OP_EQ             :: 18;
+OP_NE             :: 19;
+OP_LT             :: 20;
+OP_LE             :: 21;
+OP_GT             :: 22;
+OP_GE             :: 23;
+OP_NOT            :: 24;
+OP_JMP            :: 25;
+OP_JZ             :: 26;
+OP_JNZ            :: 27;
+OP_CALL_LOCAL     :: 28; // a = proc index
+OP_CALL_API       :: 29; // a = api id, imm = arity | (returns_val << 8) | ((str_arg_idx + 1) << 12)
+OP_POP            :: 30;
+OP_RET            :: 31; // a = 1 if returns value on stack else 0
+
+SvmInsn :: struct {
+  op: u8;
+  pad: u8;
+  a: s16;
+  imm: s32;
+}
+
+SvmStrSpan :: struct {
+  off: u16;
+  len: u16;
+}
+
+SvmProcInfo :: struct {
+  name_hash: u64;
+  entry_pc: s32;
+  arity: s32;         // non-state s32 parameter count
+  has_state_param: bool;
+  returns_val: bool;
+  exported: bool;
+  local_count: s32;
+  decl_line: s32;
+}
+
+SvmFieldMeta :: struct {
+  desc: SvmFieldDesc;
+  word_off: s32;
+  arr_len: s32;      // 1 for scalar, >1 for [N] s32 array
+  default_val: s32;
+}
+
+SvmProgram :: struct {
+  valid: bool;
+  err: SvmErrCode;
+  err_line: s32;
+  diag: [128] u8;
+  diag_len: int;
+
+  script_name: [48] u8;
+  script_name_len: int;
+
+  has_state: bool;
+  state_type_hash: u64;
+  state_bytes: u32;
+  state_words: s32;
+  field_count: int;
+  fields: [32] SvmFieldMeta;
+
+  proc_count: int;
+  procs: [16] SvmProcInfo;
+  entry_on_tick: int;
+  entry_on_draw: int;
+  entry_on_key: int;
+
+  code_len: int;
+  code: [2048] SvmInsn;
+
+  str_count: int;
+  str_spans: [64] SvmStrSpan;
+  str_pool_len: int;
+  str_pool: [2048] u8;
+}
+
+SvmExecResult :: struct {
+  ok: bool;
+  err: SvmErrCode;
+  ops_used: int;
+  ret_val: s32;
+  fault_msg: [96] u8;
+  fault_len: int;
+}
+
+// ---- Lexer Tokens ----
+
+TK_EOF    :: 0;
+TK_IDENT  :: 1;
+TK_INT    :: 2;
+TK_STR    :: 3;
+TK_DIR    :: 4;  // #script, #load, #persisted, #export_c, #effects, #foreign
+TK_LBRACE :: 5;
+TK_RBRACE :: 6;
+TK_LPAREN :: 7;
+TK_RPAREN :: 8;
+TK_LBRACK :: 9;
+TK_RBRACK :: 10;
+TK_SEMI   :: 11;
+TK_COLON  :: 12;
+TK_COMMA  :: 13;
+TK_DOT    :: 14;
+TK_DCOLON :: 15; // ::
+TK_CEQ    :: 16; // :=
+TK_ARROW  :: 17; // ->
+TK_RANGEX :: 18; // ..<
+TK_EQ     :: 19; // =
+TK_PEQ    :: 20; // +=
+TK_MEQ    :: 21; // -=
+TK_EQEQ   :: 22; // ==
+TK_NEQ    :: 23; // !=
+TK_LT     :: 24;
+TK_LE     :: 25;
+TK_GT     :: 26;
+TK_GE     :: 27;
+TK_ANDAND :: 28; // &&
+TK_OROR   :: 29; // ||
+TK_PLUS   :: 30;
+TK_MINUS  :: 31;
+TK_STAR   :: 32;
+TK_SLASH  :: 33;
+TK_PCT    :: 34;
+TK_AMP    :: 35;
+TK_PIPE   :: 36;
+TK_CARET  :: 37;
+TK_BANG   :: 38;
+
+SvmTok :: struct {
+  kind: u8;
+  line: u16;
+  start: u16;
+  len: u16;
+  ival: s32;
+}
+
+SvmLocal :: struct {
+  name_hash: u64;
+  slot: s32;
+  is_state_view: bool;
+}
+
+SvmCompiler :: struct {
+  tok_count: int;
+  toks: [1024] SvmTok;
+  pos: int;
+
+  cur_proc: int;
+  local_count: int;
+  locals: [32] SvmLocal;
+
+  edge_count: int;
+  edges: [64] SvmCallEdge;
+
+  failed: bool;
+}
+
+// ---- Utility Helpers ----
+
+svm_fnv64 :: (s: string) -> u64 #effects(reads, traps) {
+  h: u64 = 0xcbf29ce484222325;
+  for i: 0..<s.count {
+    h = h ^ cast(u64)s[i];
+    // Wrapping 64-bit FNV prime multiply via 32-bit halves (never traps on overflow).
+    p: u64 = 0x00000100000001B3;
+    a_lo := h & 0xFFFFFFFF;
+    a_hi := h >> 32;
+    b_lo := p & 0xFFFFFFFF;
+    b_hi := p >> 32;
+    lo_lo := a_lo * b_lo;
+    mid := ((a_lo * b_hi) & 0xFFFFFFFF) + ((a_hi * b_lo) & 0xFFFFFFFF) + (lo_lo >> 32);
+    h = (lo_lo & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32);
+  }
+  return h;
+}
+
+svm_append_str :: (dst: [] u8, cur: int, s: string) -> int #effects(reads, writes, traps) {
+  p := cur;
+  for i: 0..<s.count {
+    if p >= dst.count { break; }
+    dst[p] = s[i];
+    p += 1;
+  }
+  return p;
+}
+
+svm_append_dec :: (dst: [] u8, cur: int, v: int) -> int #effects(reads, writes, traps) {
+  p := cur;
+  if v == 0 {
+    if p < dst.count { dst[p] = '0'; p += 1; }
+    return p;
+  }
+  x := v;
+  if x < 0 {
+    if p < dst.count { dst[p] = '-'; p += 1; }
+    x = 0 - x;
+  }
+  rev: [16] u8;
+  rn := 0;
+  while x > 0 && rn < 15 {
+    rev[rn] = cast(u8)(48 + (x % 10));
+    rn += 1;
+    x = x / 10;
+  }
+  for i: 0..<rn {
+    if p >= dst.count { break; }
+    dst[p] = rev[rn - 1 - i];
+    p += 1;
+  }
+  return p;
+}
+
+svm_append_err_code :: (dst: [] u8, cur: int, code: SvmErrCode) -> int #effects(reads, writes, traps) {
+  p := svm_append_str(dst, cur, "E0");
+  n := cast(int)code;
+  if n < 100 { p = svm_append_str(dst, p, "0"); }
+  if n < 10 { p = svm_append_str(dst, p, "0"); }
+  return svm_append_dec(dst, p, n);
+}
+
+svm_fail :: (c: [] SvmCompiler, prog: [] SvmProgram, line: int, code: SvmErrCode, msg: string) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  c[0].failed = true;
+  prog[0].valid = false;
+  prog[0].err = code;
+  prog[0].err_line = cast(s32)line;
+  p := 0;
+  p = svm_append_str(prog[0].diag[..], p, "Line ");
+  p = svm_append_dec(prog[0].diag[..], p, ifx line > 0 then line else 1);
+  p = svm_append_str(prog[0].diag[..], p, ": ");
+  p = svm_append_err_code(prog[0].diag[..], p, code);
+  p = svm_append_str(prog[0].diag[..], p, " ");
+  p = svm_append_str(prog[0].diag[..], p, msg);
+  prog[0].diag_len = p;
+}
+
+svm_script_name_valid :: (name: string) -> bool #effects(reads, traps) {
+  if name.count < 1 || name.count > 48 { return false; }
+  for i: 0..<name.count {
+    ch := name[i];
+    lower := ch >= 'a' && ch <= 'z';
+    if i == 0 {
+      if !lower { return false; }
+    } else {
+      if !lower && !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_' {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+svm_is_alpha :: (ch: u8) -> bool #effects(computes) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+}
+
+svm_is_digit :: (ch: u8) -> bool #effects(computes) {
+  return ch >= '0' && ch <= '9';
+}
+
+svm_hex_val :: (ch: u8) -> int #effects(traps) {
+  if ch >= '0' && ch <= '9' { return cast(int)(ch - '0'); }
+  if ch >= 'a' && ch <= 'f' { return cast(int)(ch - 'a') + 10; }
+  if ch >= 'A' && ch <= 'F' { return cast(int)(ch - 'A') + 10; }
+  return -1;
+}
+
+// ---- Lexer ----
+
+svm_lex :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram) #effects(reads, writes, traps) {
+  i := 0;
+  line := 1;
+  c[0].tok_count = 0;
+
+  while i < src.count {
+    ch := src[i];
+    if ch == ' ' || ch == '\t' || ch == '\r' {
+      i += 1;
+      continue;
+    }
+    if ch == '\n' {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    // Line comment //
+    if ch == '/' && i + 1 < src.count && src[i + 1] == '/' {
+      i += 2;
+      while i < src.count && src[i] != '\n' { i += 1; }
+      continue;
+    }
+    if c[0].tok_count >= SVM_VM_MAX_TOKENS - 1 {
+      svm_fail(c, prog, line, SvmErrCode.code_too_large, "source exceeds token limit");
+      return;
+    }
+
+    // Directive #ident
+    if ch == '#' {
+      start := i + 1;
+      i += 1;
+      while i < src.count && (svm_is_alpha(src[i]) || svm_is_digit(src[i])) { i += 1; }
+      c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_DIR, line = cast(u16)line, start = cast(u16)start, len = cast(u16)(i - start) };
+      c[0].tok_count += 1;
+      continue;
+    }
+
+    // String literal "..."
+    if ch == '"' {
+      start := i + 1;
+      i += 1;
+      while i < src.count && src[i] != '"' {
+        if src[i] == '\n' {
+          svm_fail(c, prog, line, SvmErrCode.syntax, "unterminated string literal");
+          return;
+        }
+        if src[i] == '\\' && i + 1 < src.count { i += 2; continue; }
+        i += 1;
+      }
+      if i >= src.count {
+        svm_fail(c, prog, line, SvmErrCode.syntax, "unterminated string literal");
+        return;
+      }
+      c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_STR, line = cast(u16)line, start = cast(u16)start, len = cast(u16)(i - start) };
+      c[0].tok_count += 1;
+      i += 1;
+      continue;
+    }
+
+    // Identifier
+    if svm_is_alpha(ch) {
+      start := i;
+      i += 1;
+      while i < src.count && (svm_is_alpha(src[i]) || svm_is_digit(src[i])) { i += 1; }
+      c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_IDENT, line = cast(u16)line, start = cast(u16)start, len = cast(u16)(i - start) };
+      c[0].tok_count += 1;
+      continue;
+    }
+
+    // Integer literal (decimal or 0x hex)
+    if svm_is_digit(ch) {
+      start := i;
+      val: u64 = 0;
+      if ch == '0' && i + 1 < src.count && (src[i + 1] == 'x' || src[i + 1] == 'X') {
+        i += 2;
+        if i >= src.count || svm_hex_val(src[i]) < 0 {
+          svm_fail(c, prog, line, SvmErrCode.syntax, "malformed hex literal");
+          return;
+        }
+        while i < src.count {
+          hv := svm_hex_val(src[i]);
+          if hv < 0 { break; }
+          val = ((val << 4) | cast(u64)hv) & 0xFFFFFFFF;
+          i += 1;
+        }
+      } else {
+        while i < src.count && svm_is_digit(src[i]) {
+          val = (val * 10 + cast(u64)(src[i] - '0')) & 0xFFFFFFFF;
+          i += 1;
+        }
+      }
+      c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_INT, line = cast(u16)line, start = cast(u16)start, len = cast(u16)(i - start), ival = cast(s32)val };
+      c[0].tok_count += 1;
+      continue;
+    }
+
+    // Multi-char operators
+    if ch == '.' && i + 2 < src.count && src[i + 1] == '.' && src[i + 2] == '<' {
+      c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_RANGEX, line = cast(u16)line, start = cast(u16)i, len = 3 };
+      c[0].tok_count += 1; i += 3; continue;
+    }
+    if i + 1 < src.count {
+      nch := src[i + 1];
+      k2: u8 = 0;
+      if ch == ':' && nch == ':' { k2 = TK_DCOLON; }
+      else if ch == ':' && nch == '=' { k2 = TK_CEQ; }
+      else if ch == '-' && nch == '>' { k2 = TK_ARROW; }
+      else if ch == '+' && nch == '=' { k2 = TK_PEQ; }
+      else if ch == '-' && nch == '=' { k2 = TK_MEQ; }
+      else if ch == '=' && nch == '=' { k2 = TK_EQEQ; }
+      else if ch == '!' && nch == '=' { k2 = TK_NEQ; }
+      else if ch == '<' && nch == '=' { k2 = TK_LE; }
+      else if ch == '>' && nch == '=' { k2 = TK_GE; }
+      else if ch == '&' && nch == '&' { k2 = TK_ANDAND; }
+      else if ch == '|' && nch == '|' { k2 = TK_OROR; }
+      if k2 != 0 {
+        c[0].toks[c[0].tok_count] = SvmTok.{ kind = k2, line = cast(u16)line, start = cast(u16)i, len = 2 };
+        c[0].tok_count += 1; i += 2; continue;
+      }
+    }
+
+    // Single-char tokens
+    k1: u8 = 0;
+    if ch == '{' { k1 = TK_LBRACE; }
+    else if ch == '}' { k1 = TK_RBRACE; }
+    else if ch == '(' { k1 = TK_LPAREN; }
+    else if ch == ')' { k1 = TK_RPAREN; }
+    else if ch == '[' { k1 = TK_LBRACK; }
+    else if ch == ']' { k1 = TK_RBRACK; }
+    else if ch == ';' { k1 = TK_SEMI; }
+    else if ch == ':' { k1 = TK_COLON; }
+    else if ch == ',' { k1 = TK_COMMA; }
+    else if ch == '.' { k1 = TK_DOT; }
+    else if ch == '=' { k1 = TK_EQ; }
+    else if ch == '<' { k1 = TK_LT; }
+    else if ch == '>' { k1 = TK_GT; }
+    else if ch == '+' { k1 = TK_PLUS; }
+    else if ch == '-' { k1 = TK_MINUS; }
+    else if ch == '*' { k1 = TK_STAR; }
+    else if ch == '/' { k1 = TK_SLASH; }
+    else if ch == '%' { k1 = TK_PCT; }
+    else if ch == '&' { k1 = TK_AMP; }
+    else if ch == '|' { k1 = TK_PIPE; }
+    else if ch == '^' { k1 = TK_CARET; }
+    else if ch == '!' { k1 = TK_BANG; }
+    else {
+      svm_fail(c, prog, line, SvmErrCode.syntax, "unexpected character");
+      return;
+    }
+    c[0].toks[c[0].tok_count] = SvmTok.{ kind = k1, line = cast(u16)line, start = cast(u16)i, len = 1 };
+    c[0].tok_count += 1;
+    i += 1;
+  }
+
+  c[0].toks[c[0].tok_count] = SvmTok.{ kind = TK_EOF, line = cast(u16)line };
+  c[0].tok_count += 1;
+}
+
+// ---- Parser & Emitter Helpers ----
+
+svm_cur :: (c: [] SvmCompiler) -> SvmTok #effects(reads, traps) {
+  if c[0].pos < c[0].tok_count {
+    return c[0].toks[c[0].pos];
+  }
+  return SvmTok.{ kind = TK_EOF, line = 1 };
+}
+
+svm_peek :: (c: [] SvmCompiler, off: int) -> SvmTok #effects(reads, traps) {
+  idx := c[0].pos + off;
+  if idx >= 0 && idx < c[0].tok_count {
+    return c[0].toks[idx];
+  }
+  return SvmTok.{ kind = TK_EOF, line = 1 };
+}
+
+svm_tok_text :: (src: string, t: SvmTok) -> string #effects(reads, traps) {
+  s := cast(int)t.start;
+  e := s + cast(int)t.len;
+  if s < 0 || e > src.count || s > e { return ""; }
+  return src[s..<e];
+}
+
+svm_expect :: (c: [] SvmCompiler, prog: [] SvmProgram, kind: u8, msg: string) -> SvmTok #effects(reads, writes, traps) {
+  t := svm_cur(c);
+  if t.kind != kind {
+    svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, msg);
+    return t;
+  }
+  c[0].pos += 1;
+  return t;
+}
+
+svm_emit :: (c: [] SvmCompiler, prog: [] SvmProgram, op: u8, a: s16, imm: s32) -> int #effects(reads, writes, traps) {
+  if c[0].failed { return 0; }
+  if prog[0].code_len >= SVM_VM_MAX_INSNS {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.code_too_large, "bytecode size exceeds limit");
+    return 0;
+  }
+  pc := prog[0].code_len;
+  prog[0].code[pc] = SvmInsn.{ op = op, a = a, imm = imm };
+  prog[0].code_len += 1;
+  return pc;
+}
+
+svm_intern_str :: (c: [] SvmCompiler, prog: [] SvmProgram, raw: string) -> s32 #effects(reads, writes, traps) {
+  if prog[0].str_count >= SVM_VM_MAX_STRS || prog[0].str_pool_len + raw.count > SVM_VM_MAX_STR_POOL {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.code_too_large, "string pool limit exceeded");
+    return 0;
+  }
+  id := prog[0].str_count;
+  off := prog[0].str_pool_len;
+  for i: 0..<raw.count {
+    prog[0].str_pool[off + i] = raw[i];
+  }
+  prog[0].str_spans[id] = SvmStrSpan.{ off = cast(u16)off, len = cast(u16)raw.count };
+  prog[0].str_pool_len += raw.count;
+  prog[0].str_count += 1;
+  return cast(s32)id;
+}
+
+svm_find_local :: (c: [] SvmCompiler, h: u64) -> int #effects(reads, traps) {
+  for i: 0..<c[0].local_count {
+    if c[0].locals[i].name_hash == h { return i; }
+  }
+  return -1;
+}
+
+svm_add_local :: (c: [] SvmCompiler, prog: [] SvmProgram, h: u64, is_state: bool) -> s32 #effects(reads, writes, traps) {
+  if c[0].local_count >= SVM_VM_MAX_LOCALS {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.stack_limit, "too many local variables");
+    return 0;
+  }
+  slot := cast(s32)c[0].local_count;
+  c[0].locals[c[0].local_count] = SvmLocal.{ name_hash = h, slot = slot, is_state_view = is_state };
+  c[0].local_count += 1;
+  return slot;
+}
+
+svm_find_field :: (prog: [] SvmProgram, h: u64) -> int #effects(reads, traps) {
+  for i: 0..<prog[0].field_count {
+    if prog[0].fields[i].desc.name_hash == h { return i; }
+  }
+  return -1;
+}
+
+svm_find_proc :: (prog: [] SvmProgram, h: u64) -> int #effects(reads, traps) {
+  for i: 0..<prog[0].proc_count {
+    if prog[0].procs[i].name_hash == h { return i; }
+  }
+  return -1;
+}
+
+svm_add_edge :: (c: [] SvmCompiler, prog: [] SvmProgram, caller: int, callee: int) #effects(reads, writes, traps) {
+  if c[0].edge_count >= SVM_VM_MAX_EDGES {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.code_too_large, "call graph edge limit exceeded");
+    return;
+  }
+  c[0].edges[c[0].edge_count] = SvmCallEdge.{ caller = caller, callee = callee };
+  c[0].edge_count += 1;
+}
+
+svm_parse_effects_dir :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram) #effects(reads, writes, traps) {
+  t := svm_cur(c);
+  line := cast(int)t.line;
+  c[0].pos += 1; // consume #effects
+  _ = svm_expect(c, prog, TK_LPAREN, "expected '(' after #effects");
+  if c[0].failed { return; }
+  mask: u32 = 0;
+  while !c[0].failed && svm_cur(c).kind != TK_RPAREN {
+    et := svm_expect(c, prog, TK_IDENT, "expected effect name");
+    if c[0].failed { return; }
+    en := svm_tok_text(src, et);
+    if en == "computes" { mask = mask | 0; }
+    else if en == "traps" { mask = mask | 8; }
+    else if en == "reads" { mask = mask | 16; }
+    else if en == "writes" { mask = mask | 32; }
+    else if en == "foreign" { mask = mask | 2; }
+    else if en == "io" || en == "print" { mask = mask | 1; }
+    else { mask = mask | 1024; } // all / clock / alloc / unknown
+    if svm_cur(c).kind == TK_COMMA { c[0].pos += 1; }
+    else if svm_cur(c).kind != TK_RPAREN {
+      svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "expected ',' or ')' in #effects");
+      return;
+    }
+  }
+  _ = svm_expect(c, prog, TK_RPAREN, "expected ')' after #effects");
+  if !c[0].failed && !svm_effects_allowed(mask) {
+    svm_fail(c, prog, line, SvmErrCode.e0981_effects, "effect outside reads/writes/traps");
+  }
+}
+
+// ---- Expression Parser (depth-bounded recursive descent) ----
+
+svm_parse_expr :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  if depth > SVM_VM_MAX_EXPR_DEP {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.stack_limit, "expression nesting limit exceeded");
+    return;
+  }
+  svm_parse_or(src, c, prog, depth + 1);
+}
+
+svm_parse_or :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_and(src, c, prog, depth);
+  while !c[0].failed && svm_cur(c).kind == TK_OROR {
+    c[0].pos += 1;
+    // Short-circuit OR: if lhs != 0 jump to true_push
+    j_true := svm_emit(c, prog, OP_JNZ, 0, 0);
+    svm_parse_and(src, c, prog, depth);
+    // normalize rhs to 0/1: != 0
+    _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+    _ = svm_emit(c, prog, OP_NE, 0, 0);
+    j_end := svm_emit(c, prog, OP_JMP, 0, 0);
+    prog[0].code[j_true].imm = cast(s32)prog[0].code_len;
+    _ = svm_emit(c, prog, OP_PUSH_I32, 0, 1);
+    prog[0].code[j_end].imm = cast(s32)prog[0].code_len;
+  }
+}
+
+svm_parse_and :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_bitor(src, c, prog, depth);
+  while !c[0].failed && svm_cur(c).kind == TK_ANDAND {
+    c[0].pos += 1;
+    j_false := svm_emit(c, prog, OP_JZ, 0, 0);
+    svm_parse_bitor(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+    _ = svm_emit(c, prog, OP_NE, 0, 0);
+    j_end := svm_emit(c, prog, OP_JMP, 0, 0);
+    prog[0].code[j_false].imm = cast(s32)prog[0].code_len;
+    _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+    prog[0].code[j_end].imm = cast(s32)prog[0].code_len;
+  }
+}
+
+svm_parse_bitor :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_bitxor(src, c, prog, depth);
+  while !c[0].failed && svm_cur(c).kind == TK_PIPE {
+    c[0].pos += 1;
+    svm_parse_bitxor(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_BIT_OR, 0, 0);
+  }
+}
+
+svm_parse_bitxor :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_bitand(src, c, prog, depth);
+  while !c[0].failed && svm_cur(c).kind == TK_CARET {
+    c[0].pos += 1;
+    svm_parse_bitand(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_BIT_XOR, 0, 0);
+  }
+}
+
+svm_parse_bitand :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_eq(src, c, prog, depth);
+  while !c[0].failed && svm_cur(c).kind == TK_AMP {
+    c[0].pos += 1;
+    svm_parse_eq(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_BIT_AND, 0, 0);
+  }
+}
+
+svm_parse_eq :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_rel(src, c, prog, depth);
+  while !c[0].failed && (svm_cur(c).kind == TK_EQEQ || svm_cur(c).kind == TK_NEQ) {
+    k := svm_cur(c).kind;
+    c[0].pos += 1;
+    svm_parse_rel(src, c, prog, depth);
+    _ = svm_emit(c, prog, ifx k == TK_EQEQ then cast(u8)OP_EQ else cast(u8)OP_NE, 0, 0);
+  }
+}
+
+svm_parse_rel :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_add(src, c, prog, depth);
+  while !c[0].failed && (svm_cur(c).kind == TK_LT || svm_cur(c).kind == TK_LE || svm_cur(c).kind == TK_GT || svm_cur(c).kind == TK_GE) {
+    k := svm_cur(c).kind;
+    c[0].pos += 1;
+    svm_parse_add(src, c, prog, depth);
+    op: u8 = OP_LT;
+    if k == TK_LE { op = OP_LE; }
+    else if k == TK_GT { op = OP_GT; }
+    else if k == TK_GE { op = OP_GE; }
+    _ = svm_emit(c, prog, op, 0, 0);
+  }
+}
+
+svm_parse_add :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_mul(src, c, prog, depth);
+  while !c[0].failed && (svm_cur(c).kind == TK_PLUS || svm_cur(c).kind == TK_MINUS) {
+    k := svm_cur(c).kind;
+    c[0].pos += 1;
+    svm_parse_mul(src, c, prog, depth);
+    _ = svm_emit(c, prog, ifx k == TK_PLUS then cast(u8)OP_ADD else cast(u8)OP_SUB, 0, 0);
+  }
+}
+
+svm_parse_mul :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  svm_parse_unary(src, c, prog, depth);
+  while !c[0].failed && (svm_cur(c).kind == TK_STAR || svm_cur(c).kind == TK_SLASH || svm_cur(c).kind == TK_PCT) {
+    k := svm_cur(c).kind;
+    c[0].pos += 1;
+    svm_parse_unary(src, c, prog, depth);
+    op: u8 = OP_MUL;
+    if k == TK_SLASH { op = OP_DIV; }
+    else if k == TK_PCT { op = OP_MOD; }
+    _ = svm_emit(c, prog, op, 0, 0);
+  }
+}
+
+svm_parse_unary :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  k := svm_cur(c).kind;
+  if k == TK_MINUS {
+    c[0].pos += 1;
+    svm_parse_unary(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_NEG, 0, 0);
+    return;
+  }
+  if k == TK_BANG {
+    c[0].pos += 1;
+    svm_parse_unary(src, c, prog, depth);
+    _ = svm_emit(c, prog, OP_NOT, 0, 0);
+    return;
+  }
+  svm_parse_primary(src, c, prog, depth);
+}
+
+svm_parse_call :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, name_tok: SvmTok, depth: int, need_val: bool) #effects(reads, writes, traps) {
+  name := svm_tok_text(src, name_tok);
+  line := cast(int)name_tok.line;
+  _ = svm_expect(c, prog, TK_LPAREN, "expected '(' in call");
+  if c[0].failed { return; }
+
+  // Check if local script procedure or <os.coax> #script_api
+  h := svm_fnv64(name);
+  pidx := svm_find_proc(prog, h);
+  api := os_api_lookup(name);
+
+  if pidx < 0 && !api.valid {
+    svm_fail(c, prog, line, SvmErrCode.e0982_api, "call outside #script_api");
+    return;
+  }
+
+  // Parse arguments
+  argc := 0;
+  if svm_cur(c).kind != TK_RPAREN {
+    while !c[0].failed {
+      svm_parse_expr(src, c, prog, depth + 1);
+      argc += 1;
+      if svm_cur(c).kind == TK_COMMA {
+        c[0].pos += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  _ = svm_expect(c, prog, TK_RPAREN, "expected ')' after arguments");
+  if c[0].failed { return; }
+
+  if pidx >= 0 {
+    pinfo := prog[0].procs[pidx];
+    if argc != cast(int)pinfo.arity {
+      svm_fail(c, prog, line, SvmErrCode.syntax, "wrong argument count in call");
+      return;
+    }
+    if need_val && !pinfo.returns_val {
+      svm_fail(c, prog, line, SvmErrCode.syntax, "void procedure used as value");
+      return;
+    }
+    svm_add_edge(c, prog, c[0].cur_proc, pidx);
+    _ = svm_emit(c, prog, OP_CALL_LOCAL, cast(s16)pidx, 0);
+    if !need_val && pinfo.returns_val {
+      _ = svm_emit(c, prog, OP_POP, 0, 0);
+    }
+    return;
+  }
+
+  // <os.coax> #script_api call — enforce #authority policy!
+  if !svm_api_call_allowed(api.id, OS_API_COUNT, api.effects) {
+    svm_fail(c, prog, line, SvmErrCode.e0982_api, "host API refused by policy");
+    return;
+  }
+  if argc != api.arity {
+    svm_fail(c, prog, line, SvmErrCode.syntax, "wrong argument count for #script_api call");
+    return;
+  }
+  if need_val && !api.returns_val {
+    svm_fail(c, prog, line, SvmErrCode.syntax, "void #script_api call used as value");
+    return;
+  }
+  ret_bit := ifx api.returns_val then 1 else 0;
+  str_enc := api.str_arg_idx + 1; // 0 = none, else 1-based arg idx
+  meta := cast(s32)(api.arity | (ret_bit << 8) | (str_enc << 12));
+  _ = svm_emit(c, prog, OP_CALL_API, cast(s16)api.id, meta);
+  if !need_val && api.returns_val {
+    _ = svm_emit(c, prog, OP_POP, 0, 0);
+  }
+}
+
+svm_parse_primary :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  t := svm_cur(c);
+
+  if t.kind == TK_INT {
+    c[0].pos += 1;
+    _ = svm_emit(c, prog, OP_PUSH_I32, 0, t.ival);
+    return;
+  }
+  if t.kind == TK_STR {
+    c[0].pos += 1;
+    sid := svm_intern_str(c, prog, svm_tok_text(src, t));
+    _ = svm_emit(c, prog, OP_PUSH_STR, 0, sid);
+    return;
+  }
+  if t.kind == TK_LPAREN {
+    c[0].pos += 1;
+    svm_parse_expr(src, c, prog, depth + 1);
+    _ = svm_expect(c, prog, TK_RPAREN, "expected ')'");
+    return;
+  }
+  if t.kind == TK_IDENT {
+    name := svm_tok_text(src, t);
+    if name == "true" {
+      c[0].pos += 1;
+      _ = svm_emit(c, prog, OP_PUSH_I32, 0, 1);
+      return;
+    }
+    if name == "false" {
+      c[0].pos += 1;
+      _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+      return;
+    }
+    // Function call
+    if svm_peek(c, 1).kind == TK_LPAREN {
+      c[0].pos += 1;
+      svm_parse_call(src, c, prog, t, depth + 1, true);
+      return;
+    }
+    // Local variable or st[0].field([idx])
+    h := svm_fnv64(name);
+    lidx := svm_find_local(c, h);
+    if lidx < 0 {
+      svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, "undefined identifier");
+      return;
+    }
+    c[0].pos += 1;
+    if c[0].locals[lidx].is_state_view {
+      // Expect [0].field ([idx])
+      _ = svm_expect(c, prog, TK_LBRACK, "expected '[0]' on state view");
+      idx_tok := svm_expect(c, prog, TK_INT, "expected '0' on state view");
+      if !c[0].failed && idx_tok.ival != 0 {
+        svm_fail(c, prog, cast(int)idx_tok.line, SvmErrCode.bounds_fault, "state view index must be 0");
+        return;
+      }
+      _ = svm_expect(c, prog, TK_RBRACK, "expected ']' on state view");
+      _ = svm_expect(c, prog, TK_DOT, "expected '.' after state[0]");
+      ft := svm_expect(c, prog, TK_IDENT, "expected state field name");
+      if c[0].failed { return; }
+      fidx := svm_find_field(prog, svm_fnv64(svm_tok_text(src, ft)));
+      if fidx < 0 {
+        svm_fail(c, prog, cast(int)ft.line, SvmErrCode.syntax, "unknown #persisted state field");
+        return;
+      }
+      fm := prog[0].fields[fidx];
+      if svm_cur(c).kind == TK_LBRACK {
+        c[0].pos += 1;
+        svm_parse_expr(src, c, prog, depth + 1);
+        _ = svm_expect(c, prog, TK_RBRACK, "expected ']' after array index");
+        _ = svm_emit(c, prog, OP_LOAD_STATE_IDX, cast(s16)fm.word_off, fm.arr_len);
+      } else {
+        _ = svm_emit(c, prog, OP_LOAD_STATE, cast(s16)fm.word_off, 0);
+      }
+      return;
+    }
+    _ = svm_emit(c, prog, OP_LOAD_LOCAL, cast(s16)c[0].locals[lidx].slot, 0);
+    return;
+  }
+
+  svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, "expected expression");
+}
+
+// ---- Statement & Block Parser ----
+
+svm_parse_block :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  if depth > SVM_VM_MAX_EXPR_DEP {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.stack_limit, "block nesting limit exceeded");
+    return;
+  }
+  _ = svm_expect(c, prog, TK_LBRACE, "expected '{'");
+  while !c[0].failed && svm_cur(c).kind != TK_RBRACE && svm_cur(c).kind != TK_EOF {
+    svm_parse_stmt(src, c, prog, depth + 1);
+  }
+  _ = svm_expect(c, prog, TK_RBRACE, "expected '}'");
+}
+
+svm_parse_stmt :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, depth: int) #effects(reads, writes, traps) {
+  if c[0].failed { return; }
+  t := svm_cur(c);
+
+  if t.kind == TK_IDENT {
+    kw := svm_tok_text(src, t);
+
+    // if cond { ... } [else if ... | else { ... }]
+    if kw == "if" {
+      c[0].pos += 1;
+      svm_parse_expr(src, c, prog, 0);
+      jz := svm_emit(c, prog, OP_JZ, 0, 0);
+      svm_parse_block(src, c, prog, depth);
+      if !c[0].failed && svm_cur(c).kind == TK_IDENT && svm_tok_text(src, svm_cur(c)) == "else" {
+        jend := svm_emit(c, prog, OP_JMP, 0, 0);
+        prog[0].code[jz].imm = cast(s32)prog[0].code_len;
+        c[0].pos += 1;
+        if svm_cur(c).kind == TK_IDENT && svm_tok_text(src, svm_cur(c)) == "if" {
+          svm_parse_stmt(src, c, prog, depth);
+        } else {
+          svm_parse_block(src, c, prog, depth);
+        }
+        prog[0].code[jend].imm = cast(s32)prog[0].code_len;
+      } else {
+        prog[0].code[jz].imm = cast(s32)prog[0].code_len;
+      }
+      return;
+    }
+
+    // while cond { ... }
+    if kw == "while" {
+      c[0].pos += 1;
+      loop_top := prog[0].code_len;
+      svm_parse_expr(src, c, prog, 0);
+      jz := svm_emit(c, prog, OP_JZ, 0, 0);
+      svm_parse_block(src, c, prog, depth);
+      _ = svm_emit(c, prog, OP_JMP, 0, cast(s32)loop_top);
+      prog[0].code[jz].imm = cast(s32)prog[0].code_len;
+      return;
+    }
+
+    // for i: start..<end { ... }
+    if kw == "for" {
+      c[0].pos += 1;
+      ivar := svm_expect(c, prog, TK_IDENT, "expected loop variable name");
+      _ = svm_expect(c, prog, TK_COLON, "expected ':' in for loop");
+      if c[0].failed { return; }
+      ih := svm_fnv64(svm_tok_text(src, ivar));
+      islot := svm_add_local(c, prog, ih, false);
+      end_slot := svm_add_local(c, prog, 0, false); // anonymous upper bound slot
+      svm_parse_expr(src, c, prog, 0);
+      _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)islot, 0);
+      _ = svm_expect(c, prog, TK_RANGEX, "expected '..<' in for loop");
+      svm_parse_expr(src, c, prog, 0);
+      _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)end_slot, 0);
+      loop_top := prog[0].code_len;
+      _ = svm_emit(c, prog, OP_LOAD_LOCAL, cast(s16)islot, 0);
+      _ = svm_emit(c, prog, OP_LOAD_LOCAL, cast(s16)end_slot, 0);
+      _ = svm_emit(c, prog, OP_LT, 0, 0);
+      jz := svm_emit(c, prog, OP_JZ, 0, 0);
+      svm_parse_block(src, c, prog, depth);
+      _ = svm_emit(c, prog, OP_LOAD_LOCAL, cast(s16)islot, 0);
+      _ = svm_emit(c, prog, OP_PUSH_I32, 0, 1);
+      _ = svm_emit(c, prog, OP_ADD, 0, 0);
+      _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)islot, 0);
+      _ = svm_emit(c, prog, OP_JMP, 0, cast(s32)loop_top);
+      prog[0].code[jz].imm = cast(s32)prog[0].code_len;
+      return;
+    }
+
+    // return [expr];
+    if kw == "return" {
+      c[0].pos += 1;
+      has_ret := prog[0].procs[c[0].cur_proc].returns_val;
+      if svm_cur(c).kind == TK_SEMI {
+        c[0].pos += 1;
+        if has_ret {
+          _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+          _ = svm_emit(c, prog, OP_RET, 1, 0);
+        } else {
+          _ = svm_emit(c, prog, OP_RET, 0, 0);
+        }
+        return;
+      }
+      svm_parse_expr(src, c, prog, 0);
+      _ = svm_expect(c, prog, TK_SEMI, "expected ';' after return");
+      _ = svm_emit(c, prog, OP_RET, ifx has_ret then cast(s16)1 else cast(s16)0, 0);
+      return;
+    }
+
+    // Local declaration: x := expr; OR x: s32 = expr;
+    p1 := svm_peek(c, 1);
+    if p1.kind == TK_CEQ {
+      c[0].pos += 2;
+      h := svm_fnv64(kw);
+      slot := svm_add_local(c, prog, h, false);
+      svm_parse_expr(src, c, prog, 0);
+      _ = svm_expect(c, prog, TK_SEMI, "expected ';' after declaration");
+      _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)slot, 0);
+      return;
+    }
+    if p1.kind == TK_COLON {
+      c[0].pos += 2;
+      _ = svm_expect(c, prog, TK_IDENT, "expected type name");
+      h := svm_fnv64(kw);
+      slot := svm_add_local(c, prog, h, false);
+      if svm_cur(c).kind == TK_EQ {
+        c[0].pos += 1;
+        svm_parse_expr(src, c, prog, 0);
+      } else {
+        _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+      }
+      _ = svm_expect(c, prog, TK_SEMI, "expected ';' after variable declaration");
+      _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)slot, 0);
+      return;
+    }
+
+    // Call statement: func(...);
+    if p1.kind == TK_LPAREN {
+      c[0].pos += 1;
+      svm_parse_call(src, c, prog, t, 0, false);
+      _ = svm_expect(c, prog, TK_SEMI, "expected ';' after call");
+      return;
+    }
+
+    // Assignment to local or state[0].field([idx])
+    h := svm_fnv64(kw);
+    lidx := svm_find_local(c, h);
+    if lidx < 0 {
+      svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, "undefined variable in statement");
+      return;
+    }
+    c[0].pos += 1;
+
+    if c[0].locals[lidx].is_state_view {
+      _ = svm_expect(c, prog, TK_LBRACK, "expected '[0]' on state view");
+      iz := svm_expect(c, prog, TK_INT, "expected '0' on state view");
+      if !c[0].failed && iz.ival != 0 {
+        svm_fail(c, prog, cast(int)iz.line, SvmErrCode.bounds_fault, "state view index must be 0");
+        return;
+      }
+      _ = svm_expect(c, prog, TK_RBRACK, "expected ']' on state view");
+      _ = svm_expect(c, prog, TK_DOT, "expected '.' after state[0]");
+      ft := svm_expect(c, prog, TK_IDENT, "expected field name");
+      if c[0].failed { return; }
+      fidx := svm_find_field(prog, svm_fnv64(svm_tok_text(src, ft)));
+      if fidx < 0 {
+        svm_fail(c, prog, cast(int)ft.line, SvmErrCode.syntax, "unknown #persisted state field");
+        return;
+      }
+      fm := prog[0].fields[fidx];
+      if svm_cur(c).kind == TK_LBRACK {
+        c[0].pos += 1;
+        svm_parse_expr(src, c, prog, 0); // pushes array index
+        _ = svm_expect(c, prog, TK_RBRACK, "expected ']' after index");
+        _ = svm_expect(c, prog, TK_EQ, "expected '=' for array element assignment");
+        svm_parse_expr(src, c, prog, 0); // pushes value
+        _ = svm_expect(c, prog, TK_SEMI, "expected ';' after assignment");
+        _ = svm_emit(c, prog, OP_STORE_STATE_IDX, cast(s16)fm.word_off, fm.arr_len);
+        return;
+      }
+      opk := svm_cur(c).kind;
+      if opk != TK_EQ && opk != TK_PEQ && opk != TK_MEQ {
+        svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "expected '=', '+=' or '-='");
+        return;
+      }
+      c[0].pos += 1;
+      if opk != TK_EQ {
+        _ = svm_emit(c, prog, OP_LOAD_STATE, cast(s16)fm.word_off, 0);
+      }
+      svm_parse_expr(src, c, prog, 0);
+      if opk == TK_PEQ { _ = svm_emit(c, prog, OP_ADD, 0, 0); }
+      else if opk == TK_MEQ { _ = svm_emit(c, prog, OP_SUB, 0, 0); }
+      _ = svm_expect(c, prog, TK_SEMI, "expected ';' after assignment");
+      _ = svm_emit(c, prog, OP_STORE_STATE, cast(s16)fm.word_off, 0);
+      return;
+    }
+
+    // Scalar local assignment
+    slot := c[0].locals[lidx].slot;
+    opk := svm_cur(c).kind;
+    if opk != TK_EQ && opk != TK_PEQ && opk != TK_MEQ {
+      svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "expected '=', '+=' or '-='");
+      return;
+    }
+    c[0].pos += 1;
+    if opk != TK_EQ {
+      _ = svm_emit(c, prog, OP_LOAD_LOCAL, cast(s16)slot, 0);
+    }
+    svm_parse_expr(src, c, prog, 0);
+    if opk == TK_PEQ { _ = svm_emit(c, prog, OP_ADD, 0, 0); }
+    else if opk == TK_MEQ { _ = svm_emit(c, prog, OP_SUB, 0, 0); }
+    _ = svm_expect(c, prog, TK_SEMI, "expected ';' after assignment");
+    _ = svm_emit(c, prog, OP_STORE_LOCAL, cast(s16)slot, 0);
+    return;
+  }
+
+  svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, "unexpected token in statement");
+}
+
+// ---- Top-Level Compilation (Two-Pass) ----
+
+svm_skip_braces :: (c: [] SvmCompiler, prog: [] SvmProgram) #effects(reads, writes, traps) {
+  _ = svm_expect(c, prog, TK_LBRACE, "expected '{'");
+  if c[0].failed { return; }
+  depth := 1;
+  while !c[0].failed && depth > 0 && svm_cur(c).kind != TK_EOF {
+    k := svm_cur(c).kind;
+    if k == TK_LBRACE { depth += 1; }
+    else if k == TK_RBRACE { depth -= 1; }
+    c[0].pos += 1;
+  }
+  if depth != 0 {
+    svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "unclosed '{' block");
+  }
+}
+
+svm_parse_persisted_struct :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram, name_tok: SvmTok) #effects(reads, writes, traps) {
+  line := cast(int)name_tok.line;
+  if prog[0].has_state {
+    svm_fail(c, prog, line, SvmErrCode.e0985_persisted, "duplicate #persisted struct");
+    return;
+  }
+  prog[0].has_state = true;
+  prog[0].state_type_hash = svm_fnv64(svm_tok_text(src, name_tok));
+  _ = svm_expect(c, prog, TK_LBRACE, "expected '{' in #persisted struct");
+  word_off: s32 = 0;
+
+  while !c[0].failed && svm_cur(c).kind != TK_RBRACE && svm_cur(c).kind != TK_EOF {
+    ft := svm_expect(c, prog, TK_IDENT, "expected field name");
+    _ = svm_expect(c, prog, TK_COLON, "expected ':' after field name");
+    if c[0].failed { return; }
+
+    arr_len: s32 = 1;
+    type_tag: u8 = 1; // 1=s32 scalar, 2=s32 array
+    if svm_cur(c).kind == TK_LBRACK {
+      c[0].pos += 1;
+      nt := svm_expect(c, prog, TK_INT, "expected constant array length");
+      _ = svm_expect(c, prog, TK_RBRACK, "expected ']'");
+      if c[0].failed { return; }
+      if nt.ival < 1 || nt.ival > 64 {
+        svm_fail(c, prog, cast(int)nt.line, SvmErrCode.e0985_persisted, "array field length out of range 1..64");
+        return;
+      }
+      arr_len = nt.ival;
+      type_tag = 2;
+    }
+
+    tt := svm_expect(c, prog, TK_IDENT, "expected field type");
+    if c[0].failed { return; }
+    tn := svm_tok_text(src, tt);
+    if tn != "s32" && tn != "u32" && tn != "int" && tn != "bool" {
+      svm_fail(c, prog, cast(int)tt.line, SvmErrCode.e0985_persisted, "unsupported #persisted field type");
+      return;
+    }
+
+    has_def := false;
+    def_val: s32 = 0;
+    if svm_cur(c).kind == TK_EQ {
+      c[0].pos += 1;
+      neg := false;
+      if svm_cur(c).kind == TK_MINUS {
+        neg = true;
+        c[0].pos += 1;
+      }
+      if svm_cur(c).kind == TK_INT {
+        def_val = svm_cur(c).ival;
+        if neg { def_val = 0 - def_val; }
+        c[0].pos += 1;
+        has_def = true;
+      } else if svm_cur(c).kind == TK_IDENT {
+        dn := svm_tok_text(src, svm_cur(c));
+        if dn == "true" { def_val = 1; has_def = true; c[0].pos += 1; }
+        else if dn == "false" { def_val = 0; has_def = true; c[0].pos += 1; }
+        else { svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.e0985_persisted, "expected literal default"); return; }
+      } else {
+        svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.e0985_persisted, "expected literal default");
+        return;
+      }
+    }
+    _ = svm_expect(c, prog, TK_SEMI, "expected ';' after field");
+    if c[0].failed { return; }
+
+    if prog[0].field_count >= SVM_MAX_STATE_FIELDS {
+      svm_fail(c, prog, cast(int)ft.line, SvmErrCode.e0985_persisted, "too many #persisted fields");
+      return;
+    }
+    if cast(int)(word_off + arr_len) * 4 > SVM_MAX_STATE_BYTES {
+      svm_fail(c, prog, cast(int)ft.line, SvmErrCode.e0985_persisted, "#persisted state exceeds 1024-byte cap");
+      return;
+    }
+    f_bytes := cast(u32)(arr_len * 4);
+    prog[0].fields[prog[0].field_count] = SvmFieldMeta.{
+      desc = SvmFieldDesc.{
+        name_hash = svm_fnv64(svm_tok_text(src, ft)),
+        type_tag = type_tag,
+        offset = cast(u32)(word_off * 4),
+        size = f_bytes,
+        defaulted = has_def,
+      },
+      word_off = word_off,
+      arr_len = arr_len,
+      default_val = def_val,
+    };
+    prog[0].field_count += 1;
+    word_off += arr_len;
+  }
+  _ = svm_expect(c, prog, TK_RBRACE, "expected '}' closing #persisted struct");
+  prog[0].state_words = word_off;
+  prog[0].state_bytes = cast(u32)(word_off * 4);
+}
+
+svm_compile :: (src: string, c: [] SvmCompiler, prog: [] SvmProgram) -> bool #effects(reads, writes, traps) {
+  if c.count < 1 || prog.count < 1 { return false; }
+  c[0] = SvmCompiler.{};
+  prog[0] = SvmProgram.{
+    entry_on_tick = -1,
+    entry_on_draw = -1,
+    entry_on_key = -1,
+  };
+
+  if src.count < 1 {
+    svm_fail(c, prog, 1, SvmErrCode.e0980_directive, "empty script source");
+    return false;
+  }
+
+  svm_lex(src, c, prog);
+  if c[0].failed { return false; }
+
+  // ---- Pass 1: Directives, #persisted struct, and procedure signatures ----
+  has_script_dir := false;
+  c[0].pos = 0;
+  proc_body_toks: [16] int;
+
+  while !c[0].failed && svm_cur(c).kind != TK_EOF {
+    t := svm_cur(c);
+
+    if t.kind == TK_DIR {
+      dn := svm_tok_text(src, t);
+      if dn == "script" {
+        if has_script_dir {
+          svm_fail(c, prog, cast(int)t.line, SvmErrCode.e0980_directive, "duplicate #script directive");
+          return false;
+        }
+        c[0].pos += 1;
+        nt := svm_expect(c, prog, TK_STR, "expected script name string");
+        _ = svm_expect(c, prog, TK_SEMI, "expected ';' after #script");
+        if c[0].failed { return false; }
+        sn := svm_tok_text(src, nt);
+        if !svm_script_name_valid(sn) {
+          svm_fail(c, prog, cast(int)nt.line, SvmErrCode.e0980_directive, "invalid #script name");
+          return false;
+        }
+        for i: 0..<sn.count { prog[0].script_name[i] = sn[i]; }
+        prog[0].script_name_len = sn.count;
+        has_script_dir = true;
+        continue;
+      }
+      if dn == "load" {
+        c[0].pos += 1;
+        lt := svm_expect(c, prog, TK_STR, "expected path after #load");
+        _ = svm_expect(c, prog, TK_SEMI, "expected ';' after #load");
+        if c[0].failed { return false; }
+        lp := svm_tok_text(src, lt);
+        if lp != "<os.coax>" && lp != "os.coax" && lp != "../os.coax" {
+          svm_fail(c, prog, cast(int)lt.line, SvmErrCode.e0982_api, "only <os.coax> #script_api may be loaded");
+          return false;
+        }
+        continue;
+      }
+      if dn == "foreign" {
+        svm_fail(c, prog, cast(int)t.line, SvmErrCode.e0982_api, "#foreign is forbidden inside #script");
+        return false;
+      }
+      svm_fail(c, prog, cast(int)t.line, SvmErrCode.e0980_directive, "unsupported top-level directive");
+      return false;
+    }
+
+    if t.kind == TK_IDENT {
+      name_tok := t;
+      name := svm_tok_text(src, name_tok);
+      c[0].pos += 1;
+      _ = svm_expect(c, prog, TK_DCOLON, "expected '::' in top-level declaration");
+      if c[0].failed { return false; }
+
+      // Struct declaration: Name :: struct #persisted { ... }
+      if svm_cur(c).kind == TK_IDENT && svm_tok_text(src, svm_cur(c)) == "struct" {
+        c[0].pos += 1;
+        if svm_cur(c).kind != TK_DIR || svm_tok_text(src, svm_cur(c)) != "persisted" {
+          svm_fail(c, prog, cast(int)name_tok.line, SvmErrCode.e0985_persisted, "struct in #script must carry #persisted");
+          return false;
+        }
+        c[0].pos += 1;
+        svm_parse_persisted_struct(src, c, prog, name_tok);
+        continue;
+      }
+
+      // Procedure declaration: name :: (params) [-> s32] [#export_c] [#effects(...)] { ... }
+      if svm_cur(c).kind == TK_LPAREN {
+        if prog[0].proc_count >= SVM_VM_MAX_PROCS {
+          svm_fail(c, prog, cast(int)name_tok.line, SvmErrCode.code_too_large, "too many procedures");
+          return false;
+        }
+        pidx := prog[0].proc_count;
+        proc_body_toks[pidx] = c[0].pos; // remember '(' position for pass 2
+        c[0].pos += 1;
+        arity: s32 = 0;
+        has_st := false;
+        while !c[0].failed && svm_cur(c).kind != TK_RPAREN && svm_cur(c).kind != TK_EOF {
+          _ = svm_expect(c, prog, TK_IDENT, "expected parameter name");
+          _ = svm_expect(c, prog, TK_COLON, "expected ':' after parameter name");
+          if svm_cur(c).kind == TK_LBRACK {
+            c[0].pos += 1;
+            _ = svm_expect(c, prog, TK_RBRACK, "expected ']' in state view param");
+            st_ty := svm_expect(c, prog, TK_IDENT, "expected state struct name");
+            if !c[0].failed {
+              if !prog[0].has_state || svm_fnv64(svm_tok_text(src, st_ty)) != prog[0].state_type_hash {
+                svm_fail(c, prog, cast(int)st_ty.line, SvmErrCode.e0985_persisted, "handler state view must match #persisted struct");
+                return false;
+              }
+              has_st = true;
+            }
+          } else {
+            _ = svm_expect(c, prog, TK_IDENT, "expected parameter type");
+            arity += 1;
+          }
+          if svm_cur(c).kind == TK_COMMA { c[0].pos += 1; }
+          else if svm_cur(c).kind != TK_RPAREN {
+            svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "expected ',' or ')' in parameters");
+            return false;
+          }
+        }
+        _ = svm_expect(c, prog, TK_RPAREN, "expected ')'");
+        ret_val := false;
+        if !c[0].failed && svm_cur(c).kind == TK_ARROW {
+          c[0].pos += 1;
+          _ = svm_expect(c, prog, TK_IDENT, "expected return type");
+          ret_val = true;
+        }
+        exported := false;
+        while !c[0].failed && svm_cur(c).kind == TK_DIR {
+          dn := svm_tok_text(src, svm_cur(c));
+          if dn == "export_c" {
+            exported = true;
+            c[0].pos += 1;
+          } else if dn == "effects" {
+            svm_parse_effects_dir(src, c, prog);
+          } else if dn == "foreign" {
+            svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.e0982_api, "#foreign is forbidden inside #script");
+            return false;
+          } else {
+            svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.e0980_directive, "unsupported procedure directive");
+            return false;
+          }
+        }
+        if c[0].failed { return false; }
+        svm_skip_braces(c, prog);
+        if c[0].failed { return false; }
+
+        prog[0].procs[pidx] = SvmProcInfo.{
+          name_hash = svm_fnv64(name),
+          entry_pc = 0,
+          arity = arity,
+          has_state_param = has_st,
+          returns_val = ret_val,
+          exported = exported,
+          decl_line = cast(s32)name_tok.line,
+        };
+        if name == "on_tick" { prog[0].entry_on_tick = pidx; }
+        else if name == "on_draw" { prog[0].entry_on_draw = pidx; }
+        else if name == "on_key" { prog[0].entry_on_key = pidx; }
+        prog[0].proc_count += 1;
+        continue;
+      }
+
+      svm_fail(c, prog, cast(int)svm_cur(c).line, SvmErrCode.syntax, "expected 'struct' or '(' after '::'");
+      return false;
+    }
+
+    svm_fail(c, prog, cast(int)t.line, SvmErrCode.syntax, "unexpected top-level token");
+    return false;
+  }
+
+  if c[0].failed { return false; }
+  if !has_script_dir {
+    svm_fail(c, prog, 1, SvmErrCode.e0980_directive, "missing #script \"name\"; directive");
+    return false;
+  }
+  if prog[0].proc_count < 1 || (prog[0].entry_on_tick < 0 && prog[0].entry_on_draw < 0) {
+    svm_fail(c, prog, 1, SvmErrCode.e0980_directive, "script must define on_tick or on_draw");
+    return false;
+  }
+
+  // ---- Pass 2: Compile each procedure body into bytecode ----
+  for pidx: 0..<prog[0].proc_count {
+    c[0].cur_proc = pidx;
+    c[0].local_count = 0;
+    c[0].pos = proc_body_toks[pidx];
+    prog[0].procs[pidx].entry_pc = cast(s32)prog[0].code_len;
+
+    // Bind parameters into locals 0..
+    _ = svm_expect(c, prog, TK_LPAREN, "expected '('");
+    while !c[0].failed && svm_cur(c).kind != TK_RPAREN {
+      pt := svm_expect(c, prog, TK_IDENT, "expected param");
+      _ = svm_expect(c, prog, TK_COLON, "expected ':'");
+      if svm_cur(c).kind == TK_LBRACK {
+        c[0].pos += 3; // [ ] Type
+        _ = svm_add_local(c, prog, svm_fnv64(svm_tok_text(src, pt)), true);
+      } else {
+        c[0].pos += 1; // Type
+        _ = svm_add_local(c, prog, svm_fnv64(svm_tok_text(src, pt)), false);
+      }
+      if svm_cur(c).kind == TK_COMMA { c[0].pos += 1; }
+    }
+    _ = svm_expect(c, prog, TK_RPAREN, "expected ')'");
+    if svm_cur(c).kind == TK_ARROW { c[0].pos += 2; }
+    while !c[0].failed && svm_cur(c).kind == TK_DIR {
+      if svm_tok_text(src, svm_cur(c)) == "effects" {
+        c[0].pos += 2;
+        while svm_cur(c).kind != TK_RPAREN && svm_cur(c).kind != TK_EOF { c[0].pos += 1; }
+        if svm_cur(c).kind == TK_RPAREN { c[0].pos += 1; }
+      } else {
+        c[0].pos += 1;
+      }
+    }
+
+    svm_parse_block(src, c, prog, 0);
+    if c[0].failed { return false; }
+
+    // Implicit trailing return
+    if prog[0].procs[pidx].returns_val {
+      _ = svm_emit(c, prog, OP_PUSH_I32, 0, 0);
+      _ = svm_emit(c, prog, OP_RET, 1, 0);
+    } else {
+      _ = svm_emit(c, prog, OP_RET, 0, 0);
+    }
+    prog[0].procs[pidx].local_count = cast(s32)c[0].local_count;
+  }
+
+  if c[0].failed { return false; }
+
+  // ---- Post-Pass #authority Policy Gates ----
+  // 1. E0983: Zero recursion (direct or mutual)
+  rec_st: [16] u8;
+  rec_stk: [16] int;
+  rec_cur: [16] int;
+  cyc := svm_has_recursion(
+    prog[0].proc_count,
+    c[0].edges[0..<c[0].edge_count],
+    rec_st[0..<prog[0].proc_count],
+    rec_stk[0..<prog[0].proc_count],
+    rec_cur[0..<prog[0].proc_count]
+  );
+  if cyc >= 0 {
+    svm_fail(c, prog, cast(int)prog[0].procs[cyc].decl_line, SvmErrCode.e0983_recursion, "recursion is forbidden in #script");
+    return false;
+  }
+
+  // 2. Admission bounds (code size, stack, call depth, gas, persisted bytes)
+  admit := svm_vm_admit(
+    prog[0].code_len,
+    SVM_MAX_STACK_DEPTH,
+    SVM_MAX_CALL_DEPTH,
+    SVM_MAX_FRAME_OPS,
+    cast(int)prog[0].state_bytes
+  );
+  if admit != SvmErrCode.ok {
+    svm_fail(c, prog, 1, admit, "program exceeds VM policy limits");
+    return false;
+  }
+
+  prog[0].valid = true;
+  prog[0].err = SvmErrCode.ok;
+  return true;
+}
+
+// ---- Bounded Bytecode VM Execution ----
+
+svm_init_state_defaults :: (prog: [] SvmProgram, state_mem: [] s32, start_field: int) #effects(reads, writes, traps) {
+  if prog.count < 1 { return; }
+  for fi: start_field..<prog[0].field_count {
+    fm := prog[0].fields[fi];
+    for k: 0..<cast(int)fm.arr_len {
+      w := cast(int)fm.word_off + k;
+      if w >= 0 && w < state_mem.count {
+        state_mem[w] = ifx k == 0 then fm.default_val else cast(s32)0;
+      }
+    }
+  }
+}
+
+svm_set_fault :: (res: [] SvmExecResult, err: SvmErrCode, ops: int, msg: string) #effects(reads, writes, traps) {
+  res[0].ok = false;
+  res[0].err = err;
+  res[0].ops_used = ops;
+  res[0].fault_len = svm_append_str(res[0].fault_msg[..], 0, msg);
+}
+
+svm_get_str :: (prog: [] SvmProgram, sid: s32) -> string #effects(reads, traps) {
+  idx := cast(int)sid;
+  if idx < 0 || idx >= prog[0].str_count { return ""; }
+  sp := prog[0].str_spans[idx];
+  s := cast(int)sp.off;
+  e := s + cast(int)sp.len;
+  if s < 0 || e > prog[0].str_pool_len { return ""; }
+  return cast(string)prog[0].str_pool[s..<e];
+}
+
+svm_exec_proc :: (
+  prog: [] SvmProgram,
+  proc_idx: int,
+  arg0: s32,
+  gas_limit_in: int,
+  state_mem: [] s32,
+  api_ctx: [] OsApiCtx,
+  fb: [] u32,
+  out_res: [] SvmExecResult
+) -> bool #effects(reads, writes, traps) {
+  if out_res.count < 1 { return false; }
+  out_res[0] = SvmExecResult.{};
+  if prog.count < 1 || !prog[0].valid || proc_idx < 0 || proc_idx >= prog[0].proc_count {
+    svm_set_fault(out_res, SvmErrCode.syntax, 0, "FAULT: invalid program or handler");
+    return false;
+  }
+
+  gas_limit := gas_limit_in;
+  if gas_limit < 1 || gas_limit > SVM_MAX_FRAME_OPS {
+    gas_limit = SVM_MAX_FRAME_OPS;
+  }
+
+  stack: [128] s32;
+  sp := 0;
+  locals: [512] s32; // 16 frames * 32 locals = 512
+  ret_pc: [16] int;
+  ret_lbase: [16] int;
+  csp := 0;
+
+  cur_p := prog[0].procs[proc_idx];
+  pc := cast(int)cur_p.entry_pc;
+  lbase := 0;
+  // Bind handler scalar arg0 (e.g. dt_ms or key) after optional state view slot
+  arg_slot := ifx cur_p.has_state_param then 1 else 0;
+  if cur_p.arity >= 1 {
+    locals[lbase + arg_slot] = arg0;
+  }
+
+  ops := 0;
+  while true {
+    if ops >= gas_limit {
+      svm_set_fault(out_res, SvmErrCode.gas_exhausted, ops, "FAULT: gas limit exceeded (500000 ops)");
+      return false;
+    }
+    if pc < 0 || pc >= prog[0].code_len {
+      svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: pc out of range");
+      return false;
+    }
+
+    ins := prog[0].code[pc];
+    pc += 1;
+    ops += 1;
+
+    if ins.op == OP_NOP {
+      continue;
+    }
+    if ins.op == OP_PUSH_I32 || ins.op == OP_PUSH_STR {
+      if sp >= SVM_MAX_STACK_DEPTH {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: operand stack overflow");
+        return false;
+      }
+      stack[sp] = ins.imm;
+      sp += 1;
+      continue;
+    }
+    if ins.op == OP_LOAD_LOCAL {
+      idx := lbase + cast(int)ins.a;
+      if sp >= SVM_MAX_STACK_DEPTH || idx < 0 || idx >= 512 {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: local load overflow");
+        return false;
+      }
+      stack[sp] = locals[idx];
+      sp += 1;
+      continue;
+    }
+    if ins.op == OP_STORE_LOCAL {
+      idx := lbase + cast(int)ins.a;
+      if sp < 1 || idx < 0 || idx >= 512 {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: local store underflow");
+        return false;
+      }
+      sp -= 1;
+      locals[idx] = stack[sp];
+      continue;
+    }
+    if ins.op == OP_LOAD_STATE {
+      w := cast(int)ins.a;
+      if sp >= SVM_MAX_STACK_DEPTH || w < 0 || w >= state_mem.count {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: state load out of bounds");
+        return false;
+      }
+      stack[sp] = state_mem[w];
+      sp += 1;
+      continue;
+    }
+    if ins.op == OP_STORE_STATE {
+      w := cast(int)ins.a;
+      if sp < 1 || w < 0 || w >= state_mem.count {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: state store out of bounds");
+        return false;
+      }
+      sp -= 1;
+      state_mem[w] = stack[sp];
+      continue;
+    }
+    if ins.op == OP_LOAD_STATE_IDX {
+      if sp < 1 {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow");
+        return false;
+      }
+      sp -= 1;
+      elem := cast(int)stack[sp];
+      if elem < 0 || elem >= cast(int)ins.imm {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: array bounds check failed");
+        return false;
+      }
+      w := cast(int)ins.a + elem;
+      if w < 0 || w >= state_mem.count {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: state memory bounds failed");
+        return false;
+      }
+      stack[sp] = state_mem[w];
+      sp += 1;
+      continue;
+    }
+    if ins.op == OP_STORE_STATE_IDX {
+      if sp < 2 {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow");
+        return false;
+      }
+      sp -= 1;
+      val := stack[sp];
+      sp -= 1;
+      elem := cast(int)stack[sp];
+      if elem < 0 || elem >= cast(int)ins.imm {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: array bounds check failed");
+        return false;
+      }
+      w := cast(int)ins.a + elem;
+      if w < 0 || w >= state_mem.count {
+        svm_set_fault(out_res, SvmErrCode.bounds_fault, ops, "FAULT: state memory bounds failed");
+        return false;
+      }
+      state_mem[w] = val;
+      continue;
+    }
+
+    // Unary ops
+    if ins.op == OP_NEG {
+      if sp < 1 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow"); return false; }
+      stack[sp - 1] = cast(s32)(0 - cast(s64)stack[sp - 1]);
+      continue;
+    }
+    if ins.op == OP_NOT {
+      if sp < 1 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow"); return false; }
+      stack[sp - 1] = ifx stack[sp - 1] == 0 then cast(s32)1 else cast(s32)0;
+      continue;
+    }
+
+    // Binary ops
+    if ins.op >= OP_ADD && ins.op <= OP_GE {
+      if sp < 2 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow"); return false; }
+      b := stack[sp - 1];
+      a := stack[sp - 2];
+      sp -= 1;
+      res_v: s32 = 0;
+      if ins.op == OP_ADD { res_v = cast(s32)((cast(s64)a + cast(s64)b) & 0xFFFFFFFF); }
+      else if ins.op == OP_SUB { res_v = cast(s32)((cast(s64)a - cast(s64)b) & 0xFFFFFFFF); }
+      else if ins.op == OP_MUL { res_v = cast(s32)((cast(s64)a * cast(s64)b) & 0xFFFFFFFF); }
+      else if ins.op == OP_DIV {
+        if b == 0 {
+          svm_set_fault(out_res, SvmErrCode.div_zero, ops, "FAULT: division by zero");
+          return false;
+        }
+        res_v = cast(s32)(cast(s64)a / cast(s64)b);
+      } else if ins.op == OP_MOD {
+        if b == 0 {
+          svm_set_fault(out_res, SvmErrCode.div_zero, ops, "FAULT: modulo by zero");
+          return false;
+        }
+        res_v = cast(s32)(cast(s64)a % cast(s64)b);
+      } else if ins.op == OP_BIT_AND { res_v = cast(s32)(cast(u32)a & cast(u32)b); }
+      else if ins.op == OP_BIT_OR { res_v = cast(s32)(cast(u32)a | cast(u32)b); }
+      else if ins.op == OP_BIT_XOR { res_v = cast(s32)(cast(u32)a ^ cast(u32)b); }
+      else if ins.op == OP_EQ { res_v = ifx a == b then cast(s32)1 else cast(s32)0; }
+      else if ins.op == OP_NE { res_v = ifx a != b then cast(s32)1 else cast(s32)0; }
+      else if ins.op == OP_LT { res_v = ifx a < b then cast(s32)1 else cast(s32)0; }
+      else if ins.op == OP_LE { res_v = ifx a <= b then cast(s32)1 else cast(s32)0; }
+      else if ins.op == OP_GT { res_v = ifx a > b then cast(s32)1 else cast(s32)0; }
+      else if ins.op == OP_GE { res_v = ifx a >= b then cast(s32)1 else cast(s32)0; }
+      stack[sp - 1] = res_v;
+      continue;
+    }
+
+    // Jumps
+    if ins.op == OP_JMP {
+      pc = cast(int)ins.imm;
+      continue;
+    }
+    if ins.op == OP_JZ {
+      if sp < 1 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow"); return false; }
+      sp -= 1;
+      if stack[sp] == 0 { pc = cast(int)ins.imm; }
+      continue;
+    }
+    if ins.op == OP_JNZ {
+      if sp < 1 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack underflow"); return false; }
+      sp -= 1;
+      if stack[sp] != 0 { pc = cast(int)ins.imm; }
+      continue;
+    }
+
+    // Local procedure call
+    if ins.op == OP_CALL_LOCAL {
+      callee := cast(int)ins.a;
+      if callee < 0 || callee >= prog[0].proc_count || csp >= SVM_MAX_CALL_DEPTH - 1 {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: call stack overflow");
+        return false;
+      }
+      cp := prog[0].procs[callee];
+      nargs := cast(int)cp.arity;
+      if sp < nargs {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: call argument underflow");
+        return false;
+      }
+      ret_pc[csp] = pc;
+      ret_lbase[csp] = lbase;
+      csp += 1;
+      lbase = csp * SVM_VM_MAX_LOCALS;
+      base_slot := ifx cp.has_state_param then 1 else 0;
+      for ai: 0..<nargs {
+        locals[lbase + base_slot + (nargs - 1 - ai)] = stack[sp - 1];
+        sp -= 1;
+      }
+      pc = cast(int)cp.entry_pc;
+      continue;
+    }
+
+    // Host #script_api call
+    if ins.op == OP_CALL_API {
+      api_id := cast(int)ins.a;
+      meta := cast(u32)ins.imm;
+      argc := cast(int)(meta & 0xFF);
+      ret_bit := (meta >> 8) & 1;
+      str_enc := cast(int)((meta >> 12) & 0xF);
+      if sp < argc {
+        svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: api arg underflow");
+        return false;
+      }
+      args: [5] s32;
+      for ai: 0..<argc {
+        args[argc - 1 - ai] = stack[sp - 1];
+        sp -= 1;
+      }
+      str_val := "";
+      if str_enc > 0 && str_enc - 1 < argc {
+        str_val = svm_get_str(prog, args[str_enc - 1]);
+      }
+      rv := os_api_dispatch(api_ctx, fb, api_id, args[0], args[1], args[2], args[3], args[4], str_val);
+      if ret_bit != 0 {
+        if sp >= SVM_MAX_STACK_DEPTH {
+          svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: stack overflow on api return");
+          return false;
+        }
+        stack[sp] = rv;
+        sp += 1;
+      }
+      continue;
+    }
+
+    if ins.op == OP_POP {
+      if sp > 0 { sp -= 1; }
+      continue;
+    }
+
+    if ins.op == OP_RET {
+      rv: s32 = 0;
+      if ins.a != 0 {
+        if sp < 1 { svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: ret underflow"); return false; }
+        sp -= 1;
+        rv = stack[sp];
+      }
+      if csp == 0 {
+        out_res[0].ok = true;
+        out_res[0].err = SvmErrCode.ok;
+        out_res[0].ops_used = ops;
+        out_res[0].ret_val = rv;
+        return true;
+      }
+      csp -= 1;
+      pc = ret_pc[csp];
+      lbase = ret_lbase[csp];
+      if ins.a != 0 {
+        if sp >= SVM_MAX_STACK_DEPTH {
+          svm_set_fault(out_res, SvmErrCode.stack_limit, ops, "FAULT: ret push overflow");
+          return false;
+        }
+        stack[sp] = rv;
+        sp += 1;
+      }
+      continue;
+    }
+
+    svm_set_fault(out_res, SvmErrCode.syntax, ops, "FAULT: illegal opcode");
+    return false;
+  }
+  return false;
+}
+
+// ---- Unit Tests ----
+
+#test "script_vm compiles, executes, enforces E0981/E0982/E0983/E0985, and isolates runtime faults" {
+  comp: [1] SvmCompiler;
+  prog: [1] SvmProgram;
+  state_mem: [256] s32;
+  res: [1] SvmExecResult;
+  fb: [4096] u32;
+  ctx := [1] OsApiCtx.[os_ctx_init(64, 64, 64, 0, 0, 64, 64)];
+  ctx[0].gpu_temp_c = 58;
+
+  // 1. Valid #script with helper function, #persisted struct, loops, and <os.coax> calls
+  good := "#script \"bouncer\";\n#load \"<os.coax>\";\nAppState :: struct #persisted {\n  x: s32 = 10;\n  score: s32 = 0;\n  cells: [4] s32;\n}\nadd2 :: (a: s32, b: s32) -> s32 #effects(reads, writes, traps) {\n  return a + b;\n}\non_tick :: (st: [] AppState, dt_ms: s32) #export_c #effects(reads, writes, traps) {\n  st[0].x = add2(st[0].x, dt_ms);\n  for i: 0..<4 { st[0].cells[i] = i * 3; }\n  if st[0].x > 20 { st[0].score += os_gpu_temp_c(); }\n}\non_draw :: (st: [] AppState) #export_c #effects(reads, writes, traps) {\n  os_clear(0x00102030);\n  os_rect(st[0].x, 4, 8, 8, 0x00FFAA00);\n  os_text(2, 2, \"OK\", 0x00FFFFFF);\n}\n";
+
+  #assert svm_compile(good, comp[..], prog[..]);
+  #assert prog[0].valid && prog[0].field_count == 3 && prog[0].state_bytes == 24;
+  #assert prog[0].entry_on_tick >= 0 && prog[0].entry_on_draw >= 0;
+  svm_init_state_defaults(prog[..], state_mem[..], 0);
+  #assert state_mem[0] == 10 && state_mem[1] == 0;
+
+  #assert svm_exec_proc(prog[..], prog[0].entry_on_tick, 16, SVM_MAX_FRAME_OPS, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert res[0].ok && res[0].ops_used > 0 && res[0].ops_used < 500;
+  #assert state_mem[0] == 26 && state_mem[1] == 58 && state_mem[2] == 0 && state_mem[5] == 9;
+
+  #assert svm_exec_proc(prog[..], prog[0].entry_on_draw, 0, SVM_MAX_FRAME_OPS, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert fb[0] == 0x00102030 && fb[4 * 64 + 26] == 0x00FFAA00;
+
+  // 2. E0981: forbidden effect (#effects(all))
+  bad_eff := "#script \"bad-eff\";\non_tick :: (dt_ms: s32) #effects(all) { x := dt_ms; }\n";
+  #assert !svm_compile(bad_eff, comp[..], prog[..]);
+  #assert prog[0].err == SvmErrCode.e0981_effects && prog[0].err_line == 2;
+
+  // 3. E0982: call outside #script_api
+  bad_api := "#script \"bad-api\";\non_tick :: (dt_ms: s32) { raw_syscall(dt_ms); }\n";
+  #assert !svm_compile(bad_api, comp[..], prog[..]);
+  #assert prog[0].err == SvmErrCode.e0982_api && prog[0].err_line == 2;
+
+  // 4. E0983: direct and mutual recursion refused
+  bad_rec := "#script \"bad-rec\";\na :: (n: s32) -> s32 { return b(n); }\nb :: (n: s32) -> s32 { return a(n); }\non_tick :: (dt_ms: s32) { x := a(dt_ms); }\n";
+  #assert !svm_compile(bad_rec, comp[..], prog[..]);
+  #assert prog[0].err == SvmErrCode.e0983_recursion;
+
+  // 5. Exact Line N: E0100 syntax error diagnostic
+  bad_syn := "#script \"bad-syn\";\non_tick :: (dt_ms: s32) {\n  x := 1\n}\n";
+  #assert !svm_compile(bad_syn, comp[..], prog[..]);
+  #assert prog[0].err == SvmErrCode.syntax && prog[0].err_line == 4;
+
+  // 6. Runtime bounds fault traps cleanly without crashing host
+  oob_src := "#script \"oob\";\nAppState :: struct #persisted { cells: [4] s32; }\non_tick :: (st: [] AppState, dt_ms: s32) { st[0].cells[99] = dt_ms; }\n";
+  #assert svm_compile(oob_src, comp[..], prog[..]);
+  #assert !svm_exec_proc(prog[..], prog[0].entry_on_tick, 1, SVM_MAX_FRAME_OPS, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert res[0].err == SvmErrCode.bounds_fault;
+
+  // 7. Runtime division by zero traps cleanly
+  div0_src := "#script \"div0\";\non_tick :: (dt_ms: s32) { x := 10 / 0; }\n";
+  #assert svm_compile(div0_src, comp[..], prog[..]);
+  #assert !svm_exec_proc(prog[..], prog[0].entry_on_tick, 1, SVM_MAX_FRAME_OPS, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert res[0].err == SvmErrCode.div_zero;
+
+  // 8. Infinite loop hits gas limit cleanly (fast check in unit test; full 500k cap verified in dedicated check)
+  inf_src := "#script \"spin\";\non_tick :: (dt_ms: s32) { x := 0; while 1 == 1 { x += 1; } }\n";
+  #assert svm_compile(inf_src, comp[..], prog[..]);
+  #assert !svm_exec_proc(prog[..], prog[0].entry_on_tick, 1, 2000, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert res[0].err == SvmErrCode.gas_exhausted && res[0].ops_used == 2000;
+}
+
+#test "script_vm enforces full 500000-op per-frame gas ceiling" #steps 100000000 {
+  comp: [1] SvmCompiler;
+  prog: [1] SvmProgram;
+  state_mem: [4] s32;
+  res: [1] SvmExecResult;
+  fb: [16] u32;
+  ctx := [1] OsApiCtx.[os_ctx_init(4, 4, 4, 0, 0, 4, 4)];
+  inf_src := "#script \"spin500k\";\non_tick :: (dt_ms: s32) { while 1 { } }\n";
+  #assert svm_compile(inf_src, comp[..], prog[..]);
+  #assert !svm_exec_proc(prog[..], prog[0].entry_on_tick, 1, SVM_MAX_FRAME_OPS, state_mem[..], ctx[..], fb[..], res[..]);
+  #assert res[0].err == SvmErrCode.gas_exhausted && res[0].ops_used == SVM_MAX_FRAME_OPS;
+}

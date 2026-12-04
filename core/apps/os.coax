@@ -1,0 +1,20 @@
+// OpenAgents OS: Shared `<os.coax>` `#script_api` host contract for live `#script` apps.
+// Mirrors the exact 16 host calls dispatched by `core/apps/os_api.coax`.
+#script_api;
+
+os_clear        :: (color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_rect         :: (x: s32, y: s32, w: s32, h: s32, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_box          :: (x: s32, y: s32, w: s32, h: s32, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_line         :: (x0: s32, y0: s32, x1: s32, y1: s32, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_text         :: (x: s32, y: s32, text: [] const u8, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_text2        :: (x: s32, y: s32, text: [] const u8, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_num          :: (x: s32, y: s32, val: s32, color: u32) #foreign #effects(foreign, reads, writes, traps);
+os_win_w        :: () -> s32 #foreign #effects(foreign, reads);
+os_win_h        :: () -> s32 #foreign #effects(foreign, reads);
+os_time_ms      :: () -> s32 #foreign #effects(foreign, reads);
+os_rand         :: () -> s32 #foreign #effects(foreign, reads, writes);
+os_gpu_temp_c   :: () -> s32 #foreign #effects(foreign, reads);
+os_gpu_watts    :: () -> s32 #foreign #effects(foreign, reads);
+os_vram_used_mb :: () -> s32 #foreign #effects(foreign, reads);
+os_tps_x10      :: () -> s32 #foreign #effects(foreign, reads);
+os_ctx_pos      :: () -> s32 #foreign #effects(foreign, reads);
