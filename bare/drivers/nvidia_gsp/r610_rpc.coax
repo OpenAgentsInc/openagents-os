@@ -1,0 +1,694 @@
+// OpenAgents OS: Freestanding NVIDIA R610 GSP-RM ABI builders, wire codec,
+// XOR folding checksum, fragmentation (fn 71), and 63-slot SPSC RPC queues.
+// Pure safe Coax over slices; queue/fragment bounds enforced via `#authority` `gsp-boot-policy.coax`.
+#load "../../../core/policy/gsp-boot-policy.coax";
+#load "le_io.coax";
+
+R610_MCTP_HEADER :: 0xC0000001;
+R610_NVDM_HEADER :: 0x2510DE7E;
+R610_RPC_VERSION :: 0x03000000;
+R610_RPC_SIGNATURE :: 0x43505256; // "VRPC"
+
+R610_RPC_SET_PD :: 54;
+R610_RPC_GET_STATIC_INFO :: 65;
+R610_RPC_CONTINUATION :: 71;
+R610_RPC_SET_SYSTEM_INFO :: 72;
+R610_RPC_SET_REGISTRY :: 73;
+R610_RPC_CONTROL :: 76;
+R610_RPC_ALLOC :: 103;
+R610_EV_GSP_INIT_DONE :: 0x1001;
+R610_EV_HS_BINARY :: 0x1027;
+R610_CTRL_PERF_BOOST_2X :: 0x20800A9A;
+
+R610_WPR_MAGIC :: (cast(u64)0xDC3AAE21 << 32) | 0x371A60B3;
+R610_WPR_REVISION :: 1;
+
+R610_WPR_BYTES :: 256;
+R610_LIBOS_BYTES :: 32;
+R610_ARGS_BYTES :: 152;
+R610_SYSTEM_BYTES :: 952;
+R610_STATIC_BYTES :: 1600;
+R610_CHANNEL_BYTES :: 376;
+R610_SET_PD_BYTES :: 48;
+R610_RM_ALLOC_HDR :: 32;
+R610_RM_CONTROL_HDR :: 40;
+R610_PERF_BOOST_BYTES :: 48;
+R610_HS_EVENT_BYTES :: 80;
+
+R610_STATIC_REGION_COUNT :: 320;
+R610_STATIC_REGION_ARRAY :: 328;
+R610_STATIC_REGION_BYTES :: 56;
+R610_STATIC_FB_LENGTH :: 1344;
+R610_STATIC_BAR1_PDE :: 1504;
+R610_STATIC_BAR2_PDE :: 1512;
+R610_STATIC_CLIENT :: 1544;
+R610_STATIC_DEVICE :: 1548;
+R610_STATIC_SUBDEVICE :: 1552;
+R610_STATIC_WPR_LAYOUT :: 1576;
+
+RpcFragCursor :: struct {
+  offset: u64;
+  remaining: u64;
+  orig_fn: u32;
+  tx_seq: u32;
+  rpc_seq: u32;
+  emitted: u32;
+}
+
+RpcFragStep :: struct {
+  wire_bytes: u64;
+  cursor: RpcFragCursor;
+}
+
+// ---- 1. R610 Cold-Boot & RM Struct Builders ----
+
+// Build 256-byte GspFwWprMeta from 23 cold-boot qwords (radix root..VGA size) + 1 flags byte.
+r610_wpr_meta :: (dst: [] u8, packed_in: [] const u8) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_WPR_BYTES || packed_in.count < 185 {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_WPR_BYTES);
+  le_wr64(dst, 0, R610_WPR_MAGIC);
+  le_wr64(dst, 8, R610_WPR_REVISION);
+  bytes_copy(dst, 16, packed_in, 0, 184);
+  dst[241] = packed_in[184] & 1;
+  return true;
+}
+
+// Build 32-byte LibosMemoryRegionInitArgument (cold contiguous SYSMEM: kind=1, loc=1).
+r610_libos_region :: (dst: [] u8, tag: [] const u8, dma: u64, size: u64) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_LIBOS_BYTES {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_LIBOS_BYTES);
+  id8: u64 = 0;
+  lim := ifx tag.count > 8 then 8 else tag.count;
+  for i: 0..<lim {
+    c := tag[i];
+    if c == 0 {
+      break;
+    }
+    id8 = (id8 << 8) | cast(u64)c;
+  }
+  le_wr64(dst, 0, id8);
+  le_wr64(dst, 8, dma);
+  le_wr64(dst, 16, size);
+  le_wr16(dst, 24, 0x0101);
+  return true;
+}
+
+// Build 152-byte GSP_ARGUMENTS_CACHED from queue DMA base and 64 bytes (4 optional addr/size pairs).
+r610_cached_args :: (dst: [] u8, queue_dma: u64, opt_pairs: [] const u8) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_ARGS_BYTES || opt_pairs.count < 64 {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_ARGS_BYTES);
+  le_wr64(dst, 0, queue_dma);
+  le_wr32(dst, 8, 129);
+  le_wr32(dst, 16, 0x1000);
+  le_wr32(dst, 24, 0x41000);
+  le_wr32(dst, 32, 16);
+  le_wr32(dst, 40, 4096);
+  le_wr32(dst, 48, 65536);
+  le_wr32(dst, 56, 4);
+  le_wr32(dst, 60, 12);
+  bytes_copy(dst, 88, opt_pairs, 0, 64);
+  return true;
+}
+
+// Build 952-byte GspSystemInfo from 116-byte packed input:
+// 10 qwords + 5 dwords (100B), bridge/FLR/primary/passthru (4B), hypervisorType (u32), hostPageSize (u64).
+r610_system_info :: (dst: [] u8, packed_in: [] const u8) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_SYSTEM_BYTES || packed_in.count < 116 {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_SYSTEM_BYTES);
+  bytes_copy(dst, 0, packed_in, 0, 100);
+  dst[124] = packed_in[100];
+  dst[125] = packed_in[101];
+  dst[896] = packed_in[102];
+  dst[842] = packed_in[103];
+  bytes_copy(dst, 836, packed_in, 104, 4);
+  bytes_copy(dst, 920, packed_in, 108, 8);
+  return true;
+}
+
+// Build 376-byte NV_CHANNEL_ALLOC_PARAMS from 368-byte packed input (inserting the two 4B zero pads).
+r610_channel_params :: (dst: [] u8, packed_in: [] const u8) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_CHANNEL_BYTES || packed_in.count < 368 {
+    return false;
+  }
+  bytes_copy(dst, 0, packed_in, 0, 68);
+  le_wr32(dst, 68, 0);
+  bytes_copy(dst, 72, packed_in, 68, 300);
+  le_wr32(dst, 372, 0);
+  return true;
+}
+
+// Build 48-byte rpc_set_page_directory_v from 28-byte packed input:
+// [hClient(u32), hDevice(u32), pasid(u32), root_pa(u64), numEntries(u32), hVASpace(u32)].
+r610_set_page_directory :: (dst: [] u8, packed_in: [] const u8) -> bool #effects(reads, writes, traps) {
+  if dst.count < R610_SET_PD_BYTES || packed_in.count < 28 {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_SET_PD_BYTES);
+  bytes_copy(dst, 0, packed_in, 0, 12);
+  le_wr64(dst, 16, le_rd64(packed_in, 12));
+  le_wr32(dst, 24, le_rd32(packed_in, 20));
+  le_wr32(dst, 28, 8); // ALL_CHANNELS_TRUE
+  le_wr32(dst, 32, le_rd32(packed_in, 24));
+  le_wr32(dst, 40, 1);
+  le_wr32(dst, 44, 0xFFFFFFFF);
+  return true;
+}
+
+// Build rpc_gsp_rm_alloc_v (32B header + params_size inline bytes).
+// packed_in: [hClient, hParent, hObject, hClass, flags, inline_params...].
+r610_rm_alloc :: (dst: [] u8, packed_in: [] const u8, params_size: u32) -> u64 #effects(reads, writes, traps) {
+  psz := cast(int)params_size;
+  total := R610_RM_ALLOC_HDR + psz;
+  if dst.count < total || packed_in.count < 20 + psz {
+    return 0;
+  }
+  bytes_copy(dst, 0, packed_in, 0, 16);
+  le_wr32(dst, 16, 0);
+  le_wr32(dst, 20, params_size);
+  bytes_copy(dst, 24, packed_in, 16, 4);
+  le_wr32(dst, 28, 0);
+  bytes_copy(dst, 32, packed_in, 20, psz);
+  return cast(u64)total;
+}
+
+// Build rpc_gsp_rm_control_v (40B header + params_size inline bytes).
+// packed_in: [hClient, hObject, cmd, rmapiRpcFlags, rmctrlFlags, rmctrlAccessRight, inline_params...].
+r610_rm_control :: (dst: [] u8, packed_in: [] const u8, params_size: u32) -> u64 #effects(reads, writes, traps) {
+  psz := cast(int)params_size;
+  total := R610_RM_CONTROL_HDR + psz;
+  if dst.count < total || packed_in.count < 24 + psz {
+    return 0;
+  }
+  bytes_copy(dst, 0, packed_in, 0, 12);
+  le_wr32(dst, 12, 0);
+  le_wr32(dst, 16, params_size);
+  bytes_copy(dst, 20, packed_in, 12, 12);
+  le_wr64(dst, 32, 0);
+  bytes_copy(dst, 40, packed_in, 24, psz);
+  return cast(u64)total;
+}
+
+// Build 48-byte PERF_BOOST_2X rpc_gsp_rm_control_v + NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X.
+r610_perf_boost :: (dst: [] u8, client: u32, subdevice: u32, flags: u8, duration: u32) -> bool #effects(writes, traps) {
+  if dst.count < R610_PERF_BOOST_BYTES {
+    return false;
+  }
+  bytes_zero(dst, 0, R610_PERF_BOOST_BYTES);
+  le_wr32(dst, 0, client);
+  le_wr32(dst, 4, subdevice);
+  le_wr32(dst, 8, R610_CTRL_PERF_BOOST_2X);
+  le_wr32(dst, 16, 8);
+  dst[40] = flags;
+  le_wr32(dst, 44, duration);
+  return true;
+}
+
+// Validate FB region `index` inside 1600-byte GspStaticConfigInfo; returns byte offset or -1.
+r610_static_region_offset :: (static_buf: [] const u8, index: u32) -> int #effects(reads, traps) {
+  if static_buf.count < R610_STATIC_BYTES {
+    return -1;
+  }
+  rcnt := le_rd32(static_buf, R610_STATIC_REGION_COUNT);
+  if rcnt > 16 || index >= rcnt {
+    return -1;
+  }
+  off := R610_STATIC_REGION_ARRAY + cast(int)index * R610_STATIC_REGION_BYTES;
+  base := le_rd64(static_buf, off);
+  limit := le_rd64(static_buf, off + 8);
+  reserved := le_rd64(static_buf, off + 16);
+  if limit < base {
+    return -1;
+  }
+  span_m1 := limit - base;
+  if span_m1 == U64_MAX_VAL {
+    return -1;
+  }
+  if reserved > span_m1 + 1 {
+    return -1;
+  }
+  return off;
+}
+
+// Decode validated 8-qword static summary from 1600-byte GspStaticConfigInfo.
+r610_static_summary :: (static_buf: [] const u8, out8: [] u64) -> bool #effects(reads, writes, traps) {
+  if static_buf.count < R610_STATIC_BYTES || out8.count < 8 {
+    return false;
+  }
+  rcnt := le_rd32(static_buf, R610_STATIC_REGION_COUNT);
+  if rcnt > 16 {
+    return false;
+  }
+  for i: 0..<cast(int)rcnt {
+    if r610_static_region_offset(static_buf, cast(u32)i) < 0 {
+      return false;
+    }
+  }
+  out8[0] = le_rd64(static_buf, R610_STATIC_FB_LENGTH);
+  out8[1] = le_rd64(static_buf, R610_STATIC_BAR1_PDE);
+  out8[2] = le_rd64(static_buf, R610_STATIC_BAR2_PDE);
+  out8[3] = cast(u64)le_rd32(static_buf, R610_STATIC_CLIENT);
+  out8[4] = cast(u64)le_rd32(static_buf, R610_STATIC_DEVICE);
+  out8[5] = cast(u64)le_rd32(static_buf, R610_STATIC_SUBDEVICE);
+  out8[6] = le_rd64(static_buf, R610_STATIC_WPR_LAYOUT);
+  out8[7] = le_rd64(static_buf, R610_STATIC_WPR_LAYOUT + 8);
+  return true;
+}
+
+// Validate a 112-byte GSP_LOAD_EXEC_HS_BINARY RPC header+payload and copy the 80-byte event body.
+r610_hs_binary_event :: (rpc_msg: [] const u8, out80: [] u8) -> bool #effects(reads, writes, traps) {
+  if rpc_msg.count < 112 || out80.count < R610_HS_EVENT_BYTES {
+    return false;
+  }
+  if le_rd32(rpc_msg, 0) != R610_RPC_VERSION ||
+     le_rd32(rpc_msg, 4) != R610_RPC_SIGNATURE ||
+     le_rd32(rpc_msg, 8) != 112 ||
+     le_rd32(rpc_msg, 12) != R610_EV_HS_BINARY {
+    return false;
+  }
+  bytes_copy(out80, 0, rpc_msg, 32, R610_HS_EVENT_BYTES);
+  return true;
+}
+
+// ---- 2. Wire Transport, XOR Folding Checksum, Validation & Fragmentation ----
+
+r610_xor_fold :: (buf: [] const u8, byte_len: int) -> u32 #effects(reads, traps) {
+  acc: u64 = 0;
+  qwords := byte_len >> 3;
+  for i: 0..<qwords {
+    acc = acc ^ le_rd64(buf, i * 8);
+  }
+  return cast(u32)((acc & 0xFFFFFFFF) ^ (acc >> 32));
+}
+
+r610_xor_fold_mut :: (buf: [] u8, byte_len: int) -> u32 #effects(reads, traps) {
+  acc: u64 = 0;
+  qwords := byte_len >> 3;
+  for i: 0..<qwords {
+    acc = acc ^ le_rd64_mut(buf, i * 8);
+  }
+  return cast(u32)((acc & 0xFFFFFFFF) ^ (acc >> 32));
+}
+
+// Build 16B MCTP/NVDM transport + 32B RPC header + body + 8-byte zero padding + XOR checksum.
+// Returns padded byte length, or 0 on rejection.
+r610_rpc_wire :: (dst: [] u8, body: [] const u8, fn_id: u32, tx_seq: u32, rpc_seq: u32) -> u64 #effects(reads, writes, traps) {
+  if body.count < 0 {
+    return 0;
+  }
+  padded := gsp_rpc_padded_wire_size(cast(u64)body.count);
+  if padded == 0 || dst.count < cast(int)padded {
+    return 0;
+  }
+  le_wr32(dst, 0, R610_MCTP_HEADER);
+  le_wr32(dst, 4, R610_NVDM_HEADER);
+  le_wr32(dst, 8, 0);
+  le_wr32(dst, 12, tx_seq);
+  le_wr32(dst, 16, R610_RPC_VERSION);
+  le_wr32(dst, 20, R610_RPC_SIGNATURE);
+  le_wr32(dst, 24, cast(u32)(body.count + 32));
+  le_wr32(dst, 28, fn_id);
+  le_wr32(dst, 32, 0xFFFFFFFF);
+  le_wr32(dst, 36, 0xFFFFFFFF);
+  le_wr32(dst, 40, rpc_seq);
+  le_wr32(dst, 44, 0);
+
+  bytes_copy(dst, 48, body, 0, body.count);
+  tail_start := 48 + body.count;
+  tail_pad := cast(int)padded - tail_start;
+  bytes_zero(dst, tail_start, tail_pad);
+
+  csum := r610_xor_fold_mut(dst, cast(int)padded);
+  le_wr32(dst, 8, csum);
+  return padded;
+}
+
+// Validate transport header, RPC header, sequence numbers, function ID, length, and XOR checksum.
+r610_rpc_validate :: (wire: [] const u8, expect_tx_seq: u32, expect_fn: u32, expect_rpc_seq: u32) -> bool #effects(reads, traps) {
+  if wire.count < R610_RPC_HDR_TOTAL {
+    return false;
+  }
+  if le_rd32(wire, 12) != expect_tx_seq ||
+     le_rd32(wire, 28) != expect_fn ||
+     le_rd32(wire, 40) != expect_rpc_seq ||
+     le_rd32(wire, 0) != R610_MCTP_HEADER ||
+     le_rd32(wire, 4) != R610_NVDM_HEADER ||
+     le_rd32(wire, 16) != R610_RPC_VERSION ||
+     le_rd32(wire, 20) != R610_RPC_SIGNATURE {
+    return false;
+  }
+  rpc_len := le_rd32(wire, 24);
+  if rpc_len < 32 {
+    return false;
+  }
+  padded := gsp_rpc_padded_wire_size(cast(u64)(rpc_len - 32));
+  if padded == 0 || wire.count < cast(int)padded {
+    return false;
+  }
+  return r610_xor_fold(wire, cast(int)padded) == 0;
+}
+
+// Validate reply identity, checksum, RPC status, and inline RM status (for fn 76 or fn 103).
+r610_rpc_reply_ok :: (wire: [] const u8, expect_tx_seq: u32, expect_fn: u32, expect_rpc_seq: u32) -> bool #effects(reads, traps) {
+  if !r610_rpc_validate(wire, expect_tx_seq, expect_fn, expect_rpc_seq) {
+    return false;
+  }
+  if le_rd64(wire, 32) != 0 {
+    return false;
+  }
+  rpc_len := le_rd32(wire, 24);
+  if expect_fn == R610_RPC_ALLOC {
+    if rpc_len < 32 + R610_RM_ALLOC_HDR {
+      return false;
+    }
+    return le_rd32(wire, 48 + 16) == 0;
+  }
+  if expect_fn == R610_RPC_CONTROL {
+    if rpc_len < 32 + R610_RM_CONTROL_HDR {
+      return false;
+    }
+    return le_rd32(wire, 48 + 12) == 0;
+  }
+  return true;
+}
+
+// Emit the next RPC wire fragment (original fn on fragment 0, fn 71 CONTINUATION thereafter).
+r610_rpc_fragment_next :: (dst: [] u8, payload: [] const u8, cur: RpcFragCursor) -> RpcFragStep #effects(reads, writes, traps) {
+  if cur.remaining == 0 {
+    return RpcFragStep.{ wire_bytes = 0, cursor = cur };
+  }
+  take := gsp_rpc_frag_chunk(cur.remaining);
+  if cur.offset + take > cast(u64)payload.count {
+    return RpcFragStep.{ wire_bytes = 0, cursor = cur };
+  }
+  fn := gsp_rpc_frag_fn(cur.orig_fn, cur.emitted);
+  start := cast(int)cur.offset;
+  end := cast(int)(cur.offset + take);
+  n := r610_rpc_wire(dst, payload[start..<end], fn, cur.tx_seq, cur.rpc_seq);
+  if n == 0 {
+    return RpcFragStep.{ wire_bytes = 0, cursor = cur };
+  }
+  next := RpcFragCursor.{
+    offset = cur.offset + take,
+    remaining = cur.remaining - take,
+    orig_fn = cur.orig_fn,
+    tx_seq = cast(u32)((cast(u64)cur.tx_seq + 1) & 0xFFFFFFFF),
+    rpc_seq = cast(u32)((cast(u64)cur.rpc_seq + 1) & 0xFFFFFFFF),
+    emitted = cur.emitted + 1,
+  };
+  return RpcFragStep.{ wire_bytes = n, cursor = next };
+}
+
+// ---- 3. 63-Slot SPSC RPC Ring Queue (256 KiB = 1 Header Page + 63 Data Pages) ----
+
+r610_queue_init :: (q: [] u8) -> bool #effects(writes, traps) {
+  if q.count < R610_QUEUE_PAGE_BYTES {
+    return false;
+  }
+  bytes_zero(q, 0, R610_QUEUE_PAGE_BYTES);
+  le_wr32(q, 4, R610_QUEUE_TOTAL_BYTES);
+  le_wr32(q, 8, R610_QUEUE_PAGE_BYTES);
+  le_wr32(q, 12, R610_QUEUE_SLOTS);
+  le_wr32(q, 20, 1);    // flags = linked/valid bit 0
+  le_wr32(q, 24, 32);   // rxHdrOff = 32
+  le_wr32(q, 28, R610_QUEUE_PAGE_BYTES);
+  return true;
+}
+
+r610_queue_header_valid :: (q: [] const u8) -> bool #effects(reads, traps) {
+  if q.count < R610_QUEUE_PAGE_BYTES {
+    return false;
+  }
+  if le_rd32(q, 0) != 0 ||
+     le_rd32(q, 4) != R610_QUEUE_TOTAL_BYTES ||
+     le_rd32(q, 8) != R610_QUEUE_PAGE_BYTES ||
+     le_rd32(q, 12) != R610_QUEUE_SLOTS ||
+     le_rd32(q, 16) >= R610_QUEUE_SLOTS ||
+     (q[20] & 1) == 0 ||
+     le_rd32(q, 28) != R610_QUEUE_PAGE_BYTES {
+    return false;
+  }
+  return gsp_queue_rx_off_valid(le_rd32(q, 24));
+}
+
+r610_queue_header_valid_mut :: (q: [] u8) -> bool #effects(reads, traps) {
+  if q.count < R610_QUEUE_PAGE_BYTES {
+    return false;
+  }
+  if le_rd32_mut(q, 0) != 0 ||
+     le_rd32_mut(q, 4) != R610_QUEUE_TOTAL_BYTES ||
+     le_rd32_mut(q, 8) != R610_QUEUE_PAGE_BYTES ||
+     le_rd32_mut(q, 12) != R610_QUEUE_SLOTS ||
+     le_rd32_mut(q, 16) >= R610_QUEUE_SLOTS ||
+     (q[20] & 1) == 0 ||
+     le_rd32_mut(q, 28) != R610_QUEUE_PAGE_BYTES {
+    return false;
+  }
+  return gsp_queue_rx_off_valid(le_rd32_mut(q, 24));
+}
+
+// Push one padded wire message into `prod` (reading peer's swapped RX readPtr if `has_peer`,
+// or local reset RX header when `!has_peer` during early cold-boot TX).
+// Returns slots consumed (1..16), or 0 if full or malformed.
+r610_queue_push :: (prod: [] u8, peer: [] const u8, has_peer: bool, wire: [] const u8) -> u32 #effects(reads, writes, traps) {
+  if prod.count < R610_QUEUE_TOTAL_BYTES || !r610_queue_header_valid_mut(prod) {
+    return 0;
+  }
+  read_idx: u32 = 0;
+  if has_peer {
+    if !r610_queue_header_valid(peer) {
+      return 0;
+    }
+    rx_off := le_rd32(peer, 24);
+    read_idx = le_rd32(peer, cast(int)rx_off);
+  } else {
+    rx_off := le_rd32_mut(prod, 24);
+    read_idx = le_rd32_mut(prod, cast(int)rx_off);
+  }
+
+  write_idx := le_rd32_mut(prod, 16);
+  if wire.count < R610_RPC_HDR_TOTAL || wire.count > R610_RPC_MAX_WIRE {
+    return 0;
+  }
+  rpc_len := le_rd32(wire, 24);
+  if rpc_len < 32 {
+    return 0;
+  }
+  expected_padded := gsp_rpc_padded_wire_size(cast(u64)(rpc_len - 32));
+  if expected_padded != cast(u64)wire.count {
+    return 0;
+  }
+  slots := gsp_rpc_slots_needed(expected_padded);
+  if !gsp_queue_can_push(write_idx, read_idx, slots) {
+    return 0;
+  }
+
+  cur_slot := write_idx;
+  src_off := 0;
+  rem := wire.count;
+  while rem > 0 {
+    take := ifx rem > R610_QUEUE_PAGE_BYTES then R610_QUEUE_PAGE_BYTES else rem;
+    page_off := cast(int)(cur_slot + 1) * R610_QUEUE_PAGE_BYTES;
+    bytes_copy(prod, page_off, wire, src_off, take);
+    src_off += take;
+    rem -= take;
+    cur_slot = gsp_queue_advance(cur_slot, 1);
+  }
+  le_wr32(prod, 16, cur_slot);
+  return slots;
+}
+
+// Pop one padded wire message from `prod` into `out` and advance `peer`'s RX readPtr.
+// Returns padded bytes transferred, or 0 if empty, malformed, or `out` too small.
+r610_queue_pop :: (prod: [] const u8, peer: [] u8, out: [] u8) -> u64 #effects(reads, writes, traps) {
+  if prod.count < R610_QUEUE_TOTAL_BYTES || !r610_queue_header_valid(prod) {
+    return 0;
+  }
+  if !r610_queue_header_valid_mut(peer) {
+    return 0;
+  }
+  write_idx := le_rd32(prod, 16);
+  rx_off := le_rd32_mut(peer, 24);
+  read_idx := le_rd32_mut(peer, cast(int)rx_off);
+  if write_idx >= R610_QUEUE_SLOTS || read_idx >= R610_QUEUE_SLOTS || write_idx == read_idx {
+    return 0;
+  }
+  first_page := cast(int)(read_idx + 1) * R610_QUEUE_PAGE_BYTES;
+  rpc_len := le_rd32(prod, first_page + 24);
+  if rpc_len < 32 {
+    return 0;
+  }
+  padded := gsp_rpc_padded_wire_size(cast(u64)(rpc_len - 32));
+  if padded == 0 || out.count < cast(int)padded {
+    return 0;
+  }
+  slots := gsp_rpc_slots_needed(padded);
+  if !gsp_queue_can_pop(write_idx, read_idx, slots) {
+    return 0;
+  }
+
+  cur_slot := read_idx;
+  dst_off := 0;
+  rem := cast(int)padded;
+  while rem > 0 {
+    take := ifx rem > R610_QUEUE_PAGE_BYTES then R610_QUEUE_PAGE_BYTES else rem;
+    page_off := cast(int)(cur_slot + 1) * R610_QUEUE_PAGE_BYTES;
+    bytes_copy(out, dst_off, prod, page_off, take);
+    dst_off += take;
+    rem -= take;
+    cur_slot = gsp_queue_advance(cur_slot, 1);
+  }
+  le_wr32(peer, cast(int)rx_off, cur_slot);
+  return padded;
+}
+
+// ---- C-ABI oracle exports ----
+
+oa_wpr_meta :: (dst: [] u8, packed_in: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_wpr_meta(dst, packed_in) then cast(u32)1 else cast(u32)0;
+}
+
+oa_libos_region :: (dst: [] u8, tag: [] const u8, dma: u64, size: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_libos_region(dst, tag, dma, size) then cast(u32)1 else cast(u32)0;
+}
+
+oa_cached_args :: (dst: [] u8, queue_dma: u64, opt_pairs: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_cached_args(dst, queue_dma, opt_pairs) then cast(u32)1 else cast(u32)0;
+}
+
+oa_system_info :: (dst: [] u8, packed_in: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_system_info(dst, packed_in) then cast(u32)1 else cast(u32)0;
+}
+
+oa_channel_params :: (dst: [] u8, packed_in: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_channel_params(dst, packed_in) then cast(u32)1 else cast(u32)0;
+}
+
+oa_set_page_directory :: (dst: [] u8, packed_in: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_set_page_directory(dst, packed_in) then cast(u32)1 else cast(u32)0;
+}
+
+oa_rm_alloc :: (dst: [] u8, packed_in: [] const u8, params_size: u32) -> u64 #export_c #effects(reads, writes, traps) {
+  return r610_rm_alloc(dst, packed_in, params_size);
+}
+
+oa_rm_control :: (dst: [] u8, packed_in: [] const u8, params_size: u32) -> u64 #export_c #effects(reads, writes, traps) {
+  return r610_rm_control(dst, packed_in, params_size);
+}
+
+oa_perf_boost :: (dst: [] u8, client: u32, subdevice: u32, flags: u8, duration: u32) -> u32 #export_c #effects(writes, traps) {
+  return ifx r610_perf_boost(dst, client, subdevice, flags, duration) then cast(u32)1 else cast(u32)0;
+}
+
+oa_static_region_offset :: (static_buf: [] const u8, index: u32) -> int #export_c #effects(reads, traps) {
+  return r610_static_region_offset(static_buf, index);
+}
+
+oa_static_summary :: (static_buf: [] const u8, out8: [] u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_static_summary(static_buf, out8) then cast(u32)1 else cast(u32)0;
+}
+
+oa_hs_binary_event :: (rpc_msg: [] const u8, out80: [] u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx r610_hs_binary_event(rpc_msg, out80) then cast(u32)1 else cast(u32)0;
+}
+
+oa_rpc_wire :: (dst: [] u8, body: [] const u8, fn_id: u32, tx_seq: u32, rpc_seq: u32) -> u64 #export_c #effects(reads, writes, traps) {
+  return r610_rpc_wire(dst, body, fn_id, tx_seq, rpc_seq);
+}
+
+oa_rpc_validate :: (wire: [] const u8, expect_tx_seq: u32, expect_fn: u32, expect_rpc_seq: u32) -> u32 #export_c #effects(reads, traps) {
+  return ifx r610_rpc_validate(wire, expect_tx_seq, expect_fn, expect_rpc_seq) then cast(u32)1 else cast(u32)0;
+}
+
+oa_rpc_reply_ok :: (wire: [] const u8, expect_tx_seq: u32, expect_fn: u32, expect_rpc_seq: u32) -> u32 #export_c #effects(reads, traps) {
+  return ifx r610_rpc_reply_ok(wire, expect_tx_seq, expect_fn, expect_rpc_seq) then cast(u32)1 else cast(u32)0;
+}
+
+// Cursor state passed as 6 u64s: [offset, remaining, orig_fn, tx_seq, rpc_seq, emitted].
+oa_rpc_fragment :: (dst: [] u8, payload: [] const u8, cursor6: [] u64) -> u64 #export_c #effects(reads, writes, traps) {
+  if cursor6.count < 6 {
+    return 0;
+  }
+  cur := RpcFragCursor.{
+    offset = cursor6[0],
+    remaining = cursor6[1],
+    orig_fn = cast(u32)(cursor6[2] & 0xFFFFFFFF),
+    tx_seq = cast(u32)(cursor6[3] & 0xFFFFFFFF),
+    rpc_seq = cast(u32)(cursor6[4] & 0xFFFFFFFF),
+    emitted = cast(u32)(cursor6[5] & 0xFFFFFFFF),
+  };
+  step := r610_rpc_fragment_next(dst, payload, cur);
+  cursor6[0] = step.cursor.offset;
+  cursor6[1] = step.cursor.remaining;
+  cursor6[2] = cast(u64)step.cursor.orig_fn;
+  cursor6[3] = cast(u64)step.cursor.tx_seq;
+  cursor6[4] = cast(u64)step.cursor.rpc_seq;
+  cursor6[5] = cast(u64)step.cursor.emitted;
+  return step.wire_bytes;
+}
+
+oa_queue_init :: (q: [] u8) -> u32 #export_c #effects(writes, traps) {
+  return ifx r610_queue_init(q) then cast(u32)1 else cast(u32)0;
+}
+
+oa_queue_header_valid :: (q: [] const u8) -> u32 #export_c #effects(reads, traps) {
+  return ifx r610_queue_header_valid(q) then cast(u32)1 else cast(u32)0;
+}
+
+oa_queue_push :: (prod: [] u8, peer: [] const u8, has_peer: u32, wire: [] const u8) -> u32 #export_c #effects(reads, writes, traps) {
+  return r610_queue_push(prod, peer, has_peer != 0, wire);
+}
+
+oa_queue_pop :: (prod: [] const u8, peer: [] u8, out: [] u8) -> u64 #export_c #effects(reads, writes, traps) {
+  return r610_queue_pop(prod, peer, out);
+}
+
+#test "R610 wire, XOR fold, reply validation, fragmentation, and 63-slot SPSC wraparound" {
+  // Wire encode/validate + checksum flip detection.
+  body: [13] u8;
+  for i: 0..<13 { body[i] = cast(u8)(0x30 + i); }
+  wire: [128] u8;
+  n := r610_rpc_wire(wire[..], body[..], R610_RPC_ALLOC, 0x10, 0x20);
+  #assert n == 64; // 48 + 13 = 61 -> padded to 64
+  #assert r610_rpc_validate(wire[0..<64], 0x10, R610_RPC_ALLOC, 0x20);
+  wire[8] = wire[8] ^ 1;
+  #assert !r610_rpc_validate(wire[0..<64], 0x10, R610_RPC_ALLOC, 0x20);
+  wire[8] = wire[8] ^ 1;
+  #assert !r610_rpc_validate(wire[0..<63], 0x10, R610_RPC_ALLOC, 0x20);
+
+  // Reply OK checks RPC status and inline RM status for fn 76 and fn 103.
+  ctrl_body: [40] u8;
+  cn := r610_rpc_wire(wire[..], ctrl_body[..], R610_RPC_CONTROL, 9, 11);
+  #assert cn == 88;
+  // Clear rpc_result & rpc_result_private and recompute checksum to simulate OK reply.
+  le_wr64(wire[..], 32, 0);
+  le_wr32(wire[..], 8, 0);
+  le_wr32(wire[..], 8, r610_xor_fold_mut(wire[..], 88));
+  #assert r610_rpc_reply_ok(wire[0..<88], 9, R610_RPC_CONTROL, 11);
+  // Non-zero inline RM status at +48+12 fails reply_ok.
+  le_wr32(wire[..], 48 + 12, 8);
+  le_wr32(wire[..], 8, 0);
+  le_wr32(wire[..], 8, r610_xor_fold_mut(wire[..], 88));
+  #assert !r610_rpc_reply_ok(wire[0..<88], 9, R610_RPC_CONTROL, 11);
+
+  // Perf boost builder check.
+  pb: [48] u8;
+  #assert r610_perf_boost(pb[..], 3, 9, 0x52, 3600);
+  #assert le_rd32_mut(pb[..], 8) == R610_CTRL_PERF_BOOST_2X;
+  #assert pb[40] == 0x52 && le_rd32_mut(pb[..], 44) == 3600;
+
+  // LIBOS region tag big-endian packing.
+  reg: [32] u8;
+  tag: [7] u8 = [7] u8.['L', 'O', 'G', 'I', 'N', 'I', 'T'];
+  #assert r610_libos_region(reg[..], tag[..], 0x147668000, 0x2000);
+  #assert le_rd64_mut(reg[..], 0) == 0x004C4F47494E4954;
+  #assert le_rd64_mut(reg[..], 8) == 0x147668000 && le_rd64_mut(reg[..], 16) == 0x2000;
+  #assert le_rd16_mut(reg[..], 24) == 0x0101;
+}

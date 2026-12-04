@@ -1,0 +1,355 @@
+// OpenAgents OS: Freestanding 48-bit 5-level Ampere/Ada GMMU v2 page-table builder & walker.
+// Supports 4 KiB (shift 12) and 2 MiB (shift 21) leaves, FB (ap=0) and coherent sysmem (ap=2),
+// table apertures 1 (FB) and 2 (coherent sysmem), pointer policies 0 (raw NO_ATS) and 1 (UVM volatile),
+// transactional capacity preflight, and large/small dual-PDE conflict rejection.
+// All admission checks delegate to `#authority` `core/policy/gsp-boot-policy.coax`.
+#load "../../../core/policy/gsp-boot-policy.coax";
+#load "le_io.coax";
+
+GMMU_PAGE_BYTES :: 4096;
+GMMU_PTE_KIND_GENERIC :: cast(u64)6 << 56;
+GMMU_PDE_VOLATILE :: cast(u64)8;
+GMMU_PDE_NO_ATS :: cast(u64)32;
+GMMU_PTE_PA_MASK :: 0x003FFFFFFFFFFF00;
+
+// Contiguous page-table arena metadata (CPU backing slice passed separately — zero raw pointers!).
+GmmuCtx :: struct {
+  ok: bool;
+  dma_base: u64;
+  page_cap: u64;
+  used_pages: u64;
+  table_ap: u64;
+  policy: u64;
+}
+
+GmmuMapResult :: struct {
+  ok: bool;
+  ctx: GmmuCtx;
+}
+
+GmmuWalkResult :: struct {
+  ok: bool;
+  pa: u64;
+  aperture: u64;
+  leaf_bytes: u64;
+}
+
+GmmuChildDecode :: struct {
+  ok: bool;
+  page_off: int;
+}
+
+// Initialize a GMMU v2 page-table arena. Page 0 is PD3 (zeroed).
+gmmu_init :: (tables: [] u8, dma_base: u64, page_cap: u64, table_ap: u64, policy: u64) -> GmmuCtx #effects(writes, traps) {
+  fail: GmmuCtx;
+  if !gsp_admit_gmmu_arena(dma_base, page_cap, table_ap, policy) {
+    return fail;
+  }
+  if tables.count < cast(int)(page_cap << 12) {
+    return fail;
+  }
+  bytes_zero(tables, 0, GMMU_PAGE_BYTES);
+  return GmmuCtx.{
+    ok = true,
+    dma_base = dma_base,
+    page_cap = page_cap,
+    used_pages = 1,
+    table_ap = table_ap,
+    policy = policy,
+  };
+}
+
+// Decode and bounds-check a non-leaf PDE against the arena.
+gmmu_decode_child :: (ctx: GmmuCtx, entry: u64) -> GmmuChildDecode #effects(traps) {
+  fail: GmmuChildDecode;
+  if (entry & 1) != 0 {
+    return fail;
+  }
+  if ((entry >> 1) & 3) != ctx.table_ap {
+    return fail;
+  }
+  child_dma := (entry >> 8) << 12;
+  if child_dma < ctx.dma_base {
+    return fail;
+  }
+  rel := child_dma - ctx.dma_base;
+  if (rel >> 12) >= ctx.used_pages {
+    return fail;
+  }
+  return GmmuChildDecode.{ ok = true, page_off = cast(int)rel };
+}
+
+gmmu_encode_leaf :: (pa: u64, aperture: u32, is_volatile: u32) -> u64 #effects(traps) {
+  return cast(u64)1 |
+         (cast(u64)aperture << 1) |
+         (cast(u64)is_volatile << 3) |
+         (pa >> 4) |
+         GMMU_PTE_KIND_GENERIC;
+}
+
+gmmu_encode_pde :: (child_dma: u64, table_ap: u64, policy: u64, is_pd0_small: bool) -> u64 #effects(traps) {
+  base := (child_dma >> 4) | (table_ap << 1);
+  if policy == GMMU_POLICY_UVM_VOL {
+    return base | GMMU_PDE_VOLATILE;
+  }
+  if is_pd0_small {
+    return base;
+  }
+  return base | GMMU_PDE_NO_ATS;
+}
+
+// Map one 4 KiB (`leaf_shift = 12`) or 2 MiB (`leaf_shift = 21`) leaf into the 48-bit 5-level tree.
+// Transactional: preflights page capacity for all missing descendant tables before writing any PDE.
+// Rejects duplicate mappings, out-of-range VA/PA, invalid aperture/policy, and large/small conflicts.
+gmmu_map :: (
+  ctx_in: GmmuCtx,
+  tables: [] u8,
+  va: u64,
+  pa: u64,
+  leaf_shift: u32,
+  aperture: u32,
+  is_volatile: u32
+) -> GmmuMapResult #effects(reads, writes, traps) {
+  fail := GmmuMapResult.{ ok = false, ctx = ctx_in };
+  if !ctx_in.ok || tables.count < cast(int)(ctx_in.page_cap << 12) {
+    return fail;
+  }
+  if !gsp_admit_gmmu_map(va, pa, leaf_shift, aperture, is_volatile) {
+    return fail;
+  }
+
+  leaf := gmmu_encode_leaf(pa, aperture, is_volatile);
+  ctx := ctx_in;
+  cur_page := 0;
+
+  // Walk / allocate PD3 (shift 47), PD2 (shift 38), PD1 (shift 29), and PD0 dual-PDE (shift 21).
+  shifts: [4] u32 = [4] u32.[47, 38, 29, 21];
+  for lvl: 0..<4 {
+    sh := shifts[lvl];
+    is_dual := (sh == 21);
+    entry_off := 0;
+
+    if is_dual {
+      idx := cast(int)((va >> 21) & 255);
+      dual_off := cur_page + idx * 16;
+      pd0_lo := le_rd64_mut(tables, dual_off);
+      pd0_hi := le_rd64_mut(tables, dual_off + 8);
+      if !gsp_admit_gmmu_no_conflict(pd0_lo, pd0_hi, leaf_shift) {
+        return fail;
+      }
+      if leaf_shift == GMMU_SHIFT_2M {
+        le_wr64(tables, dual_off, leaf);
+        return GmmuMapResult.{ ok = true, ctx = ctx };
+      }
+      entry_off = dual_off + 8;
+    } else {
+      idx := cast(int)((va >> cast(u64)sh) & 511);
+      entry_off = cur_page + idx * 8;
+    }
+
+    existing := le_rd64_mut(tables, entry_off);
+    if existing != 0 {
+      dec := gmmu_decode_child(ctx, existing);
+      if !dec.ok {
+        return fail;
+      }
+      cur_page = dec.page_off;
+    } else {
+      // Preflight capacity for the entire remaining suffix before mutating any entry!
+      need := cast(u64)(4 - lvl);
+      if leaf_shift == GMMU_SHIFT_2M {
+        need -= 1;
+      }
+      if ctx.used_pages + need > ctx.page_cap {
+        return fail;
+      }
+      new_page_idx := ctx.used_pages;
+      ctx.used_pages += 1;
+      new_page_off := cast(int)(new_page_idx << 12);
+      new_dma := ctx.dma_base + (new_page_idx << 12);
+      bytes_zero(tables, new_page_off, GMMU_PAGE_BYTES);
+
+      pde := gmmu_encode_pde(new_dma, ctx.table_ap, ctx.policy, is_dual);
+      if is_dual && ctx.policy == GMMU_POLICY_NO_ATS {
+        lo := le_rd64_mut(tables, entry_off - 8);
+        le_wr64(tables, entry_off - 8, lo | GMMU_PDE_NO_ATS);
+      }
+      le_wr64(tables, entry_off, pde);
+      cur_page = new_page_off;
+    }
+  }
+
+  // Install 4 KiB leaf PTE in PT page; reject if already occupied.
+  pt_idx := cast(int)((va >> 12) & 511);
+  pte_off := cur_page + pt_idx * 8;
+  if le_rd64_mut(tables, pte_off) != 0 {
+    return fail;
+  }
+  le_wr64(tables, pte_off, leaf);
+  return GmmuMapResult.{ ok = true, ctx = ctx };
+}
+
+// Software-walk a 48-bit VA through PD3 -> PD2 -> PD1 -> PD0 (2M or 4K PT).
+gmmu_walk :: (ctx: GmmuCtx, tables: [] const u8, va: u64) -> GmmuWalkResult #effects(reads, traps) {
+  fail: GmmuWalkResult;
+  if !ctx.ok || (va >> GMMU_VA_BITS) != 0 || tables.count < cast(int)(ctx.page_cap << 12) {
+    return fail;
+  }
+  cur_page := 0;
+  dir_shifts: [3] u32 = [3] u32.[47, 38, 29];
+  for lvl: 0..<3 {
+    idx := cast(int)((va >> cast(u64)dir_shifts[lvl]) & 511);
+    pde := le_rd64(tables, cur_page + idx * 8);
+    dec := gmmu_decode_child(ctx, pde);
+    if !dec.ok {
+      return fail;
+    }
+    cur_page = dec.page_off;
+  }
+
+  dual_idx := cast(int)((va >> 21) & 255);
+  dual_off := cur_page + dual_idx * 16;
+  leaf := le_rd64(tables, dual_off);
+  leaf_shift: u64 = 21;
+
+  if (leaf & 1) == 0 {
+    small_pde := le_rd64(tables, dual_off + 8);
+    dec := gmmu_decode_child(ctx, small_pde);
+    if !dec.ok {
+      return fail;
+    }
+    pt_idx := cast(int)((va >> 12) & 511);
+    leaf = le_rd64(tables, dec.page_off + pt_idx * 8);
+    leaf_shift = 12;
+    if (leaf & 1) == 0 {
+      return fail;
+    }
+  }
+
+  aperture := (leaf >> 1) & 3;
+  pa_base := (leaf & GMMU_PTE_PA_MASK) << 4;
+  leaf_bytes := cast(u64)1 << leaf_shift;
+  pa := pa_base | (va & (leaf_bytes - 1));
+  return GmmuWalkResult.{
+    ok = true,
+    pa = pa,
+    aperture = aperture,
+    leaf_bytes = leaf_bytes,
+  };
+}
+
+// ---- C-ABI oracle exports ----
+// ctx5 layout: [dma_base, page_cap, used_pages, table_ap, policy]
+
+oa_gmmu_init :: (ctx5: [] u64, tables: [] u8) -> u32 #export_c #effects(reads, writes, traps) {
+  if ctx5.count < 5 {
+    return 0;
+  }
+  c := gmmu_init(tables, ctx5[0], ctx5[1], ctx5[3], ctx5[4]);
+  if !c.ok {
+    return 0;
+  }
+  ctx5[2] = c.used_pages;
+  return 1;
+}
+
+oa_gmmu_map :: (
+  ctx5: [] u64,
+  tables: [] u8,
+  va: u64,
+  pa: u64,
+  leaf_shift: u32,
+  aperture: u32,
+  is_volatile: u32
+) -> u32 #export_c #effects(reads, writes, traps) {
+  if ctx5.count < 5 {
+    return 0;
+  }
+  c := GmmuCtx.{
+    ok = true,
+    dma_base = ctx5[0],
+    page_cap = ctx5[1],
+    used_pages = ctx5[2],
+    table_ap = ctx5[3],
+    policy = ctx5[4],
+  };
+  r := gmmu_map(c, tables, va, pa, leaf_shift, aperture, is_volatile);
+  if !r.ok {
+    return 0;
+  }
+  ctx5[2] = r.ctx.used_pages;
+  return 1;
+}
+
+oa_gmmu_walk :: (ctx5: [] const u64, tables: [] const u8, va: u64, out3: [] u64) -> u32 #export_c #effects(reads, writes, traps) {
+  if ctx5.count < 5 || out3.count < 3 {
+    return 0;
+  }
+  c := GmmuCtx.{
+    ok = true,
+    dma_base = ctx5[0],
+    page_cap = ctx5[1],
+    used_pages = ctx5[2],
+    table_ap = ctx5[3],
+    policy = ctx5[4],
+  };
+  w := gmmu_walk(c, tables, va);
+  if !w.ok {
+    return 0;
+  }
+  out3[0] = w.pa;
+  out3[1] = w.aperture;
+  out3[2] = w.leaf_bytes;
+  return 1;
+}
+
+#test "GMMU v2 maps and walks 4 KiB and 2 MiB leaves across both policies and rejects conflicts" {
+  tables: [65536] u8; // 16 pages
+  dma: u64 = 0x123400000;
+  va_base: u64 = 0x89ABCD000000;
+
+  for table_ap_i: 1..<3 {
+    for policy_i: 0..<2 {
+      ctx := gmmu_init(tables[..], dma, 16, cast(u64)table_ap_i, cast(u64)policy_i);
+      #assert ctx.ok && ctx.used_pages == 1;
+
+      // Map 4K FB vol=1, 4K Sysmem vol=0, 2M FB vol=0, 2M Sysmem vol=1.
+      r0 := gmmu_map(ctx, tables[..], va_base, 0x112345000, 12, 0, 1);
+      #assert r0.ok;
+      ctx = r0.ctx;
+      r1 := gmmu_map(ctx, tables[..], va_base + 4096, 0x1689ABCDEF000, 12, 2, 0);
+      #assert r1.ok;
+      ctx = r1.ctx;
+      r2 := gmmu_map(ctx, tables[..], va_base + (2 << 21), 0x8600000, 21, 0, 0);
+      #assert r2.ok;
+      ctx = r2.ctx;
+      r3 := gmmu_map(ctx, tables[..], va_base + (3 << 21), 0x12340000000, 21, 2, 1);
+      #assert r3.ok;
+      ctx = r3.ctx;
+
+      // Walk with sub-page offsets.
+      w0 := gmmu_walk(ctx, tables[..], va_base + 0xABC);
+      #assert w0.ok && w0.pa == 0x112345ABC && w0.aperture == 0 && w0.leaf_bytes == 4096;
+      w1 := gmmu_walk(ctx, tables[..], va_base + 4096 + 0xFFF);
+      #assert w1.ok && w1.pa == 0x1689ABCDEFFFF && w1.aperture == 2 && w1.leaf_bytes == 4096;
+      w2 := gmmu_walk(ctx, tables[..], va_base + (2 << 21) + 0x12345);
+      #assert w2.ok && w2.pa == 0x8612345 && w2.aperture == 0 && w2.leaf_bytes == 0x200000;
+      w3 := gmmu_walk(ctx, tables[..], va_base + (3 << 21) + 0x1FFFFF);
+      #assert w3.ok && w3.pa == 0x123401FFFFF && w3.aperture == 2 && w3.leaf_bytes == 0x200000;
+
+      // Reject 2M over existing 4K, 4K over existing 2M, duplicate 4K, VA>=2^48, FB PA>=2^37, unmapped walk.
+      #assert !gmmu_map(ctx, tables[..], va_base, 0, 21, 0, 0).ok;
+      #assert !gmmu_map(ctx, tables[..], va_base + (2 << 21), 0, 12, 0, 0).ok;
+      #assert !gmmu_map(ctx, tables[..], va_base, 0x2000, 12, 0, 0).ok;
+      #assert !gmmu_map(ctx, tables[..], cast(u64)1 << 48, 0, 12, 0, 0).ok;
+      #assert !gmmu_map(ctx, tables[..], 0, cast(u64)1 << 37, 12, 0, 0).ok;
+      #assert !gmmu_walk(ctx, tables[..], 0).ok;
+
+      // Transactional OOM: capacity == used_pages rejects new suffix without allocating.
+      full_ctx := ctx;
+      full_ctx.page_cap = full_ctx.used_pages;
+      r_oom := gmmu_map(full_ctx, tables[..], 0x3000, 0, 12, 2, 0);
+      #assert !r_oom.ok && r_oom.ctx.used_pages == ctx.used_pages;
+    }
+  }
+}

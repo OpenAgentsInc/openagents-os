@@ -1,0 +1,581 @@
+// OpenAgents OS: Freestanding NVIDIA VBIOS / PCIR / NPDE / BIT / Falcon v3 parser,
+// FWSEC-FRTS DMEM mapper v3 patcher, and WPR2 layout integration.
+// Pure safe Coax over slices; WPR2 admission math comes from `#authority` `gsp-boot-policy.coax`.
+#load "../../../core/policy/gsp-boot-policy.coax";
+#load "le_io.coax";
+
+VBIOS_SIG_PCI :: 0xAA55;
+VBIOS_SIG_NV_EXT :: 0x4E56;      // 'VN' little-endian
+VBIOS_SIG_PCIR :: 0x52494350;    // "PCIR"
+VBIOS_SIG_NPDS :: 0x5344504E;    // "NPDS"
+VBIOS_SIG_NPDE :: 0x4544504E;    // "NPDE"
+VBIOS_SIG_BIT_HDR :: 0xB8FF;     // FF B8
+VBIOS_SIG_BIT_STR :: 0x00544942; // "BIT\0"
+VBIOS_BIT_VER_100 :: 0x0100;
+VBIOS_BIT_TOKEN_FALCON_V2 :: 0x0270;
+VBIOS_FALCON_APP_FWSEC :: 5;
+VBIOS_DESC_VER_3 :: 3;
+VBIOS_RSA3K_SIG_BYTES :: 384;
+
+FWSEC_IFACE_ID_DMEM_MAPPER :: 4;
+FWSEC_DMEM_MAPPER_VER_3 :: 3;
+FWSEC_DMEM_MAPPER_MIN_SIZE :: 64;
+FWSEC_FRTS_CMD_SIZE :: 48;
+FWSEC_CMD_FRTS :: 0x15;
+FWSEC_READ_VBIOS_FLAGS :: 2;
+FWSEC_FRTS_SIZE_1M_IN_4K :: 0x100;
+FWSEC_FRTS_MEDIA_FB :: 2;
+
+VbiosFwsecInfo :: struct {
+  ok: bool;
+  bit_offset: u64;
+  desc_offset: u64;
+  image_offset: u64;
+  dmem_offset: u64;
+  iface_offset: u64;
+  dmem_size: u64;
+  image_size: u64;
+}
+
+// Parse a complete PCI ROM buffer starting at its 55 AA image.
+// Supports chained PCIR/NPDS images, NPDE v0x100/v0x101 subimages, extended-image bias,
+// checksummed BIT header, 6/8-byte Falcon tokens, and v3 Falcon descriptors.
+vbios_parse_fwsec :: (rom: [] const u8) -> VbiosFwsecInfo #effects(reads, traps) {
+  fail: VbiosFwsecInfo;
+  if rom.count <= 0 {
+    return fail;
+  }
+  total_len := cast(u64)rom.count;
+  if (total_len >> 32) != 0 {
+    return fail;
+  }
+
+  off: u64 = 0;
+  base_len: u64 = 0;
+  ext_off: u64 = 0;
+
+  // Walk chained PCI ROM images until the last-image indicator bit (0x80) is set.
+  for _img: 0..<64 {
+    if off + 26 > total_len {
+      return fail;
+    }
+    sig := le_rd16(rom, cast(int)off);
+    if sig != VBIOS_SIG_PCI {
+      if off == 0 || sig != VBIOS_SIG_NV_EXT {
+        return fail;
+      }
+    }
+    pcir_rel := cast(u64)le_rd16(rom, cast(int)(off + 24));
+    pcir := off + pcir_rel;
+    if pcir + 24 > total_len {
+      return fail;
+    }
+    pcir_sig := le_rd32(rom, cast(int)pcir);
+    if pcir_sig != VBIOS_SIG_PCIR && pcir_sig != VBIOS_SIG_NPDS {
+      return fail;
+    }
+    img_pages := cast(u64)le_rd16(rom, cast(int)(pcir + 16));
+    last_flag := rom[cast(int)(pcir + 21)];
+    pcir_len := cast(u64)le_rd16(rom, cast(int)(pcir + 10));
+    if pcir_len < 24 {
+      return fail;
+    }
+
+    // Optional 16-byte-aligned NPDE extension immediately following PCIR.
+    npde := (pcir + pcir_len + 15) & (U64_MAX_VAL - 15);
+    if npde + 12 <= total_len && le_rd32(rom, cast(int)npde) == VBIOS_SIG_NPDE {
+      nrev := le_rd16(rom, cast(int)(npde + 4));
+      if nrev != 0x100 && nrev != 0x101 {
+        return fail;
+      }
+      nlen := le_rd16(rom, cast(int)(npde + 6));
+      if nlen < 10 {
+        return fail;
+      }
+      ext_pages := cast(u64)le_rd16(rom, cast(int)(npde + 8));
+      if nlen >= 11 {
+        last_flag = rom[cast(int)(npde + 10)];
+      } else if ext_pages < img_pages {
+        last_flag = 0;
+      }
+      img_pages = ext_pages;
+    }
+
+    if img_pages == 0 {
+      return fail;
+    }
+    img_bytes := img_pages << 9;
+    next_off := off + img_bytes;
+    if next_off > total_len || pcir + 24 > next_off {
+      return fail;
+    }
+    code_type := rom[cast(int)(pcir + 20)];
+    if code_type == 0 && base_len == 0 {
+      base_len = img_bytes;
+    }
+    if code_type == 0xE0 && ext_off == 0 {
+      ext_off = off;
+    }
+    off = next_off;
+    if (last_flag & 0x80) != 0 {
+      break;
+    }
+    if _img == 63 {
+      return fail;
+    }
+  }
+
+  eff_len := off;
+  ext_bias: u64 = 0;
+  if base_len != 0 && ext_off != 0 {
+    if ext_off < base_len {
+      return fail;
+    }
+    ext_bias = ext_off - base_len;
+  }
+
+  // Locate checksummed BIT header (FF B8 "BIT\0" ver=0x0100).
+  found_bit := false;
+  bit_off: u64 = 0;
+  bit_hdr_sz: u64 = 0;
+  scan: u64 = 0;
+  while scan + 12 <= eff_len {
+    if le_rd16(rom, cast(int)scan) == VBIOS_SIG_BIT_HDR &&
+       le_rd32(rom, cast(int)(scan + 2)) == VBIOS_SIG_BIT_STR &&
+       le_rd16(rom, cast(int)(scan + 6)) == VBIOS_BIT_VER_100 {
+      hsz := cast(u64)rom[cast(int)(scan + 8)];
+      if hsz >= 12 {
+        if scan + hsz > eff_len {
+          return fail;
+        }
+        sum: u32 = 0;
+        for i: 0..<cast(int)hsz {
+          sum = (sum + cast(u32)rom[cast(int)scan + i]) & 0xFF;
+        }
+        if sum == 0 {
+          found_bit = true;
+          bit_off = scan;
+          bit_hdr_sz = hsz;
+          break;
+        }
+      }
+    }
+    scan += 1;
+  }
+  if !found_bit {
+    return fail;
+  }
+
+  tok_size := cast(u64)rom[cast(int)(bit_off + 9)];
+  if tok_size < 6 {
+    return fail;
+  }
+  tok_count := cast(u64)rom[cast(int)(bit_off + 10)];
+  tok_base := bit_off + bit_hdr_sz;
+  if tok_base + tok_size * tok_count > eff_len {
+    return fail;
+  }
+
+  // Walk BIT tokens for Falcon data (id 0x70, version 2) and row app_id == 5 (FWSEC).
+  found_desc := false;
+  desc_off: u64 = 0;
+  for ti: 0..<cast(int)tok_count {
+    tpos := tok_base + cast(u64)ti * tok_size;
+    if le_rd16(rom, cast(int)tpos) != VBIOS_BIT_TOKEN_FALCON_V2 {
+      continue;
+    }
+    if le_rd16(rom, cast(int)(tpos + 2)) < 4 {
+      continue;
+    }
+    data_ptr: u64 = 0;
+    if tok_size >= 8 {
+      data_ptr = cast(u64)le_rd32(rom, cast(int)(tpos + 4));
+    } else {
+      data_ptr = cast(u64)le_rd16(rom, cast(int)(tpos + 4));
+    }
+    if data_ptr + 4 > eff_len {
+      return fail;
+    }
+    tbl_off := cast(u64)le_rd32(rom, cast(int)data_ptr) + ext_bias;
+    if tbl_off + 6 > eff_len {
+      return fail;
+    }
+    if rom[cast(int)tbl_off] != 1 {
+      continue;
+    }
+    tbl_hdr := cast(u64)rom[cast(int)(tbl_off + 1)];
+    if tbl_hdr < 6 {
+      return fail;
+    }
+    row_sz := cast(u64)rom[cast(int)(tbl_off + 2)];
+    if row_sz < 6 {
+      return fail;
+    }
+    row_cnt := cast(u64)rom[cast(int)(tbl_off + 3)];
+    rows_base := tbl_off + tbl_hdr;
+    if rows_base + row_sz * row_cnt > eff_len {
+      return fail;
+    }
+    for ri: 0..<cast(int)row_cnt {
+      rpos := rows_base + cast(u64)ri * row_sz;
+      if (rom[cast(int)rpos] & 0x7F) == VBIOS_FALCON_APP_FWSEC {
+        desc_off = cast(u64)le_rd32(rom, cast(int)(rpos + 2)) + ext_bias;
+        found_desc = true;
+        break;
+      }
+    }
+    if found_desc {
+      break;
+    }
+  }
+  if !found_desc {
+    return fail;
+  }
+
+  // Validate v3 Falcon descriptor (44 B header + sig_count * 384 B RSA-3K signatures).
+  if desc_off + 44 > eff_len {
+    return fail;
+  }
+  dflags := rom[cast(int)desc_off];
+  if (dflags & 1) == 0 || (dflags & 4) != 0 {
+    return fail;
+  }
+  if rom[cast(int)(desc_off + 1)] != VBIOS_DESC_VER_3 {
+    return fail;
+  }
+  desc_sz := cast(u64)le_rd16(rom, cast(int)(desc_off + 2));
+  sig_cnt := cast(u64)rom[cast(int)(desc_off + 39)];
+  if sig_cnt == 0 || desc_sz < 44 + sig_cnt * VBIOS_RSA3K_SIG_BYTES {
+    return fail;
+  }
+  stored_off := desc_off + desc_sz;
+  stored_raw := cast(u64)le_rd32(rom, cast(int)(desc_off + 4));
+  stored_sz := (stored_raw + 255) & (U64_MAX_VAL - 255);
+  if stored_off + stored_sz > eff_len {
+    return fail;
+  }
+  dmem_rel := cast(u64)le_rd32(rom, cast(int)(desc_off + 20));
+  dmem_sz := cast(u64)le_rd32(rom, cast(int)(desc_off + 32));
+  if dmem_rel + dmem_sz > stored_sz {
+    return fail;
+  }
+  sig_dmem := cast(u64)le_rd32(rom, cast(int)(desc_off + 8));
+  if sig_dmem + VBIOS_RSA3K_SIG_BYTES > dmem_sz {
+    return fail;
+  }
+  iface_off := cast(u64)le_rd32(rom, cast(int)(desc_off + 12));
+  if iface_off >= dmem_sz {
+    return fail;
+  }
+
+  return VbiosFwsecInfo.{
+    ok = true,
+    bit_offset = bit_off,
+    desc_offset = desc_off,
+    image_offset = stored_off,
+    dmem_offset = stored_off + dmem_rel,
+    iface_offset = iface_off,
+    dmem_size = dmem_sz,
+    image_size = stored_sz,
+  };
+}
+
+// Patch a v3 DMEM mapper in a caller-owned mutable DMEM buffer for FWSEC-FRTS.
+// All validation precedes writes so any failure leaves `dmem` completely untouched.
+fwsec_patch_frts :: (dmem: [] u8, iface_off: u64, frts_fb_off: u64) -> bool #effects(reads, writes, traps) {
+  if (frts_fb_off & 4095) != 0 {
+    return false;
+  }
+  frts_4k := frts_fb_off >> 12;
+  if (frts_4k >> 32) != 0 {
+    return false;
+  }
+  if dmem.count <= 0 {
+    return false;
+  }
+  dlen := cast(u64)dmem.count;
+  if iface_off > dlen || dlen - iface_off < 4 {
+    return false;
+  }
+  if dmem[cast(int)iface_off] != 1 {
+    return false;
+  }
+  hdr_sz := cast(u64)dmem[cast(int)(iface_off + 1)];
+  ent_sz := cast(u64)dmem[cast(int)(iface_off + 2)];
+  ent_cnt := cast(u64)dmem[cast(int)(iface_off + 3)];
+  if hdr_sz < 4 || ent_sz < 8 || ent_cnt < 2 {
+    return false;
+  }
+  rem := dlen - iface_off;
+  if rem < hdr_sz {
+    return false;
+  }
+  rem -= hdr_sz;
+  if ent_sz * ent_cnt > rem {
+    return false;
+  }
+
+  found := false;
+  mapper_off: u64 = 0;
+  ent_base := iface_off + hdr_sz;
+  for i: 0..<cast(int)ent_cnt {
+    epos := ent_base + cast(u64)i * ent_sz;
+    if le_rd32_mut(dmem, cast(int)epos) == FWSEC_IFACE_ID_DMEM_MAPPER {
+      mapper_off = cast(u64)le_rd32_mut(dmem, cast(int)(epos + 4));
+      found = true;
+      break;
+    }
+  }
+  if !found {
+    return false;
+  }
+  if mapper_off + FWSEC_DMEM_MAPPER_MIN_SIZE > dlen {
+    return false;
+  }
+  if le_rd16_mut(dmem, cast(int)(mapper_off + 4)) != FWSEC_DMEM_MAPPER_VER_3 {
+    return false;
+  }
+  if le_rd16_mut(dmem, cast(int)(mapper_off + 6)) < FWSEC_DMEM_MAPPER_MIN_SIZE {
+    return false;
+  }
+  if le_rd32_mut(dmem, cast(int)(mapper_off + 12)) < FWSEC_FRTS_CMD_SIZE {
+    return false;
+  }
+  cmd_off := cast(u64)le_rd32_mut(dmem, cast(int)(mapper_off + 8));
+  if cmd_off + FWSEC_FRTS_CMD_SIZE > dlen {
+    return false;
+  }
+  // Reject any overlap between command input buffer [cmd_off, cmd_off+48) and mapper [mapper_off, mapper_off+64).
+  if cmd_off + FWSEC_FRTS_CMD_SIZE > mapper_off && cmd_off < mapper_off + FWSEC_DMEM_MAPPER_MIN_SIZE {
+    return false;
+  }
+
+  // All checks passed: stamp init_cmd = FRTS (0x15) and FWSECLIC_FRTS_CMD (48 bytes).
+  le_wr32(dmem, cast(int)(mapper_off + 44), FWSEC_CMD_FRTS);
+  // FWSECLIC_READ_VBIOS_DESC (24 bytes)
+  le_wr32(dmem, cast(int)(cmd_off + 0), 1);
+  le_wr32(dmem, cast(int)(cmd_off + 4), 24);
+  le_wr64(dmem, cast(int)(cmd_off + 8), 0);
+  le_wr32(dmem, cast(int)(cmd_off + 16), 0);
+  le_wr32(dmem, cast(int)(cmd_off + 20), FWSEC_READ_VBIOS_FLAGS);
+  // FWSECLIC_FRTS_REGION_DESC (20 bytes + 4 bytes zero pad)
+  le_wr32(dmem, cast(int)(cmd_off + 24), 1);
+  le_wr32(dmem, cast(int)(cmd_off + 28), 20);
+  le_wr32(dmem, cast(int)(cmd_off + 32), cast(u32)frts_4k);
+  le_wr32(dmem, cast(int)(cmd_off + 36), FWSEC_FRTS_SIZE_1M_IN_4K);
+  le_wr32(dmem, cast(int)(cmd_off + 40), FWSEC_FRTS_MEDIA_FB);
+  le_wr32(dmem, cast(int)(cmd_off + 44), 0);
+  return true;
+}
+
+// Compute the 8 downward WPR2 boundary qwords via the `#authority` policy.
+wpr_layout_fill :: (out_qwords: [] u64, in_qwords: [] const u64) -> bool #effects(reads, writes, traps) {
+  if out_qwords.count < 8 || in_qwords.count < 8 {
+    return false;
+  }
+  inp := WprLayoutInput.{
+    usable_fb = in_qwords[0],
+    vga_workspace = in_qwords[1],
+    mmu_lock_lo = in_qwords[2],
+    end_margin = in_qwords[3],
+    boot_bin_size = in_qwords[4],
+    gsp_fw_size = in_qwords[5],
+    gsp_heap_size = in_qwords[6],
+    non_wpr_size = in_qwords[7],
+  };
+  l := gsp_compute_wpr_layout(inp);
+  if !l.ok {
+    return false;
+  }
+  out_qwords[0] = l.vga_workspace;
+  out_qwords[1] = l.wpr_end;
+  out_qwords[2] = l.frts_offset;
+  out_qwords[3] = l.boot_bin_offset;
+  out_qwords[4] = l.gsp_fw_offset;
+  out_qwords[5] = l.gsp_heap_offset;
+  out_qwords[6] = l.wpr_start;
+  out_qwords[7] = l.non_wpr_offset;
+  return true;
+}
+
+// ---- C-ABI oracle exports ----
+
+oa_vbios_fwsec :: (rom: [] const u8, out5: [] u64) -> u32 #export_c #effects(reads, writes, traps) {
+  if out5.count < 5 {
+    return 0;
+  }
+  info := vbios_parse_fwsec(rom);
+  if !info.ok {
+    return 0;
+  }
+  out5[0] = info.bit_offset;
+  out5[1] = info.desc_offset;
+  out5[2] = info.image_offset;
+  out5[3] = info.dmem_offset;
+  out5[4] = info.iface_offset;
+  return 1;
+}
+
+oa_fwsec_frts :: (dmem: [] u8, iface_off: u64, frts_fb_off: u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx fwsec_patch_frts(dmem, iface_off, frts_fb_off) then cast(u32)1 else cast(u32)0;
+}
+
+oa_wpr_layout :: (out8: [] u64, in8: [] const u64) -> u32 #export_c #effects(reads, writes, traps) {
+  return ifx wpr_layout_fill(out8, in8) then cast(u32)1 else cast(u32)0;
+}
+
+// Build a valid synthetic 3-image VBIOS ROM (base + EFI + 0xE0 extension + NPDE + BIT + Falcon v3 + DMEM mapper)
+// for both self-tests and Ring-0 UEFI rehearsal.
+vbios_build_synthetic_rom :: (rom: [] u8) -> bool #effects(reads, writes, traps) {
+  if rom.count < 4096 {
+    return false;
+  }
+  bytes_zero(rom, 0, 4096);
+
+  // Image 0 @ 0: 1 page (512B), kind=0 (x86), last=0
+  le_wr16(rom, 0, 0xAA55);
+  le_wr16(rom, 24, 32);
+  le_wr32(rom, 32, VBIOS_SIG_PCIR);
+  le_wr16(rom, 32 + 10, 24);
+  le_wr16(rom, 32 + 16, 1);
+  rom[32 + 20] = 0;
+  rom[32 + 21] = 0;
+  // NPDE @ 64: rev=0x101, len=12, pages=1, last=0
+  le_wr32(rom, 64, VBIOS_SIG_NPDE);
+  le_wr16(rom, 68, 0x101);
+  le_wr16(rom, 70, 12);
+  le_wr16(rom, 72, 1);
+  rom[74] = 0;
+  rom[75] = 0;
+
+  // Image 1 @ 512: 1 page (512B), kind=3 (EFI), last=0 -> creates nonzero ext_bias = 512!
+  le_wr16(rom, 512, 0xAA55);
+  le_wr16(rom, 512 + 24, 32);
+  le_wr32(rom, 544, VBIOS_SIG_PCIR);
+  le_wr16(rom, 544 + 10, 24);
+  le_wr16(rom, 544 + 16, 1);
+  rom[544 + 20] = 3;
+  rom[544 + 21] = 0;
+
+  // Image 2 @ 1024: 6 pages (3072B), kind=0xE0 (NV extension), last=0x80
+  le_wr16(rom, 1024, 0xAA55);
+  le_wr16(rom, 1024 + 24, 32);
+  le_wr32(rom, 1056, VBIOS_SIG_PCIR);
+  le_wr16(rom, 1056 + 10, 24);
+  le_wr16(rom, 1056 + 16, 6);
+  rom[1056 + 20] = 0xE0;
+  rom[1056 + 21] = 0x80;
+
+  // BIT header @ 96 (12 bytes + 1 token of 8 bytes)
+  le_wr16(rom, 96, 0xB8FF);
+  le_wr32(rom, 98, VBIOS_SIG_BIT_STR);
+  le_wr16(rom, 102, 0x0100);
+  rom[104] = 12; // header size
+  rom[105] = 8;  // token size
+  rom[106] = 1;  // token count
+  rom[107] = 0;
+  sum: u32 = 0;
+  for i: 0..<11 {
+    sum = (sum + cast(u32)rom[96 + i]) & 0xFF;
+  }
+  rom[107] = cast(u8)((256 - sum) & 0xFF);
+
+  // BIT token 0 @ 108: id=0x70, ver=2, data_size=4, data_ptr=160
+  rom[108] = 0x70;
+  rom[109] = 2;
+  le_wr16(rom, 110, 4);
+  le_wr32(rom, 112, 160);
+
+  // Falcon table pointer @ 160 -> 608 (+ ext_bias 512 = 1120)
+  le_wr32(rom, 160, 608);
+  // Falcon table @ 1120: ver=1, hdr=6, row_sz=6, rows=2
+  rom[1120] = 1;
+  rom[1121] = 6;
+  rom[1122] = 6;
+  rom[1123] = 2;
+  rom[1124] = 3;
+  rom[1125] = 44;
+  // Row 0 @ 1126: app 0x45 (non-FWSEC)
+  rom[1126] = 0x45;
+  rom[1127] = 1;
+  le_wr32(rom, 1128, 0);
+  // Row 1 @ 1132: app 0x85 (bit7 set, app_id=5 FWSEC), desc = 768 (+512 = 1280)
+  rom[1132] = 0x85;
+  rom[1133] = 1;
+  le_wr32(rom, 1134, 768);
+
+  // Falcon v3 descriptor @ 1280: flags=1, ver=3, size=428 (44+384)
+  desc := 1280;
+  ds := 44 + 384;
+  le_wr32(rom, desc + 0, (cast(u32)ds << 16) | 0x0301);
+  le_wr32(rom, desc + 4, 1024); // stored_size
+  le_wr32(rom, desc + 8, 64);   // sig_dmem
+  le_wr32(rom, desc + 12, 128); // iface_off
+  le_wr32(rom, desc + 20, 256); // dmem_rel
+  le_wr32(rom, desc + 32, 768); // dmem_size
+  rom[desc + 39] = 1;           // sig_count = 1
+
+  // DMEM @ desc + ds + 256 = 1964
+  dmem := desc + ds + 256;
+  // App interface header @ dmem + 128: ver=1, hdr=4, ent_sz=8, ent_cnt=2
+  rom[dmem + 128] = 1;
+  rom[dmem + 129] = 4;
+  rom[dmem + 130] = 8;
+  rom[dmem + 131] = 2;
+  le_wr32(rom, dmem + 132, 2);
+  le_wr32(rom, dmem + 136, 0);
+  le_wr32(rom, dmem + 140, 4);
+  le_wr32(rom, dmem + 144, 160);
+  // DMEM mapper v3 @ dmem + 160: sig=0, ver=3, sz=64, cmd_off=256, cmd_sz=48
+  le_wr32(rom, dmem + 160, 0);
+  le_wr16(rom, dmem + 164, 3);
+  le_wr16(rom, dmem + 166, 64);
+  le_wr32(rom, dmem + 168, 256);
+  le_wr32(rom, dmem + 172, 48);
+  return true;
+}
+
+#test "VBIOS multi-image PCIR/NPDE/BIT/FWSEC parser and DMEM FRTS patcher match R610" {
+  rom: [4096] u8;
+  #assert vbios_build_synthetic_rom(rom[..]);
+
+  info := vbios_parse_fwsec(rom[..]);
+  #assert info.ok;
+  #assert info.bit_offset == 96;
+  #assert info.desc_offset == 1280;
+  #assert info.image_offset == 1708;
+  #assert info.dmem_offset == 1964;
+  #assert info.iface_offset == 128;
+  #assert info.dmem_size == 768;
+
+  // Patch DMEM copy for FRTS at 0x5FFE00000 (4K offset = 0x5FFE00).
+  dmem: [768] u8;
+  bytes_copy(dmem[..], 0, rom[..], cast(int)info.dmem_offset, 768);
+  #assert fwsec_patch_frts(dmem[..], info.iface_offset, 0x5FFE00000);
+  #assert le_rd32_mut(dmem[..], 160 + 44) == 0x15;
+  #assert le_rd32_mut(dmem[..], 256 + 0) == 1 && le_rd32_mut(dmem[..], 256 + 4) == 24;
+  #assert le_rd32_mut(dmem[..], 256 + 20) == 2;
+  #assert le_rd32_mut(dmem[..], 256 + 24) == 1 && le_rd32_mut(dmem[..], 256 + 28) == 20;
+  #assert le_rd32_mut(dmem[..], 256 + 32) == 0x5FFE00;
+  #assert le_rd32_mut(dmem[..], 256 + 36) == 0x100;
+  #assert le_rd32_mut(dmem[..], 256 + 40) == 2;
+  #assert le_rd32_mut(dmem[..], 256 + 44) == 0;
+
+  // Rejection leaves DMEM untouched on OOB cmd_in_buffer_offset.
+  bad_dmem: [768] u8;
+  bytes_copy(bad_dmem[..], 0, rom[..], cast(int)info.dmem_offset, 768);
+  le_wr32(bad_dmem[..], 168, 755);
+  #assert !fwsec_patch_frts(bad_dmem[..], 128, 0x5FFE00000);
+  #assert le_rd32_mut(bad_dmem[..], 160 + 44) == 0;
+
+  // Reject corrupt signature, BIT checksum, descriptor version, and truncation.
+  #assert !vbios_parse_fwsec(rom[0..<4095]).ok;
+  rom[96 + 11] = rom[96 + 11] ^ 1;
+  #assert !vbios_parse_fwsec(rom[..]).ok;
+
+  // WPR2 integration check.
+  wpr_in: [8] u64 = [8] u64.[24 * 1024 * 1024 * 1024, 0, 0, 0, 24576, 0x5053000, 129 * 1024 * 1024, 1 * 1024 * 1024];
+  wpr_out: [8] u64;
+  #assert wpr_layout_fill(wpr_out[..], wpr_in[..]);
+  #assert wpr_out[2] == 0x5FFE00000 && wpr_out[6] == 0x5F2B00000 && wpr_out[7] == 0x5F2A00000;
+}

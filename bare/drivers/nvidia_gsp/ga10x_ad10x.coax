@@ -1,0 +1,970 @@
+// OpenAgents OS: Freestanding NVIDIA Ampere (GA10x / SM86) + Ada Lovelace (AD10x / SM89)
+// bare-metal GPU driver implementing `core/hal/gpu_ops.coax`.
+//
+// Runtime-detects GA10x vs AD10x from a single zero-libc freestanding binary:
+//   - GA10x (SM86): Compute 0xC7C0, DMA 0xC7B5, GPFIFO 0xC56F, QMD v03_00 DW51 SASS = 0x86
+//   - AD10x (SM89): Compute 0xC9C0, DMA 0xC7B5, GPFIFO 0xC56F, QMD v03_00 DW51 SASS = 0x89
+// All hardware register/DMA side effects are confined to narrow #foreign shims in mmio_boundary.c.
+#load "../../../core/hal/gpu_ops.coax";
+#load "vbios_fwsec.coax";
+#load "radix3.coax";
+#load "r610_rpc.coax";
+#load "gmmu_v2.coax";
+
+// ---- Narrow #foreign #boundary hardware shims (mmio_boundary.c) ----
+
+oa_mmio_rd32 :: (addr: u64) -> u32 #foreign #effects(foreign);
+oa_mmio_wr32 :: (addr: u64, val: u32) #foreign #effects(foreign);
+oa_mmio_rd64 :: (addr: u64) -> u64 #foreign #effects(foreign);
+oa_mmio_wr64 :: (addr: u64, val: u64) #foreign #effects(foreign);
+oa_dma_rd32 :: (phys_addr: u64) -> u32 #foreign #effects(foreign);
+oa_dma_wr32 :: (phys_addr: u64, val: u32) #foreign #effects(foreign);
+oa_dma_rd64 :: (phys_addr: u64) -> u64 #foreign #effects(foreign);
+oa_dma_wr64 :: (phys_addr: u64, val: u64) #foreign #effects(foreign);
+oa_pci_ecam_rd32 :: (ecam_base: u64, offset: u32) -> u32 #foreign #effects(foreign);
+oa_pci_ecam_wr16 :: (ecam_base: u64, offset: u32, val: u16) #foreign #effects(foreign);
+oa_fence_mfence :: () #foreign #effects(foreign);
+oa_fence_sfence :: () #foreign #effects(foreign);
+oa_fence_lfence :: () #foreign #effects(foreign);
+oa_cpu_pause :: () #foreign #effects(foreign);
+oa_rdtsc :: () -> u64 #foreign #effects(foreign);
+
+// ---- GA10x / AD10x BAR0 Register Offsets (verified against R610 headers) ----
+
+NV_PMC_BOOT_0 :: 0x000000;
+NV_PMC_BOOT_42 :: 0x000A00;
+NV_PBUS_VBIOS_SCRATCH_0E :: 0x001438;
+NV_PTIMER_TIME_0 :: 0x009400;
+NV_PTIMER_TIME_1 :: 0x009410;
+NV_THERM_TEMPENC :: 0x020400;
+NV_PFB_NISO_FLUSH_SYSMEM_ADDR :: 0x100C10;
+NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI :: 0x100C40;
+NV_USABLE_FB_SIZE_IN_MB :: 0x1183A4;
+NV_PFB_PRI_MMU_WPR2_ADDR_LO :: 0x1FA824;
+NV_PFB_PRI_MMU_WPR2_ADDR_HI :: 0x1FA828;
+NV_PFB_PRI_MMU_LOCK_ADDR_LO :: 0x1FA82C;
+NV_PFB_PRI_MMU_LOCK_ADDR_HI :: 0x1FA830;
+NV_PGRAPH_STATUS :: 0x400700;
+NV_PDISP_VGA_WORKSPACE_BASE :: 0x625F04;
+NV_FUSE_OPT_FPF_SEC2_UCODE1 :: 0x824140;
+NV_FUSE_OPT_FPF_GSP_UCODE1 :: 0x8241C0;
+NV_PGSP_QUEUE_HEAD0 :: 0x110C00;
+
+GSP_FLCN_BASE :: 0x110000;
+GSP_FBIF_BASE :: 0x110600;
+GSP_RISCV_BASE :: 0x111000;
+SEC2_FLCN_BASE :: 0x840000;
+SEC2_FBIF_BASE :: 0x840600;
+SEC2_RISCV_BASE :: 0x841000;
+
+FLCN_MAILBOX0 :: 0x040;
+FLCN_MAILBOX1 :: 0x044;
+FLCN_OS :: 0x080;
+FLCN_RM :: 0x084;
+FLCN_HWCFG2 :: 0x0F4;
+FLCN_CPUCTL :: 0x100;
+FLCN_BOOTVEC :: 0x104;
+FLCN_DMACTL :: 0x10C;
+FLCN_DMATRFBASE :: 0x110;
+FLCN_DMATRFMOFFS :: 0x114;
+FLCN_DMATRFCMD :: 0x118;
+FLCN_DMATRFFBOFFS :: 0x11C;
+FLCN_DMATRFBASE1 :: 0x128;
+FLCN_ENGINE :: 0x3C0;
+
+FBIF_TRANSCFG0 :: 0x000;
+FBIF_CTL :: 0x024;
+RISCV_CPUCTL :: 0x388;
+RISCV_BCR_CTRL :: 0x668;
+
+// BAR0 MMU TLB invalidation & Usermode Doorbell
+NV_VF_MMU_INVALIDATE_PDB :: 0xB830A0;
+NV_VF_MMU_INVALIDATE_UPPER_PDB :: 0xB830A4;
+NV_VF_MMU_INVALIDATE :: 0xB830B0;
+NV_BAR0_DOORBELL :: 0xBB0090;
+NV_USERD_GPGET :: 136;
+NV_USERD_GPPUT :: 140;
+NV_GPFIFO_ENTRIES :: 4096;
+NV_GPFIFO_MASK :: 4095;
+
+// ---- Pushbuffer & QMD v03_00 Constants ----
+
+NV_GPU_LOCAL_MEM_WINDOW :: 0x0000729300000000;
+NV_GPU_SHARED_MEM_WINDOW :: 0x0000729400000000;
+NV_CBUF0_STACK_LIMIT :: 0x0000000000FFFDC0;
+
+NVC56F_NON_STALL_INTR :: 0x0020;
+NVC56F_SEM_ADDR_LO :: 0x005C;
+NVC56F_SEM_EXEC_REL64_WFI :: 0x01100001;
+NVC56F_SEM_EXEC_REL64_NOWFI :: 0x01000001;
+
+NVC7C0_SET_OBJECT :: 0x0000;
+NVC7C0_SET_SHMEM_WIN_A :: 0x02A0;
+NVC7C0_SEND_PCAS_A :: 0x02B4;
+NVC7C0_SEND_PCAS2_B :: 0x02C0;
+NVC7C0_PCAS_PREFETCH_SCHED :: 0x00000009;
+NVC7C0_SET_LMEM_NT_A :: 0x02E4;
+NVC7C0_SET_LMEM_A :: 0x0790;
+NVC7C0_SET_LMEM_WIN_A :: 0x07B0;
+NVC7C0_INV_CACHES_NO_WFI :: 0x1698;
+NVC7C0_INV_ALL_CACHES :: 0x00001011;
+
+NVC7B5_LAUNCH_DMA :: 0x0300;
+NVC7B5_OFFSET_IN_UPPER :: 0x0400;
+NVC7B5_LINE_LENGTH_IN :: 0x0418;
+NVC7B5_DMA_COPY_PITCH_NP :: 0x00000182;
+
+QMD_DW4_FLAGS :: 0x0000007F;
+QMD_DW5_INVALIDATE :: 0x20000000;
+QMD_DW11_FLAGS :: 0x44030000;
+QMD_REL0_FLAGS_64B :: 0xA0880000;
+
+// ---- HAL Operation 1: probe_pci (Full GA10x + AD10x SKU Table) ----
+
+sku_row :: (dev_id: u16, arch: GpuArch, flags: u32, tdp_w: u32, vram_gib: u32, name: string) -> GpuSku #effects(computes) {
+  return GpuSku.{
+    valid = true,
+    vendor_id = GSP_VENDOR_NVIDIA,
+    device_id = dev_id,
+    arch = arch,
+    flags = flags,
+    tdp_w = tdp_w,
+    vram_gib_hint = vram_gib,
+    name = name,
+  };
+}
+
+// Match (vendor_id, device_id) against the unified GA10x + AD10x SKU table,
+// gated by `#authority` `gsp_classify_pci`.
+gpu_probe_pci :: (vendor_id: u16, device_id: u16) -> GpuSku #effects(computes) {
+  empty: GpuSku;
+  arch := gsp_classify_pci(vendor_id, device_id);
+  if arch == GpuArch.unsupported {
+    return empty;
+  }
+
+  // --- Ampere GA102 (SM86) ---
+  if device_id == 0x2204 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 350, 24, "RTX 3090 GA102"); }
+  if device_id == 0x2203 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 450, 24, "RTX 3090 Ti GA102"); }
+  if device_id == 0x2208 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 350, 12, "RTX 3080 Ti GA102"); }
+  if device_id == 0x220A { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 350, 12, "RTX 3080 12G GA102"); }
+  if device_id == 0x2206 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 320, 10, "RTX 3080 GA102"); }
+  if device_id == 0x2216 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 320, 10, "RTX 3080 LHR GA102"); }
+  if device_id == 0x2230 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 300, 48, "RTX A6000 GA102"); }
+  if device_id == 0x2231 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 230, 24, "RTX A5000 GA102"); }
+  if device_id == 0x2232 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 200, 20, "RTX A4500 GA102"); }
+  if device_id == 0x2235 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP | GPU_SKU_FLAG_DATACENTER, 300, 48, "NVIDIA A40 GA102"); }
+
+  // --- Ampere GA104 / GA106 (SM86) ---
+  if device_id == 0x2482 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 290, 8, "RTX 3070 Ti GA104"); }
+  if device_id == 0x2484 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 220, 8, "RTX 3070 GA104"); }
+  if device_id == 0x2488 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 220, 8, "RTX 3070 LHR GA104"); }
+  if device_id == 0x2486 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 200, 8, "RTX 3060 Ti GA104"); }
+  if device_id == 0x2489 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 200, 8, "RTX 3060 Ti LHR GA104"); }
+  if device_id == 0x24B0 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 140, 16, "RTX A4000 GA104"); }
+  if device_id == 0x2503 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 170, 12, "RTX 3060 GA106"); }
+  if device_id == 0x2504 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 170, 12, "RTX 3060 LHR GA106"); }
+
+  // --- Ada Lovelace AD102 (SM89) ---
+  if device_id == 0x2684 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 450, 24, "RTX 4090 AD102"); }
+  if device_id == 0x2685 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 425, 24, "RTX 4090 D AD102"); }
+  if device_id == 0x26B1 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 300, 48, "RTX 6000 Ada AD102"); }
+  if device_id == 0x26B5 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 285, 48, "RTX 5880 Ada AD102"); }
+  if device_id == 0x26B8 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP | GPU_SKU_FLAG_DATACENTER, 300, 48, "NVIDIA L40 AD102"); }
+  if device_id == 0x26B9 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP | GPU_SKU_FLAG_DATACENTER, 350, 48, "NVIDIA L40S AD102"); }
+
+  // --- Ada Lovelace AD103 (SM89) ---
+  if device_id == 0x2702 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 320, 16, "RTX 4080 Super AD103"); }
+  if device_id == 0x2704 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 320, 16, "RTX 4080 AD103"); }
+  if device_id == 0x2705 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 285, 16, "RTX 4070 Ti Super AD103"); }
+  if device_id == 0x2730 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 250, 32, "RTX 5000 Ada AD103"); }
+
+  // --- Ada Lovelace AD104 (SM89) ---
+  if device_id == 0x2782 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 285, 12, "RTX 4070 Ti AD104"); }
+  if device_id == 0x2783 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 220, 12, "RTX 4070 Super AD104"); }
+  if device_id == 0x2786 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 200, 12, "RTX 4070 AD104"); }
+  if device_id == 0x27B0 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 210, 24, "RTX 4500 Ada AD104"); }
+  if device_id == 0x27B1 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP, 130, 20, "RTX 4000 Ada AD104"); }
+  if device_id == 0x27B8 { return sku_row(device_id, arch, GPU_SKU_FLAG_GSP | GPU_SKU_FLAG_DATACENTER, 72, 24, "NVIDIA L4 AD104"); }
+
+  return empty;
+}
+
+gpu_probe_pci_u32 :: (dev_vendor: u32) -> GpuSku #effects(traps) {
+  vendor := cast(u16)(dev_vendor & 0xFFFF);
+  device := cast(u16)((dev_vendor >> 16) & 0xFFFF);
+  return gpu_probe_pci(vendor, device);
+}
+
+// Bind a probed PCI device into a fresh GpuDeviceState with runtime-selected classes.
+gpu_state_from_pci :: (vendor_id: u16, device_id: u16, bar0: u64, bar1: u64, bar3: u64) -> GpuDeviceState #effects(computes) {
+  st: GpuDeviceState;
+  sku := gpu_probe_pci(vendor_id, device_id);
+  if !sku.valid {
+    return st;
+  }
+  cls := gsp_select_classes(sku.arch);
+  if !cls.valid {
+    return st;
+  }
+  st.present = true;
+  st.vendor_id = vendor_id;
+  st.device_id = device_id;
+  st.arch = sku.arch;
+  st.classes = cls;
+  st.sku_flags = sku.flags;
+  st.tdp_w = sku.tdp_w;
+  st.bar0 = bar0;
+  st.bar1 = bar1;
+  st.bar3 = bar3;
+  return st;
+}
+
+// ---- Pushbuffer Method Builders (0xC56F / 0xC7C0 / 0xC9C0 / 0xC7B5) ----
+
+nv_method_hdr :: (subc: u32, mthd: u32, cnt: u32) -> u32 #effects(traps) {
+  return (cast(u32)2 << 28) | (cnt << 16) | (subc << 13) | (mthd >> 2);
+}
+
+gpfifo_entry_encode :: (pb_va: u64, dwords: u32) -> u64 #effects(traps) {
+  return (cast(u64)dwords << 42) | (cast(u64)1 << 41) | pb_va;
+}
+
+pb_emit_sem_release64 :: (pb: [] u32, off: int, sem_va: u64, val: u64, wfi: bool) -> int #effects(writes, traps) {
+  if off < 0 || pb.count < off + 6 {
+    return -1;
+  }
+  pb[off + 0] = nv_method_hdr(0, NVC56F_SEM_ADDR_LO, 5);
+  pb[off + 1] = cast(u32)(sem_va & 0xFFFFFFFF);
+  pb[off + 2] = cast(u32)((sem_va >> 32) & 0xFFFFFFFF);
+  pb[off + 3] = cast(u32)(val & 0xFFFFFFFF);
+  pb[off + 4] = cast(u32)((val >> 32) & 0xFFFFFFFF);
+  pb[off + 5] = ifx wfi then NVC56F_SEM_EXEC_REL64_WFI else NVC56F_SEM_EXEC_REL64_NOWFI;
+  return off + 6;
+}
+
+pb_emit_non_stall_intr :: (pb: [] u32, off: int) -> int #effects(writes, traps) {
+  if off < 0 || pb.count < off + 2 {
+    return -1;
+  }
+  pb[off + 0] = nv_method_hdr(0, NVC56F_NON_STALL_INTR, 1);
+  pb[off + 1] = 0;
+  return off + 2;
+}
+
+// Build compute subchannel 1 init pushbuffer (23 dwords; class is 0xC7C0 on GA10x or 0xC9C0 on AD10x).
+pb_build_compute_init :: (pb: [] u32, compute_class: u32, lmem_va: u64, sem_va: u64, sem_val: u64) -> int #effects(writes, traps) {
+  if pb.count < 23 {
+    return 0;
+  }
+  i := 0;
+  pb[i] = nv_method_hdr(1, NVC7C0_SET_OBJECT, 1); i += 1;
+  pb[i] = compute_class; i += 1;
+
+  pb[i] = nv_method_hdr(1, NVC7C0_SET_LMEM_WIN_A, 2); i += 1;
+  pb[i] = cast(u32)((NV_GPU_LOCAL_MEM_WINDOW >> 32) & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)(NV_GPU_LOCAL_MEM_WINDOW & 0xFFFFFFFF); i += 1;
+
+  pb[i] = nv_method_hdr(1, NVC7C0_SET_SHMEM_WIN_A, 2); i += 1;
+  pb[i] = cast(u32)((NV_GPU_SHARED_MEM_WINDOW >> 32) & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)(NV_GPU_SHARED_MEM_WINDOW & 0xFFFFFFFF); i += 1;
+
+  pb[i] = nv_method_hdr(1, NVC7C0_SET_LMEM_A, 2); i += 1;
+  pb[i] = cast(u32)((lmem_va >> 32) & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)(lmem_va & 0xFFFFFFFF); i += 1;
+
+  pb[i] = nv_method_hdr(1, NVC7C0_SET_LMEM_NT_A, 3); i += 1;
+  pb[i] = 0; i += 1;
+  pb[i] = 0x40000; i += 1;
+  pb[i] = 0xFF; i += 1;
+
+  i = pb_emit_sem_release64(pb, i, sem_va, sem_val, true);
+  if i < 0 { return 0; }
+  i = pb_emit_non_stall_intr(pb, i);
+  if i < 0 { return 0; }
+  return i;
+}
+
+// Build DMA copy subchannel 4 init pushbuffer (10 dwords; class is 0xC7B5 on both GA10x & AD10x).
+pb_build_copy_init :: (pb: [] u32, dma_class: u32, sem_va: u64, sem_val: u64) -> int #effects(writes, traps) {
+  if pb.count < 10 {
+    return 0;
+  }
+  i := 0;
+  pb[i] = nv_method_hdr(4, NVC7C0_SET_OBJECT, 1); i += 1;
+  pb[i] = dma_class; i += 1;
+  i = pb_emit_sem_release64(pb, i, sem_va, sem_val, true);
+  if i < 0 { return 0; }
+  i = pb_emit_non_stall_intr(pb, i);
+  if i < 0 { return 0; }
+  return i;
+}
+
+// Build 0xC7B5 pitch DMA copy pushbuffer (17 dwords).
+pb_build_dma_copy :: (pb: [] u32, dst_va: u64, src_va: u64, size_bytes: u32, sem_va: u64, sem_val: u64) -> int #effects(writes, traps) {
+  if pb.count < 17 {
+    return 0;
+  }
+  i := 0;
+  pb[i] = nv_method_hdr(4, NVC7B5_OFFSET_IN_UPPER, 4); i += 1;
+  pb[i] = cast(u32)((src_va >> 32) & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)(src_va & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)((dst_va >> 32) & 0xFFFFFFFF); i += 1;
+  pb[i] = cast(u32)(dst_va & 0xFFFFFFFF); i += 1;
+
+  pb[i] = nv_method_hdr(4, NVC7B5_LINE_LENGTH_IN, 1); i += 1;
+  pb[i] = size_bytes; i += 1;
+
+  pb[i] = nv_method_hdr(4, NVC7B5_LAUNCH_DMA, 1); i += 1;
+  pb[i] = NVC7B5_DMA_COPY_PITCH_NP; i += 1;
+
+  i = pb_emit_sem_release64(pb, i, sem_va, sem_val, true);
+  if i < 0 { return 0; }
+  i = pb_emit_non_stall_intr(pb, i);
+  if i < 0 { return 0; }
+  return i;
+}
+
+// Build compute QMD launch pushbuffer (6 dwords: INV_ALL_CACHES + SEND_PCAS_A + SEND_PCAS2_B).
+pb_build_compute_launch :: (pb: [] u32, qmd_va: u64) -> int #effects(writes, traps) {
+  if pb.count < 6 {
+    return 0;
+  }
+  pb[0] = nv_method_hdr(1, NVC7C0_INV_CACHES_NO_WFI, 1);
+  pb[1] = NVC7C0_INV_ALL_CACHES;
+  pb[2] = nv_method_hdr(1, NVC7C0_SEND_PCAS_A, 1);
+  pb[3] = cast(u32)((qmd_va >> 8) & 0xFFFFFFFF);
+  pb[4] = nv_method_hdr(1, NVC7C0_SEND_PCAS2_B, 1);
+  pb[5] = NVC7C0_PCAS_PREFETCH_SCHED;
+  return 6;
+}
+
+// ---- HAL Operation 7: fill_launch (QMD v03_00 256B + cbuf0 windows) ----
+
+// Populate a 256-byte QMD v03_00 descriptor and driver windows in cbuf0 (768B).
+// Automatically stamps DW51 SASS_VERSION[31:24] = 0x86 (GA10x) or 0x89 (AD10x) from `arch`
+// unless `desc.sass_version` is explicitly provided.
+gpu_fill_launch :: (arch: GpuArch, desc: LaunchDesc, qmd_out: [] u8, cbuf0_out: [] u8) -> bool #effects(writes, traps) {
+  if qmd_out.count < GPU_QMD_V03_BYTES || cbuf0_out.count < 0x30 {
+    return false;
+  }
+  cls := gsp_select_classes(arch);
+  sass := desc.sass_version;
+  if sass == 0 {
+    if !cls.valid {
+      return false;
+    }
+    sass = cls.sass_version;
+  }
+  if sass != GSP_SASS_SM86 && sass != GSP_SASS_SM89 {
+    return false;
+  }
+
+  bytes_zero(qmd_out, 0, GPU_QMD_V03_BYTES);
+
+  gx := ifx desc.grid_x == 0 then cast(u32)1 else desc.grid_x;
+  gy := ifx desc.grid_y == 0 then cast(u32)1 else desc.grid_y;
+  gz := ifx desc.grid_z == 0 then cast(u32)1 else desc.grid_z;
+  bx := ifx desc.block_x == 0 then cast(u32)1 else desc.block_x;
+  by := ifx desc.block_y == 0 then cast(u32)1 else desc.block_y;
+  bz := ifx desc.block_z == 0 then cast(u32)1 else desc.block_z;
+
+  shmem := ifx desc.shmem_bytes < 0x400 then cast(u32)0x400 else desc.shmem_bytes;
+  carveout: u32 = 9; // 32 KiB SMEM / 96 KiB L1 uniform carveout
+
+  le_wr32(qmd_out, 4 * 4, QMD_DW4_FLAGS);
+  le_wr32(qmd_out, 5 * 4, QMD_DW5_INVALIDATE);
+  le_wr32(qmd_out, 11 * 4, QMD_DW11_FLAGS);
+  le_wr32(qmd_out, 12 * 4, gx);
+  le_wr32(qmd_out, 13 * 4, gy);
+  le_wr32(qmd_out, 14 * 4, gz);
+
+  dw17 := (shmem & 0x3FFFF) | (carveout << 18) | (cast(u32)0x1A << 25);
+  le_wr32(qmd_out, 17 * 4, dw17);
+  le_wr32(qmd_out, 18 * 4, ((bx & 0xFFFF) << 16) | 0x0030);
+  le_wr32(qmd_out, 19 * 4, ((bz & 0xFFFF) << 16) | (by & 0xFFFF));
+
+  dw20 := ((desc.regs_per_thread & 0x1FF) << 8) | 1 | (carveout << 17);
+  le_wr32(qmd_out, 20 * 4, dw20);
+  le_wr32(qmd_out, 23 * 4, cast(u32)1 << 27); // BARRIER_COUNT = 1
+
+  if desc.enable_release {
+    le_wr32(qmd_out, 24 * 4, cast(u32)(desc.release_va & 0xFFFFFFFF));
+    le_wr32(qmd_out, 25 * 4, cast(u32)((desc.release_va >> 32) & 0xFF) | QMD_REL0_FLAGS_64B);
+    le_wr32(qmd_out, 26 * 4, cast(u32)(desc.release_val & 0xFFFFFFFF));
+    le_wr32(qmd_out, 27 * 4, cast(u32)((desc.release_val >> 32) & 0xFFFFFFFF));
+  }
+
+  // Constant buffer 0 (768 bytes = 0x30 * 16)
+  le_wr32(qmd_out, 32 * 4, cast(u32)(desc.cbuf0_gpu_va & 0xFFFFFFFF));
+  le_wr32(qmd_out, 33 * 4, cast(u32)((desc.cbuf0_gpu_va >> 32) & 0x1FFFF) | (cast(u32)0x30 << 19));
+
+  // Program address & prefetch size + SASS_VERSION[31:24]
+  le_wr32(qmd_out, 48 * 4, cast(u32)(desc.prog_va & 0xFFFFFFFF));
+  le_wr32(qmd_out, 49 * 4, cast(u32)((desc.prog_va >> 32) & 0x1FFFF));
+  le_wr32(qmd_out, 50 * 4, 0);
+
+  pf_addr := desc.prog_va >> 8;
+  le_wr32(qmd_out, 8 * 4, cast(u32)(pf_addr & 0xFFFFFFFF));
+  pf_hi := cast(u32)((pf_addr >> 32) & 0x1FF);
+  pf_blocks := desc.prog_size >> 8;
+  if pf_blocks == 0 {
+    pf_blocks = 1;
+  }
+  if pf_blocks > 0x1FF {
+    pf_blocks = 0x1FF;
+  }
+  dw51 := pf_hi | (cast(u32)pf_blocks << 9) | (sass << 24);
+  le_wr32(qmd_out, 51 * 4, dw51);
+
+  // Driver-owned cbuf0 windows
+  le_wr64(cbuf0_out, 0x18, NV_GPU_SHARED_MEM_WINDOW);
+  le_wr64(cbuf0_out, 0x20, NV_GPU_LOCAL_MEM_WINDOW);
+  le_wr64(cbuf0_out, 0x28, NV_CBUF0_STACK_LIMIT);
+  return true;
+}
+
+// ---- Hardware Cold-Boot Helpers (via narrow #foreign MMIO/DMA boundary) ----
+
+flcn_reset_hw :: (bar0: u64, flcn_base: u64) -> bool #effects(foreign, traps) {
+  base := bar0 + flcn_base;
+  oa_mmio_wr32(base + FLCN_ENGINE, 1);
+  for _i: 0..<10 { _ = oa_mmio_rd32(base + FLCN_ENGINE); }
+  oa_mmio_wr32(base + FLCN_ENGINE, 0);
+  for _i: 0..<10 { _ = oa_mmio_rd32(base + FLCN_ENGINE); }
+
+  for _spin: 0..<2000000 {
+    hwcfg2 := oa_mmio_rd32(base + FLCN_HWCFG2);
+    dmactl := oa_mmio_rd32(base + FLCN_DMACTL);
+    if (hwcfg2 & (cast(u32)1 << 12)) == 0 && (dmactl & 0x6) == 0 {
+      return true;
+    }
+    oa_cpu_pause();
+  }
+  return false;
+}
+
+flcn_reset_falcon :: (bar0: u64, flcn_base: u64, riscv_base: u64) -> bool #effects(foreign, traps) {
+  if !flcn_reset_hw(bar0, flcn_base) {
+    return false;
+  }
+  rbase := bar0 + riscv_base;
+  bcr := oa_mmio_rd32(rbase + RISCV_BCR_CTRL);
+  if (bcr & (cast(u32)1 << 4)) != 0 {
+    oa_mmio_wr32(rbase + RISCV_BCR_CTRL, 0);
+    ok := false;
+    for _spin: 0..<2000000 {
+      if (oa_mmio_rd32(rbase + RISCV_BCR_CTRL) & 1) != 0 {
+        ok = true;
+        break;
+      }
+      oa_cpu_pause();
+    }
+    if !ok {
+      return false;
+    }
+  }
+  boot0 := oa_mmio_rd32(bar0 + NV_PMC_BOOT_0);
+  oa_mmio_wr32(bar0 + flcn_base + FLCN_RM, boot0);
+  return true;
+}
+
+flcn_reset_riscv :: (bar0: u64, flcn_base: u64, riscv_base: u64) -> bool #effects(foreign, traps) {
+  if !flcn_reset_hw(bar0, flcn_base) {
+    return false;
+  }
+  oa_mmio_wr32(bar0 + riscv_base + RISCV_BCR_CTRL, 0x111);
+  return true;
+}
+
+flcn_dma_xfer :: (
+  bar0: u64,
+  flcn_base: u64,
+  dest_off: u32,
+  mem_off: u32,
+  src_phys: u64,
+  size_bytes: u32,
+  dma_cmd: u32
+) -> bool #effects(foreign, traps) {
+  base := bar0 + flcn_base;
+  ready := false;
+  for _spin: 0..<2000000 {
+    if (oa_mmio_rd32(base + FLCN_DMATRFCMD) & 1) == 0 {
+      ready = true;
+      break;
+    }
+    oa_cpu_pause();
+  }
+  if !ready {
+    return false;
+  }
+  shifted := src_phys >> 8;
+  oa_mmio_wr32(base + FLCN_DMATRFBASE, cast(u32)(shifted & 0xFFFFFFFF));
+  oa_mmio_wr32(base + FLCN_DMATRFBASE1, cast(u32)((shifted >> 32) & 0x1FF));
+
+  done: u32 = 0;
+  d_off := dest_off;
+  m_off := mem_off;
+  while done < size_bytes {
+    nf := false;
+    for _spin: 0..<2000000 {
+      if (oa_mmio_rd32(base + FLCN_DMATRFCMD) & 1) == 0 {
+        nf = true;
+        break;
+      }
+      oa_cpu_pause();
+    }
+    if !nf {
+      return false;
+    }
+    oa_mmio_wr32(base + FLCN_DMATRFMOFFS, d_off);
+    oa_mmio_wr32(base + FLCN_DMATRFFBOFFS, m_off);
+    oa_mmio_wr32(base + FLCN_DMATRFCMD, dma_cmd);
+    done += 256;
+    d_off += 256;
+    m_off += 256;
+  }
+
+  for _spin: 0..<2000000 {
+    if (oa_mmio_rd32(base + FLCN_DMATRFCMD) & 2) != 0 {
+      return true;
+    }
+    oa_cpu_pause();
+  }
+  return false;
+}
+
+// Direct BAR0 MMU TLB invalidation for externally-owned Ampere/Ada VASpaces.
+gpu_tlb_invalidate :: (bar0: u64, pd3_pa: u64) -> bool #effects(foreign, traps) {
+  oa_fence_mfence();
+  pdb_lo := (cast(u32)((pd3_pa >> 12) & 0xFFFFFFF) << 4) | 2; // APERTURE_SYS_MEM
+  pdb_hi := cast(u32)((pd3_pa >> 40) & 0xFFFFF);
+  oa_mmio_wr32(bar0 + NV_VF_MMU_INVALIDATE_PDB, pdb_lo);
+  oa_mmio_wr32(bar0 + NV_VF_MMU_INVALIDATE_UPPER_PDB, pdb_hi);
+  // TRIGGER(31) | ACK_GLOBALLY(7) | SYS_MEMBAR(6) | ALL_PDB(1) | ALL_VA(0)
+  oa_mmio_wr32(bar0 + NV_VF_MMU_INVALIDATE, 0x800000C3);
+  for _spin: 0..<1000000 {
+    if (oa_mmio_rd32(bar0 + NV_VF_MMU_INVALIDATE) & 0x80000000) == 0 {
+      return true;
+    }
+    oa_cpu_pause();
+  }
+  return false;
+}
+
+// ---- HAL Operation 2: init_hw (Cold-Boot Hardware Orchestrator) ----
+
+// Perform hardware preflight & cold-boot WPR2/PTIMER/flush/GSP-RISC-V stage.
+// Caller supplies verified VBIOS ROM + R610 ELF + Radix3/WPR arenas so all memory
+// ownership remains explicit and bounds-checked.
+gpu_init_hw_preflight :: (
+  dev_in: GpuDeviceState,
+  ecam_base: u64,
+  vbios_rom: [] const u8,
+  gsp_elf: [] const u8,
+  flush_buf_pa: u64,
+  libos_args_pa: u64
+) -> GpuDeviceState #effects(foreign, reads, traps) {
+  dev := dev_in;
+  if !dev.present || !dev.classes.valid || dev.bar0 == 0 {
+    return dev;
+  }
+  // Enable PCI Memory Space (bit 1) + Bus Master (bit 2) if ECAM is provided.
+  if ecam_base != 0 {
+    cmd := oa_pci_ecam_rd32(ecam_base, 4) & 0xFFFF;
+    oa_pci_ecam_wr16(ecam_base, 4, cast(u16)(cmd | 0x0006));
+  }
+
+  // Read usable FB size (in MiB), VGA workspace, and MMU lock low from BAR0.
+  fb_mb := cast(u64)oa_mmio_rd32(dev.bar0 + NV_USABLE_FB_SIZE_IN_MB);
+  if fb_mb == 0 {
+    return dev;
+  }
+  usable_fb := fb_mb << 20;
+  vga_reg := oa_mmio_rd32(dev.bar0 + NV_PDISP_VGA_WORKSPACE_BASE);
+  vga_ws: u64 = 0;
+  if (vga_reg & 8) != 0 {
+    vga_ws = cast(u64)(vga_reg & 0xFFFFFF00) << 8;
+  }
+  mmu_lock_lo := cast(u64)oa_mmio_rd32(dev.bar0 + NV_PFB_PRI_MMU_LOCK_ADDR_LO) << 12;
+
+  vb := vbios_parse_fwsec(vbios_rom);
+  if !vb.ok {
+    return dev;
+  }
+  sec := fw_extract_sections(gsp_elf);
+  if !sec.ok {
+    return dev;
+  }
+
+  wpr := gsp_compute_wpr_layout(WprLayoutInput.{
+    usable_fb = usable_fb,
+    vga_workspace = vga_ws,
+    mmu_lock_lo = mmu_lock_lo,
+    end_margin = 0,
+    boot_bin_size = 24576,
+    gsp_fw_size = sec.image_size,
+    gsp_heap_size = 129 * 1024 * 1024,
+    non_wpr_size = 1 * 1024 * 1024,
+  });
+  if !wpr.ok {
+    return dev;
+  }
+
+  // Program PTIMER epoch (TIME_1 first, TIME_0 triggers load) & GA10x/AD10x sysmem flush buffer.
+  oa_mmio_wr32(dev.bar0 + NV_PTIMER_TIME_1, 0x18EC9C56);
+  oa_mmio_wr32(dev.bar0 + NV_PTIMER_TIME_0, 0xE55A0000);
+  if flush_buf_pa != 0 {
+    sh := flush_buf_pa >> 8;
+    oa_mmio_wr32(dev.bar0 + NV_PFB_NISO_FLUSH_SYSMEM_ADDR, cast(u32)(sh & 0xFFFFFFFF));
+    oa_mmio_wr32(dev.bar0 + NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, cast(u32)((sh >> 32) & 0x7F));
+  }
+
+  // Reset GSP into RISC-V and post LibosInitArgs PA into GSP MAILBOX0/1.
+  if !flcn_reset_riscv(dev.bar0, GSP_FLCN_BASE, GSP_RISCV_BASE) {
+    return dev;
+  }
+  oa_fence_mfence();
+  oa_mmio_wr32(dev.bar0 + GSP_FLCN_BASE + FLCN_MAILBOX0, cast(u32)(libos_args_pa & 0xFFFFFFFF));
+  oa_mmio_wr32(dev.bar0 + GSP_FLCN_BASE + FLCN_MAILBOX1, cast(u32)((libos_args_pa >> 32) & 0xFFFFFFFF));
+
+  dev.usable_fb_bytes = usable_fb;
+  dev.wpr = wpr;
+  dev.initialized = true;
+  return dev;
+}
+
+// ---- HAL Operation 3: alloc (VRAM 2 MiB / Coherent Sysmem 4 KiB) ----
+
+GpuAllocOut :: struct {
+  res: GpuOpsResult;
+  dev: GpuDeviceState;
+}
+
+gpu_alloc :: (dev_in: GpuDeviceState, desc: GpuAllocDesc) -> GpuAllocOut #effects(traps) {
+  dev := dev_in;
+  if !dev.initialized || desc.bytes == 0 {
+    return GpuAllocOut.{ res = gpu_ops_err(GpuErr.invalid_arg), dev = dev };
+  }
+  if (desc.flags & GPU_ALLOC_SYSMEM_COHERENT) != 0 {
+    aligned := (desc.bytes + 4095) & (U64_MAX_VAL - 4095);
+    if dev.sysmem_pa_cur > dev.sysmem_pa_limit || dev.sysmem_pa_limit - dev.sysmem_pa_cur < aligned {
+      return GpuAllocOut.{ res = gpu_ops_err(GpuErr.out_of_memory), dev = dev };
+    }
+    va := dev.sysmem_va_cur;
+    dev.sysmem_va_cur += aligned;
+    dev.sysmem_pa_cur += aligned;
+    return GpuAllocOut.{ res = gpu_ops_ok(va), dev = dev };
+  }
+  // 2 MiB aligned VRAM bump allocation.
+  aligned := (desc.bytes + 0x1FFFFF) & (U64_MAX_VAL - 0x1FFFFF);
+  if dev.vram_alloc_cur > dev.vram_alloc_limit || dev.vram_alloc_limit - dev.vram_alloc_cur < aligned {
+    return GpuAllocOut.{ res = gpu_ops_err(GpuErr.out_of_memory), dev = dev };
+  }
+  va := dev.vram_alloc_cur;
+  dev.vram_alloc_cur += aligned;
+  return GpuAllocOut.{ res = gpu_ops_ok(va), dev = dev };
+}
+
+// ---- HAL Operation 5: submit_compute (GPFIFO + USERD GPPUT + BAR0 Doorbell) ----
+
+gpu_submit_compute :: (dev_in: GpuDeviceState, desc: GpuSubmitDesc) -> GpuDeviceState #effects(foreign, traps) {
+  dev := dev_in;
+  if !gpu_state_ready(dev) || desc.dwords == 0 || dev.gpfifo_comp_pa == 0 || dev.userd_comp_pa == 0 {
+    return dev;
+  }
+  slot := dev.comp_put & NV_GPFIFO_MASK;
+  entry := gpfifo_entry_encode(desc.pb_va, desc.dwords);
+  oa_dma_wr64(dev.gpfifo_comp_pa + slot * 8, entry);
+  dev.comp_put += 1;
+  gpput := cast(u32)(dev.comp_put & NV_GPFIFO_MASK);
+  oa_fence_sfence();
+  oa_dma_wr32(dev.userd_comp_pa + NV_USERD_GPPUT, gpput);
+  oa_fence_sfence();
+  oa_mmio_wr32(dev.bar0 + NV_BAR0_DOORBELL, dev.work_submit_token);
+  oa_fence_sfence();
+  return dev;
+}
+
+// ---- HAL Operation 6: wait_u64 (Coherent 64-bit Semaphore Spin-Wait) ----
+
+gpu_wait_u64 :: (desc: GpuWaitDesc) -> GpuOpsResult #effects(foreign, traps) {
+  if desc.sem_cpu_pa == 0 {
+    return gpu_ops_err(GpuErr.invalid_arg);
+  }
+  start := oa_rdtsc();
+  limit := ifx desc.timeout_tsc == 0 then cast(u64)45000000000 else desc.timeout_tsc;
+  oa_fence_lfence();
+  while true {
+    cur := oa_dma_rd64(desc.sem_cpu_pa);
+    if cur >= desc.target_val {
+      oa_fence_lfence();
+      return gpu_ops_ok(cur);
+    }
+    oa_cpu_pause();
+    now := oa_rdtsc();
+    if now >= start && now - start >= limit {
+      return gpu_ops_err(GpuErr.wait_timeout);
+    }
+  }
+  return gpu_ops_err(GpuErr.wait_timeout);
+}
+
+// ---- HAL Operation 4: dma_copy (0xC7B5 Pitch Copy + Semaphore Wait) ----
+
+GpuDmaOut :: struct {
+  res: GpuOpsResult;
+  dev: GpuDeviceState;
+}
+
+gpu_dma_copy :: (dev_in: GpuDeviceState, desc: GpuDmaCopyDesc) -> GpuDmaOut #effects(foreign, reads, writes, traps) {
+  dev := dev_in;
+  if !gpu_state_ready(dev) || desc.bytes == 0 || desc.bytes > 0xFFFFFFFF || dev.pb_pa == 0 || dev.pb_va == 0 {
+    return GpuDmaOut.{ res = gpu_ops_err(GpuErr.invalid_arg), dev = dev };
+  }
+  dev.sem_seq += 1;
+  sem_va := dev.pb_va + 0x8000;
+  sem_pa := dev.pb_pa + 0x8000;
+  pb: [20] u32;
+  dwords := pb_build_dma_copy(pb[..], desc.dst_va, desc.src_va, cast(u32)desc.bytes, sem_va, dev.sem_seq);
+  if dwords == 0 {
+    return GpuDmaOut.{ res = gpu_ops_err(GpuErr.invalid_arg), dev = dev };
+  }
+  for i: 0..<dwords {
+    oa_dma_wr32(dev.pb_pa + cast(u64)i * 4, pb[i]);
+  }
+  dev = gpu_submit_compute(dev, GpuSubmitDesc.{ pb_va = dev.pb_va, dwords = cast(u32)dwords });
+  wres := gpu_wait_u64(GpuWaitDesc.{ sem_cpu_pa = sem_pa, target_val = dev.sem_seq, timeout_tsc = 0 });
+  return GpuDmaOut.{ res = wres, dev = dev };
+}
+
+// ---- HAL Operation 8: query_telemetry ----
+
+gpu_query_telemetry :: (dev: GpuDeviceState) -> GpuTelemetry #effects(foreign, traps) {
+  tel: GpuTelemetry;
+  if !dev.present || dev.bar0 == 0 {
+    return tel;
+  }
+  boot0 := oa_mmio_rd32(dev.bar0 + NV_PMC_BOOT_0);
+  boot42 := oa_mmio_rd32(dev.bar0 + NV_PMC_BOOT_42);
+  therm_raw := oa_mmio_rd32(dev.bar0 + NV_THERM_TEMPENC);
+  gr_busy := oa_mmio_rd32(dev.bar0 + NV_PGRAPH_STATUS) & 1;
+
+  tel.valid = true;
+  tel.pmc_boot_0 = boot0;
+  tel.pmc_boot_42 = boot42;
+  tel.temp_c = (therm_raw >> 14) & 0x1FF;
+  tel.pstate = 0;
+  tel.gr_busy_samples = cast(u64)gr_busy;
+  tel.gr_total_samples = 1;
+  tel.vram_total_bytes = dev.usable_fb_bytes;
+  if dev.vram_alloc_cur >= dev.vram_alloc_base {
+    tel.vram_used_bytes = dev.vram_alloc_cur - dev.vram_alloc_base;
+  }
+  return tel;
+}
+
+// ---- C-ABI oracle exports for SKU/class, pushbuffers, and QMD v03_00 ----
+
+// out4 = [arch(u8), gpfifo_class, dma_copy_class, compute_class, sass_version, qmd_major] -> out6
+oa_gpu_probe_classes :: (vendor_id: u16, device_id: u16, out6: [] u32) -> u32 #export_c #effects(writes, traps) {
+  if out6.count < 6 {
+    return 0;
+  }
+  sku := gpu_probe_pci(vendor_id, device_id);
+  if !sku.valid {
+    return 0;
+  }
+  cls := gsp_select_classes(sku.arch);
+  if !cls.valid {
+    return 0;
+  }
+  out6[0] = cast(u32)cls.arch;
+  out6[1] = cls.gpfifo_class;
+  out6[2] = cls.dma_copy_class;
+  out6[3] = cls.compute_class;
+  out6[4] = cls.sass_version;
+  out6[5] = cls.qmd_major;
+  return 1;
+}
+
+oa_gpu_fill_qmd :: (
+  arch_u8: u32,
+  prog_va: u64,
+  prog_size: u64,
+  cbuf0_gpu_va: u64,
+  regs: u32,
+  shmem: u32,
+  grid_x: u32,
+  block_x: u32,
+  rel_va: u64,
+  rel_val: u64,
+  enable_rel: u32,
+  qmd_out: [] u8,
+  cbuf0_out: [] u8
+) -> u32 #export_c #effects(writes, traps) {
+  arch := GpuArch.unsupported;
+  if arch_u8 == 1 {
+    arch = GpuArch.ampere_sm86;
+  } else if arch_u8 == 2 {
+    arch = GpuArch.ada_sm89;
+  }
+  desc := LaunchDesc.{
+    prog_va = prog_va,
+    prog_size = prog_size,
+    cbuf0_gpu_va = cbuf0_gpu_va,
+    regs_per_thread = regs,
+    shmem_bytes = shmem,
+    grid_x = grid_x,
+    grid_y = 1,
+    grid_z = 1,
+    block_x = block_x,
+    block_y = 1,
+    block_z = 1,
+    release_va = rel_va,
+    release_val = rel_val,
+    enable_release = enable_rel != 0,
+    sass_version = 0,
+  };
+  return ifx gpu_fill_launch(arch, desc, qmd_out, cbuf0_out) then cast(u32)1 else cast(u32)0;
+}
+
+oa_pb_build_compute_init :: (pb: [] u32, compute_class: u32, lmem_va: u64, sem_va: u64, sem_val: u64) -> int #export_c #effects(writes, traps) {
+  return pb_build_compute_init(pb, compute_class, lmem_va, sem_va, sem_val);
+}
+
+oa_pb_build_dma_copy :: (pb: [] u32, dst_va: u64, src_va: u64, bytes: u32, sem_va: u64, sem_val: u64) -> int #export_c #effects(writes, traps) {
+  return pb_build_dma_copy(pb, dst_va, src_va, bytes, sem_va, sem_val);
+}
+
+oa_pb_build_compute_launch :: (pb: [] u32, qmd_va: u64) -> int #export_c #effects(writes, traps) {
+  return pb_build_compute_launch(pb, qmd_va);
+}
+
+oa_gpu_tlb_invalidate :: (bar0: u64, pd3_pa: u64) -> u32 #export_c #effects(foreign, traps) {
+  return ifx gpu_tlb_invalidate(bar0, pd3_pa) then cast(u32)1 else cast(u32)0;
+}
+
+oa_gpu_wait_u64 :: (sem_cpu_pa: u64, target_val: u64, timeout_tsc: u64) -> u32 #export_c #effects(foreign, traps) {
+  r := gpu_wait_u64(GpuWaitDesc.{
+    sem_cpu_pa = sem_cpu_pa,
+    target_val = target_val,
+    timeout_tsc = timeout_tsc,
+  });
+  return ifx r.ok then cast(u32)1 else cast(u32)0;
+}
+
+oa_flcn_reset_riscv :: (bar0: u64, flcn_base: u64, riscv_base: u64) -> u32 #export_c #effects(foreign, traps) {
+  return ifx flcn_reset_riscv(bar0, flcn_base, riscv_base) then cast(u32)1 else cast(u32)0;
+}
+
+oa_gpu_submit_gpfifo :: (
+  bar0: u64,
+  gpfifo_pa: u64,
+  userd_pa: u64,
+  work_token: u32,
+  comp_put: u64,
+  pb_va: u64,
+  dwords: u32
+) -> u64 #export_c #effects(foreign, traps) {
+  st := gpu_state_from_pci(0x10DE, 0x2704, bar0, 0, 0);
+  st.initialized = true;
+  st.gpfifo_comp_pa = gpfifo_pa;
+  st.userd_comp_pa = userd_pa;
+  st.work_submit_token = work_token;
+  st.comp_put = comp_put;
+  next := gpu_submit_compute(st, GpuSubmitDesc.{ pb_va = pb_va, dwords = dwords });
+  return next.comp_put;
+}
+
+oa_gpu_query_telemetry_bar0 :: (bar0: u64, out4: [] u32) -> u32 #export_c #effects(foreign, writes, traps) {
+  if out4.count < 4 {
+    return 0;
+  }
+  st := gpu_state_from_pci(0x10DE, 0x2704, bar0, 0, 0);
+  tel := gpu_query_telemetry(st);
+  if !tel.valid {
+    return 0;
+  }
+  out4[0] = tel.pmc_boot_0;
+  out4[1] = tel.pmc_boot_42;
+  out4[2] = tel.temp_c;
+  out4[3] = cast(u32)tel.gr_busy_samples;
+  return 1;
+}
+
+#test "GA10x and AD10x SKU table, runtime class selection, pushbuffers, and QMD v03_00" {
+  // RTX 3090 (GA102) -> Ampere SM86 (0xC7C0 / 0x86)
+  s3090 := gpu_probe_pci(0x10DE, 0x2204);
+  #assert s3090.valid && s3090.arch == GpuArch.ampere_sm86 && s3090.tdp_w == 350 && s3090.vram_gib_hint == 24;
+  st3090 := gpu_state_from_pci(0x10DE, 0x2204, 0xC0000000, 0xD0000000, 0xE0000000);
+  #assert st3090.present && st3090.classes.compute_class == 0xC7C0 && st3090.classes.dma_copy_class == 0xC7B5;
+  #assert st3090.classes.gpfifo_class == 0xC56F && st3090.classes.sass_version == 0x86;
+
+  // RTX 4080 (10de:2704), 4080 Super (10de:2702), L40S (10de:26b9), RTX 6000 Ada (10de:26b1) -> Ada SM89 (0xC9C0 / 0x89)
+  s4080 := gpu_probe_pci_u32(0x270410DE);
+  #assert s4080.valid && s4080.arch == GpuArch.ada_sm89 && s4080.tdp_w == 320 && s4080.vram_gib_hint == 16;
+  st4080 := gpu_state_from_pci(0x10DE, 0x2704, 0xC0000000, 0xD0000000, 0xE0000000);
+  #assert st4080.present && st4080.classes.compute_class == 0xC9C0 && st4080.classes.dma_copy_class == 0xC7B5;
+  #assert st4080.classes.gpfifo_class == 0xC56F && st4080.classes.sass_version == 0x89;
+
+  #assert gpu_probe_pci(0x10DE, 0x2702).arch == GpuArch.ada_sm89;
+  #assert gpu_probe_pci(0x10DE, 0x26B9).arch == GpuArch.ada_sm89;
+  #assert gpu_probe_pci(0x10DE, 0x26B1).arch == GpuArch.ada_sm89;
+  #assert !gpu_probe_pci(0x8086, 0x2704).valid;
+  #assert !gpu_probe_pci(0x10DE, 0x9999).valid;
+
+  // QMD v03_00 emission: identical layout, runtime DW51 SASS_VERSION 0x86 vs 0x89!
+  qmd_sm86: [256] u8;
+  qmd_sm89: [256] u8;
+  cbuf0: [768] u8;
+  ld := LaunchDesc.{
+    prog_va = 0x0000001000040000,
+    prog_size = 512,
+    cbuf0_gpu_va = 0x0000001000030100,
+    regs_per_thread = 16,
+    shmem_bytes = 0x400,
+    grid_x = 1,
+    grid_y = 1,
+    grid_z = 1,
+    block_x = 256,
+    block_y = 1,
+    block_z = 1,
+    release_va = 0x0000001000032000,
+    release_val = 0xCAFEBABE12345678,
+    enable_release = true,
+    sass_version = 0,
+  };
+  #assert gpu_fill_launch(GpuArch.ampere_sm86, ld, qmd_sm86[..], cbuf0[..]);
+  #assert gpu_fill_launch(GpuArch.ada_sm89, ld, qmd_sm89[..], cbuf0[..]);
+  #assert le_rd32_mut(qmd_sm86[..], 4 * 4) == 0x0000007F;
+  #assert le_rd32_mut(qmd_sm86[..], 18 * 4) == ((256 << 16) | 0x30);
+  #assert le_rd32_mut(qmd_sm86[..], 26 * 4) == 0x12345678;
+  #assert le_rd32_mut(qmd_sm86[..], 27 * 4) == 0xCAFEBABE;
+  #assert (le_rd32_mut(qmd_sm86[..], 51 * 4) >> 24) == 0x86;
+  #assert (le_rd32_mut(qmd_sm89[..], 51 * 4) >> 24) == 0x89;
+  #assert (le_rd32_mut(qmd_sm86[..], 51 * 4) & 0x00FFFFFF) == (le_rd32_mut(qmd_sm89[..], 51 * 4) & 0x00FFFFFF);
+  #assert le_rd64_mut(cbuf0[..], 0x18) == NV_GPU_SHARED_MEM_WINDOW;
+  #assert le_rd64_mut(cbuf0[..], 0x20) == NV_GPU_LOCAL_MEM_WINDOW;
+  #assert le_rd64_mut(cbuf0[..], 0x28) == NV_CBUF0_STACK_LIMIT;
+
+  // Pushbuffer builders check.
+  pb: [32] u32;
+  #assert pb_build_compute_init(pb[..], 0xC9C0, 0x1000050000, 0x1000028000, 1) == 23;
+  #assert pb[1] == 0xC9C0;
+  #assert pb_build_copy_init(pb[..], 0xC7B5, 0x1000028000, 2) == 10;
+  #assert pb[1] == 0xC7B5;
+  #assert pb_build_dma_copy(pb[..], 0x1000033000, 0x2000000000, 1024, 0x1000028000, 3) == 17;
+  #assert pb_build_compute_launch(pb[..], 0x1000030000) == 6;
+  #assert pb[3] == 0x10000300 && pb[5] == 9;
+
+  // Allocator check (VRAM 2 MiB + Sysmem 4 KiB).
+  st3090.initialized = true;
+  st3090.vram_alloc_base = 0x2000000000;
+  st3090.vram_alloc_cur = 0x2000000000;
+  st3090.vram_alloc_limit = 0x2000400000;
+  a1 := gpu_alloc(st3090, GpuAllocDesc.{ bytes = 1024, flags = GPU_ALLOC_VRAM_CACHED });
+  #assert a1.res.ok && a1.res.value == 0x2000000000 && a1.dev.vram_alloc_cur == 0x2000200000;
+  a2 := gpu_alloc(a1.dev, GpuAllocDesc.{ bytes = 0x300000, flags = GPU_ALLOC_VRAM_CACHED });
+  #assert !a2.res.ok && a2.res.err == GpuErr.out_of_memory;
+}

@@ -1,0 +1,290 @@
+// OpenAgents OS: Bare-metal GPU driver HAL contract (`core/hal/gpu_ops.coax`).
+// Typed freestanding Coax interface for the 8 bare-metal GPU operations:
+//   1. probe_pci       — match PCI vendor/device ID against SKU table & select arch/classes
+//   2. init_hw         — VBIOS FWSEC-FRTS, Radix3, R610 GSP boot, GMMU v2, compute/copy channels
+//   3. alloc           — allocate VRAM (cached/volatile) or coherent CPU+GPU sysmem VA
+//   4. dma_copy        — submit async DMA copy (`0xC7B5`) and wait on completion semaphore
+//   5. submit_compute  — push GPFIFO entry (`0xC56F`), update USERD GPPUT, ring BAR0 doorbell
+//   6. wait_u64        — spin-poll coherent 64-bit semaphore until `val >= target` or timeout
+//   7. fill_launch     — populate 256 B QMD v03_00 + cbuf0 windows (`0x86` SM86 / `0x89` SM89)
+//   8. query_telemetry — sample GPU temperature, P-state, GR busy ratio, and VRAM usage
+//
+// Safe Coax code above this contract never touches raw pointers or MMIO registers directly.
+#load "../policy/gsp-boot-policy.coax";
+
+GPU_HAL_VERSION :: 1;
+
+// GPU SKU flags
+GPU_SKU_FLAG_GSP :: 1;
+GPU_SKU_FLAG_DATACENTER :: 2;
+
+// Allocation flags (matching bare-metal HAL bit conventions)
+GPU_ALLOC_VRAM_CACHED :: 0;
+GPU_ALLOC_VRAM_VOLATILE :: 1;
+GPU_ALLOC_SYSMEM_COHERENT :: 2;
+
+// QMD v03_00 fixed size & cbuf0 parameter offset
+GPU_QMD_V03_BYTES :: 256;
+GPU_QMD_V03_DWORDS :: 64;
+GPU_CBUF0_BYTES :: 768;
+GPU_CBUF0_PARAM_OFFSET :: 0x160;
+
+// The 8 canonical bare-metal GPU HAL operations.
+GpuOp :: enum u8 {
+  probe_pci = 0;
+  init_hw = 1;
+  alloc = 2;
+  dma_copy = 3;
+  submit_compute = 4;
+  wait_u64 = 5;
+  fill_launch = 6;
+  query_telemetry = 7;
+}
+
+// Structured error codes returned in GpuOpsResult.err_code (0 = OK).
+GpuErr :: enum u32 {
+  ok = 0;
+  unsupported_pci = 1;
+  not_initialized = 2;
+  invalid_arg = 3;
+  vbios_failed = 4;
+  wpr_failed = 5;
+  radix3_failed = 6;
+  gsp_timeout = 7;
+  rpc_failed = 8;
+  gmmu_failed = 9;
+  out_of_memory = 10;
+  wait_timeout = 11;
+}
+
+// One row in a vendor driver's supported PCI SKU table.
+GpuSku :: struct {
+  valid: bool;
+  vendor_id: u16;
+  device_id: u16;
+  arch: GpuArch;
+  flags: u32;
+  tdp_w: u32;
+  vram_gib_hint: u32;
+  name: string;
+}
+
+// Live bare-metal GPU device state owned by the driver (zero-initialized fails closed).
+GpuDeviceState :: struct {
+  present: bool;
+  initialized: bool;
+  vendor_id: u16;
+  device_id: u16;
+  arch: GpuArch;
+  classes: GpuClassSet;
+  sku_flags: u32;
+  tdp_w: u32;
+  pci_domain: u32;
+  pci_bus: u8;
+  pci_dev: u8;
+  pci_fn: u8;
+  bar0: u64;
+  bar1: u64;
+  bar3: u64;
+  usable_fb_bytes: u64;
+  vram_alloc_base: u64;
+  vram_alloc_cur: u64;
+  vram_alloc_limit: u64;
+  sysmem_va_base: u64;
+  sysmem_va_cur: u64;
+  sysmem_pa_base: u64;
+  sysmem_pa_cur: u64;
+  sysmem_pa_limit: u64;
+  gpfifo_comp_va: u64;
+  gpfifo_comp_pa: u64;
+  userd_comp_pa: u64;
+  pb_va: u64;
+  pb_pa: u64;
+  comp_put: u64;
+  sem_seq: u64;
+  work_submit_token: u32;
+  gsp_tx_seq: u32;
+  gsp_rpc_seq: u32;
+  internal_client: u32;
+  internal_device: u32;
+  internal_subdevice: u32;
+  mthdbuf_size: u32;
+  wpr: WprLayout;
+}
+
+// Honest hardware telemetry snapshot for HUD / power / thermal monitoring.
+GpuTelemetry :: struct {
+  valid: bool;
+  temp_c: u32;
+  pstate: u32;
+  gr_busy_samples: u64;
+  gr_total_samples: u64;
+  vram_total_bytes: u64;
+  vram_used_bytes: u64;
+  pmc_boot_0: u32;
+  pmc_boot_42: u32;
+}
+
+// Compute kernel launch descriptor used by `fill_launch` to populate QMD v03_00 (256 B).
+LaunchDesc :: struct {
+  prog_va: u64;
+  prog_size: u64;
+  cbuf0_gpu_va: u64;
+  regs_per_thread: u32;
+  shmem_bytes: u32;
+  grid_x: u32;
+  grid_y: u32;
+  grid_z: u32;
+  block_x: u32;
+  block_y: u32;
+  block_z: u32;
+  release_va: u64;
+  release_val: u64;
+  enable_release: bool;
+  // 0x86 (SM86) or 0x89 (SM89); 0 lets driver fill from device.classes.sass_version.
+  sass_version: u32;
+}
+
+// Typed allocation request & result.
+GpuAllocDesc :: struct {
+  bytes: u64;
+  flags: u32;
+}
+
+// Typed DMA copy request (0xC7B5).
+GpuDmaCopyDesc :: struct {
+  dst_va: u64;
+  src_va: u64;
+  bytes: u64;
+}
+
+// Typed compute pushbuffer submission request (0xC56F GPFIFO + BAR0 doorbell).
+GpuSubmitDesc :: struct {
+  pb_va: u64;
+  dwords: u32;
+}
+
+// Typed coherent 64-bit semaphore wait descriptor.
+GpuWaitDesc :: struct {
+  sem_cpu_pa: u64;
+  target_val: u64;
+  timeout_tsc: u64;
+}
+
+// Fail-closed result returned by HAL operations.
+GpuOpsResult :: struct {
+  ok: bool;
+  value: u64;
+  err: GpuErr;
+}
+
+gpu_ops_ok :: (val: u64) -> GpuOpsResult #effects(computes) {
+  return GpuOpsResult.{ ok = true, value = val, err = GpuErr.ok };
+}
+
+gpu_ops_err :: (err: GpuErr) -> GpuOpsResult #effects(computes) {
+  return GpuOpsResult.{ ok = false, value = 0, err = err };
+}
+
+gpu_arch_name :: (arch: GpuArch) -> string #effects(computes) {
+  if arch == GpuArch.ampere_sm86 { return "ampere_sm86"; }
+  if arch == GpuArch.ada_sm89 { return "ada_sm89"; }
+  return "unsupported";
+}
+
+gpu_op_name :: (op: GpuOp) -> string #effects(computes) {
+  if op == GpuOp.probe_pci { return "probe_pci"; }
+  if op == GpuOp.init_hw { return "init_hw"; }
+  if op == GpuOp.alloc { return "alloc"; }
+  if op == GpuOp.dma_copy { return "dma_copy"; }
+  if op == GpuOp.submit_compute { return "submit_compute"; }
+  if op == GpuOp.wait_u64 { return "wait_u64"; }
+  if op == GpuOp.fill_launch { return "fill_launch"; }
+  return "query_telemetry";
+}
+
+gpu_state_ready :: (st: GpuDeviceState) -> bool #effects(computes) {
+  return st.present && st.initialized && st.classes.valid && st.bar0 != 0;
+}
+
+gpu_launch_default :: (
+  prog_va: u64,
+  prog_size: u64,
+  cbuf0_gpu_va: u64,
+  regs: u32,
+  shmem: u32,
+  grid_x: u32,
+  block_x: u32
+) -> LaunchDesc #effects(computes) {
+  return LaunchDesc.{
+    prog_va = prog_va,
+    prog_size = prog_size,
+    cbuf0_gpu_va = cbuf0_gpu_va,
+    regs_per_thread = regs,
+    shmem_bytes = shmem,
+    grid_x = grid_x,
+    grid_y = 1,
+    grid_z = 1,
+    block_x = block_x,
+    block_y = 1,
+    block_z = 1,
+    release_va = 0,
+    release_val = 0,
+    enable_release = false,
+    sass_version = 0,
+  };
+}
+
+gpu_telemetry_busy_pct :: (t: GpuTelemetry) -> u32 #effects(traps) {
+  if !t.valid || t.gr_total_samples == 0 {
+    return 0;
+  }
+  busy := ifx t.gr_busy_samples > t.gr_total_samples then t.gr_total_samples else t.gr_busy_samples;
+  return cast(u32)((busy * 100) / t.gr_total_samples);
+}
+
+#test "GPU HAL defaults fail closed and helpers round-trip cleanly" {
+  st: GpuDeviceState;
+  #assert !st.present && !st.initialized && !st.classes.valid && !gpu_state_ready(st);
+  #assert st.arch == GpuArch.unsupported;
+
+  sku: GpuSku;
+  #assert !sku.valid && sku.arch == GpuArch.unsupported;
+
+  tel: GpuTelemetry;
+  #assert !tel.valid && gpu_telemetry_busy_pct(tel) == 0;
+
+  tel_live := GpuTelemetry.{
+    valid = true,
+    temp_c = 54,
+    pstate = 0,
+    gr_busy_samples = 75,
+    gr_total_samples = 100,
+    vram_total_bytes = 16 * 1024 * 1024 * 1024,
+    vram_used_bytes = 2 * 1024 * 1024 * 1024,
+    pmc_boot_0 = 0x193000A1,
+    pmc_boot_42 = 0x193000A1,
+  };
+  #assert gpu_telemetry_busy_pct(tel_live) == 75;
+
+  r_ok := gpu_ops_ok(0x2000000000);
+  #assert r_ok.ok && r_ok.value == 0x2000000000 && r_ok.err == GpuErr.ok;
+  r_err := gpu_ops_err(GpuErr.gmmu_failed);
+  #assert !r_err.ok && r_err.value == 0 && r_err.err == GpuErr.gmmu_failed;
+
+  #assert gpu_arch_name(GpuArch.ampere_sm86) == "ampere_sm86";
+  #assert gpu_arch_name(GpuArch.ada_sm89) == "ada_sm89";
+  #assert gpu_arch_name(GpuArch.unsupported) == "unsupported";
+
+  #assert gpu_op_name(GpuOp.probe_pci) == "probe_pci";
+  #assert gpu_op_name(GpuOp.init_hw) == "init_hw";
+  #assert gpu_op_name(GpuOp.alloc) == "alloc";
+  #assert gpu_op_name(GpuOp.dma_copy) == "dma_copy";
+  #assert gpu_op_name(GpuOp.submit_compute) == "submit_compute";
+  #assert gpu_op_name(GpuOp.wait_u64) == "wait_u64";
+  #assert gpu_op_name(GpuOp.fill_launch) == "fill_launch";
+  #assert gpu_op_name(GpuOp.query_telemetry) == "query_telemetry";
+
+  ld := gpu_launch_default(0x1000040000, 512, 0x1000030100, 16, 1024, 1, 256);
+  #assert ld.prog_va == 0x1000040000 && ld.block_x == 256 && ld.grid_y == 1 && !ld.enable_release;
+}

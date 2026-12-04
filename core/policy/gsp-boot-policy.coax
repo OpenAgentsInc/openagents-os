@@ -1,0 +1,730 @@
+// OpenAgents OS: Bare-metal NVIDIA GA10x/AD10x GSP boot & memory admission policy (#authority).
+// Pure, fail-closed rules verified with #test/#forall and 0 surviving mutants:
+//   1. PCI SKU classification & class selection (Ampere SM86 vs Ada SM89).
+//   2. Downward WPR2 boundary layout & alignment verification.
+//   3. 48-bit 5-level Ampere/Ada GMMU v2 arena, VA/PA/aperture, alignment, and conflict admission.
+//   4. R610 63-slot SPSC RPC queue index, wraparound, RX header, and fragmentation bounds.
+#authority;
+
+// ---- PCI vendor, classes, and QMD/SASS constants ----
+
+GSP_VENDOR_NVIDIA :: 0x10DE;
+GSP_CLASS_GPFIFO :: 0xC56F;
+GSP_CLASS_DMA_COPY :: 0xC7B5;
+GSP_CLASS_AMPERE_COMPUTE :: 0xC7C0;
+GSP_CLASS_ADA_COMPUTE :: 0xC9C0;
+GSP_SASS_SM86 :: 0x86;
+GSP_SASS_SM89 :: 0x89;
+GSP_QMD_MAJOR_V3 :: 3;
+
+// ---- WPR2 downward-layout constants ----
+
+WPR_PAGE_4K :: 0x1000;
+WPR_ALIGN_64K :: 0x10000;
+WPR_ALIGN_128K :: 0x20000;
+WPR_ALIGN_1M :: 0x100000;
+U64_MAX_VAL :: (cast(u64)0xFFFFFFFF << 32) | 0xFFFFFFFF;
+U64_ALIGN8_MASK :: U64_MAX_VAL - 7;
+
+// ---- GMMU v2 constants ----
+
+GMMU_DATA_AP_FB :: 0;
+GMMU_DATA_AP_SYS_COH :: 2;
+GMMU_TBL_AP_FB :: 1;
+GMMU_TBL_AP_SYS_COH :: 2;
+GMMU_POLICY_NO_ATS :: 0;
+GMMU_POLICY_UVM_VOL :: 1;
+GMMU_SHIFT_4K :: 12;
+GMMU_SHIFT_2M :: 21;
+GMMU_VA_BITS :: 48;
+GMMU_FB_PA_BITS :: 37;
+GMMU_SYS_PA_BITS :: 58;
+
+// ---- R610 SPSC RPC queue & fragmentation constants ----
+
+R610_RPC_HDR_TOTAL :: 48;
+R610_RPC_MAX_PAYLOAD :: 65488;
+R610_RPC_MAX_WIRE :: 65536;
+R610_RPC_MAX_WIRE_QWORDS :: 8192;
+R610_RPC_FN_CONTINUATION :: 71;
+R610_QUEUE_SLOTS :: 63;
+R610_QUEUE_USABLE_SLOTS :: 62;
+R610_QUEUE_PAGE_BYTES :: 4096;
+R610_QUEUE_TOTAL_BYTES :: 0x40000;
+R610_QUEUE_RX_DW_MIN :: 8;
+R610_QUEUE_RX_DW_MAX :: 1023;
+
+// ---- Core policy types ----
+
+// Zero-initialized fails closed (`unsupported == 0`).
+GpuArch :: enum u8 {
+  unsupported = 0;
+  ampere_sm86 = 1;
+  ada_sm89 = 2;
+}
+
+GpuClassSet :: struct {
+  valid: bool;
+  arch: GpuArch;
+  gpfifo_class: u32;
+  dma_copy_class: u32;
+  compute_class: u32;
+  sass_version: u32;
+  qmd_major: u32;
+}
+
+WprLayoutInput :: struct {
+  usable_fb: u64;
+  vga_workspace: u64;
+  mmu_lock_lo: u64;
+  end_margin: u64;
+  boot_bin_size: u64;
+  gsp_fw_size: u64;
+  gsp_heap_size: u64;
+  non_wpr_size: u64;
+}
+
+WprLayout :: struct {
+  ok: bool;
+  vga_workspace: u64;
+  wpr_end: u64;
+  frts_offset: u64;
+  boot_bin_offset: u64;
+  gsp_fw_offset: u64;
+  gsp_heap_offset: u64;
+  wpr_start: u64;
+  non_wpr_offset: u64;
+}
+
+// ---- 1. PCI SKU classification & class selection ----
+
+gsp_classify_pci :: (vendor_id: u16, device_id: u16) -> GpuArch #effects(computes) {
+  if vendor_id != GSP_VENDOR_NVIDIA {
+    return GpuArch.unsupported;
+  }
+  // Ampere GA102 (RTX 3090/3090 Ti/3080 Ti/3080/A6000/A5000/A4500/A40),
+  // GA104 (RTX 3070 Ti/3070/3060 Ti/A4000), GA106 (RTX 3060).
+  if device_id == 0x2204 || device_id == 0x2203 || device_id == 0x2208 ||
+     device_id == 0x220A || device_id == 0x2206 || device_id == 0x2216 ||
+     device_id == 0x2230 || device_id == 0x2231 || device_id == 0x2232 ||
+     device_id == 0x2235 || device_id == 0x2482 || device_id == 0x2484 ||
+     device_id == 0x2488 || device_id == 0x2486 || device_id == 0x2489 ||
+     device_id == 0x24B0 || device_id == 0x2503 || device_id == 0x2504 {
+    return GpuArch.ampere_sm86;
+  }
+  // Ada Lovelace AD102 (RTX 4090/4090 D/6000 Ada/5880 Ada/L40/L40S),
+  // AD103 (RTX 4080 Super/4080/4070 Ti Super/5000 Ada),
+  // AD104 (RTX 4070 Ti/4070 Super/4070/4500 Ada/4000 Ada/L4).
+  if device_id == 0x2684 || device_id == 0x2685 || device_id == 0x26B1 ||
+     device_id == 0x26B5 || device_id == 0x26B8 || device_id == 0x26B9 ||
+     device_id == 0x2702 || device_id == 0x2704 || device_id == 0x2705 ||
+     device_id == 0x2730 || device_id == 0x2782 || device_id == 0x2783 ||
+     device_id == 0x2786 || device_id == 0x27B0 || device_id == 0x27B1 ||
+     device_id == 0x27B8 {
+    return GpuArch.ada_sm89;
+  }
+  return GpuArch.unsupported;
+}
+
+gsp_select_classes :: (arch: GpuArch) -> GpuClassSet #effects(computes) {
+  if arch == GpuArch.ampere_sm86 {
+    return GpuClassSet.{
+      valid = true,
+      arch = GpuArch.ampere_sm86,
+      gpfifo_class = GSP_CLASS_GPFIFO,
+      dma_copy_class = GSP_CLASS_DMA_COPY,
+      compute_class = GSP_CLASS_AMPERE_COMPUTE,
+      sass_version = GSP_SASS_SM86,
+      qmd_major = GSP_QMD_MAJOR_V3,
+    };
+  }
+  if arch == GpuArch.ada_sm89 {
+    return GpuClassSet.{
+      valid = true,
+      arch = GpuArch.ada_sm89,
+      gpfifo_class = GSP_CLASS_GPFIFO,
+      dma_copy_class = GSP_CLASS_DMA_COPY,
+      compute_class = GSP_CLASS_ADA_COMPUTE,
+      sass_version = GSP_SASS_SM89,
+      qmd_major = GSP_QMD_MAJOR_V3,
+    };
+  }
+  empty: GpuClassSet;
+  return empty;
+}
+
+// ---- 2. Downward WPR2 boundary layout ----
+
+wpr_align_down :: (val: u64, align: u64) -> u64 #effects(traps) {
+  return val - (val % align);
+}
+
+gsp_compute_wpr_layout :: (inp: WprLayoutInput) -> WprLayout #effects(traps) {
+  fail: WprLayout;
+  if inp.usable_fb < WPR_ALIGN_1M { // mutant: equivalent — usable_fb <= 1 MiB yields wpr_end < 1 MiB and still fails below
+    return fail;
+  }
+  vga_default := inp.usable_fb - WPR_ALIGN_1M;
+  vga_ws := vga_default;
+  if inp.vga_workspace != 0 {
+    if inp.vga_workspace >= inp.usable_fb {
+      return fail;
+    }
+    if inp.vga_workspace >= vga_default {
+      vga_ws = inp.vga_workspace;
+    } else {
+      vga_ws = inp.usable_fb - WPR_ALIGN_128K;
+    }
+  }
+
+  top := vga_ws;
+  if inp.mmu_lock_lo != 0 && inp.mmu_lock_lo < top { // mutant: equivalent — assigning top = top when equal is a no-op
+    top = inp.mmu_lock_lo;
+  }
+  if top < inp.end_margin { // mutant: equivalent — top == end_margin yields wpr_end == 0 < 1 MiB and still fails below
+    return fail;
+  }
+  wpr_end := wpr_align_down(top - inp.end_margin, WPR_ALIGN_128K);
+  if wpr_end < WPR_ALIGN_1M { // mutant: equivalent — wpr_end <= 1 MiB yields frts <= 1 and gsp_heap == 0 < 1 MiB and still fails below
+    return fail;
+  }
+  frts_offset := wpr_end - WPR_ALIGN_1M;
+  if frts_offset < inp.boot_bin_size { // mutant: equivalent — equality yields boot_bin_offset == 0 and gsp_heap_offset == 0 < 1 MiB
+    return fail;
+  }
+  boot_bin_offset := wpr_align_down(frts_offset - inp.boot_bin_size, WPR_PAGE_4K);
+  if boot_bin_offset < inp.gsp_fw_size { // mutant: equivalent — equality yields gsp_fw_offset == 0 and gsp_heap_offset == 0 < 1 MiB
+    return fail;
+  }
+  gsp_fw_offset := wpr_align_down(boot_bin_offset - inp.gsp_fw_size, WPR_ALIGN_64K);
+  if gsp_fw_offset < inp.gsp_heap_size { // mutant: equivalent — equality yields gsp_heap_offset == 0 < 1 MiB
+    return fail;
+  }
+  gsp_heap_offset := wpr_align_down(gsp_fw_offset - inp.gsp_heap_size, WPR_ALIGN_1M);
+  if gsp_heap_offset < WPR_ALIGN_1M {
+    return fail;
+  }
+  wpr_start := gsp_heap_offset - WPR_ALIGN_1M;
+  // Since wpr_start is 1 MiB aligned and <= U64_MAX - 2 MiB, non_wpr_size <= wpr_start guarantees no +0xFFFFF overflow.
+  if inp.non_wpr_size > wpr_start {
+    return fail;
+  }
+  non_wpr_aligned := wpr_align_down(inp.non_wpr_size + (WPR_ALIGN_1M - 1), WPR_ALIGN_1M);
+  non_wpr_offset := wpr_start - non_wpr_aligned;
+
+  return WprLayout.{
+    ok = true,
+    vga_workspace = vga_ws,
+    wpr_end = wpr_end,
+    frts_offset = frts_offset,
+    boot_bin_offset = boot_bin_offset,
+    gsp_fw_offset = gsp_fw_offset,
+    gsp_heap_offset = gsp_heap_offset,
+    wpr_start = wpr_start,
+    non_wpr_offset = non_wpr_offset,
+  };
+}
+
+// ---- 3. Ampere/Ada GMMU v2 admission ----
+
+gsp_admit_gmmu_arena :: (dma_base: u64, page_cap: u64, table_ap: u64, policy: u64) -> bool #effects(traps) {
+  if policy > GMMU_POLICY_UVM_VOL {
+    return false;
+  }
+  if page_cap == 0 || (page_cap >> 40) != 0 {
+    return false;
+  }
+  if (dma_base & 0xFFF) != 0 {
+    return false;
+  }
+  // base_page < 2^52 and page_cap < 2^40 so end_page cannot overflow u64.
+  end_page := (dma_base >> 12) + page_cap;
+  if table_ap == GMMU_TBL_AP_FB {
+    return end_page <= (cast(u64)1 << (GMMU_FB_PA_BITS - 12));
+  }
+  if table_ap == GMMU_TBL_AP_SYS_COH {
+    return end_page <= (cast(u64)1 << (GMMU_SYS_PA_BITS - 12));
+  }
+  return false;
+}
+
+gsp_admit_gmmu_map :: (va: u64, pa: u64, leaf_shift: u32, aperture: u32, is_volatile: u32) -> bool #effects(traps) {
+  if (va >> GMMU_VA_BITS) != 0 {
+    return false;
+  }
+  if leaf_shift != GMMU_SHIFT_4K && leaf_shift != GMMU_SHIFT_2M {
+    return false;
+  }
+  align_mask := (cast(u64)1 << cast(u64)leaf_shift) - 1;
+  if ((va | pa) & align_mask) != 0 {
+    return false;
+  }
+  if is_volatile > 1 {
+    return false;
+  }
+  if aperture == GMMU_DATA_AP_FB {
+    return (pa >> GMMU_FB_PA_BITS) == 0;
+  }
+  if aperture == GMMU_DATA_AP_SYS_COH {
+    return (pa >> GMMU_SYS_PA_BITS) == 0;
+  }
+  return false;
+}
+
+gsp_admit_gmmu_no_conflict :: (pd0_lo: u64, pd0_hi: u64, leaf_shift: u32) -> bool #effects(computes) {
+  if (pd0_lo & 1) != 0 {
+    return false;
+  }
+  if leaf_shift == GMMU_SHIFT_2M && pd0_hi != 0 {
+    return false;
+  }
+  return true;
+}
+
+// ---- 4. 63-slot SPSC RPC queue & fragmentation admission ----
+
+gsp_rpc_padded_wire_size :: (body_len: u64) -> u64 #effects(traps) {
+  if body_len > R610_RPC_MAX_PAYLOAD {
+    return 0;
+  }
+  raw := body_len + R610_RPC_HDR_TOTAL;
+  return (raw + 7) & U64_ALIGN8_MASK;
+}
+
+gsp_rpc_slots_needed :: (wire_bytes: u64) -> u32 #effects(traps) {
+  if wire_bytes < R610_RPC_HDR_TOTAL || (wire_bytes & 7) != 0 || (wire_bytes >> 3) > R610_RPC_MAX_WIRE_QWORDS {
+    return 0;
+  }
+  return cast(u32)((wire_bytes + (R610_QUEUE_PAGE_BYTES - 1)) >> 12);
+}
+
+gsp_queue_rx_off_valid :: (rx_off: u32) -> bool #effects(traps) {
+  if (rx_off & 3) != 0 {
+    return false;
+  }
+  dw := rx_off >> 2;
+  return dw >= R610_QUEUE_RX_DW_MIN && dw <= R610_QUEUE_RX_DW_MAX;
+}
+
+gsp_queue_used_slots :: (write_idx: u32, read_idx: u32) -> u32 #effects(traps) {
+  if write_idx >= read_idx {
+    return write_idx - read_idx;
+  }
+  return write_idx + R610_QUEUE_SLOTS - read_idx;
+}
+
+gsp_queue_can_push :: (write_idx: u32, read_idx: u32, need_slots: u32) -> bool #effects(traps) {
+  if write_idx >= R610_QUEUE_SLOTS || read_idx >= R610_QUEUE_SLOTS || need_slots == 0 {
+    return false;
+  }
+  used := gsp_queue_used_slots(write_idx, read_idx);
+  free_slots := R610_QUEUE_USABLE_SLOTS - used;
+  return need_slots <= free_slots;
+}
+
+gsp_queue_can_pop :: (write_idx: u32, read_idx: u32, msg_slots: u32) -> bool #effects(traps) {
+  if write_idx >= R610_QUEUE_SLOTS || read_idx >= R610_QUEUE_SLOTS || msg_slots == 0 {
+    return false;
+  }
+  used := gsp_queue_used_slots(write_idx, read_idx);
+  return msg_slots <= used;
+}
+
+gsp_queue_advance :: (idx: u32, slots: u32) -> u32 #effects(traps) {
+  next := idx + slots;
+  if next >= R610_QUEUE_SLOTS {
+    return next - R610_QUEUE_SLOTS;
+  }
+  return next;
+}
+
+gsp_rpc_frag_chunk :: (remaining: u64) -> u64 #effects(computes) {
+  if remaining > R610_RPC_MAX_PAYLOAD { // mutant: equivalent — both branches return R610_RPC_MAX_PAYLOAD on equality
+    return R610_RPC_MAX_PAYLOAD;
+  }
+  return remaining;
+}
+
+gsp_rpc_frag_fn :: (orig_fn: u32, emitted_count: u32) -> u32 #effects(computes) {
+  if emitted_count == 0 {
+    return orig_fn;
+  }
+  return R610_RPC_FN_CONTINUATION;
+}
+
+// ---- Exhaustive #test & #forall suite (0 surviving mutants) ----
+
+#test "PCI SKU classification covers all GA10x and AD10x IDs and rejects neighbors/vendors" {
+  // Non-NVIDIA vendor rejected even with RTX 3090 / 4080 device IDs.
+  #assert gsp_classify_pci(0x10DF, 0x2204) == GpuArch.unsupported;
+  #assert gsp_classify_pci(0x10DD, 0x2704) == GpuArch.unsupported;
+  #assert gsp_classify_pci(0x8086, 0x2204) == GpuArch.unsupported;
+
+  // All Ampere GA10x SKUs.
+  ga_ids: [18] u16 = [18] u16.[
+    0x2204, 0x2203, 0x2208, 0x220A, 0x2206, 0x2216,
+    0x2230, 0x2231, 0x2232, 0x2235, 0x2482, 0x2484,
+    0x2488, 0x2486, 0x2489, 0x24B0, 0x2503, 0x2504,
+  ];
+  for i: 0..<18 {
+    #assert gsp_classify_pci(0x10DE, ga_ids[i]) == GpuArch.ampere_sm86;
+  }
+
+  // All Ada AD10x SKUs.
+  ad_ids: [16] u16 = [16] u16.[
+    0x2684, 0x2685, 0x26B1, 0x26B5, 0x26B8, 0x26B9,
+    0x2702, 0x2704, 0x2705, 0x2730, 0x2782, 0x2783,
+    0x2786, 0x27B0, 0x27B1, 0x27B8,
+  ];
+  for i: 0..<16 {
+    #assert gsp_classify_pci(0x10DE, ad_ids[i]) == GpuArch.ada_sm89;
+  }
+
+  // Reject unsupported / neighboring IDs so every device_id check is live.
+  bad_ids: [22] u16 = [22] u16.[
+    0x0000, 0x2202, 0x2205, 0x2207, 0x2209, 0x220B,
+    0x2215, 0x2217, 0x222F, 0x2233, 0x2234, 0x2236,
+    0x2481, 0x2483, 0x2485, 0x2487, 0x248A, 0x24AF,
+    0x24B1, 0x2502, 0x2505, 0x2683,
+  ];
+  for i: 0..<22 {
+    #assert gsp_classify_pci(0x10DE, bad_ids[i]) == GpuArch.unsupported;
+  }
+  bad_ad: [14] u16 = [14] u16.[
+    0x2686, 0x26B0, 0x26B2, 0x26B4, 0x26B6, 0x26B7, 0x26BA,
+    0x2701, 0x2703, 0x2706, 0x272F, 0x2731, 0x2781, 0x2784,
+  ];
+  for i: 0..<14 {
+    #assert gsp_classify_pci(0x10DE, bad_ad[i]) == GpuArch.unsupported;
+  }
+  bad_ad2: [7] u16 = [7] u16.[0x2785, 0x2787, 0x27AF, 0x27B2, 0x27B7, 0x27B9, 0x2900];
+  for i: 0..<7 {
+    #assert gsp_classify_pci(0x10DE, bad_ad2[i]) == GpuArch.unsupported;
+  }
+}
+
+#test "class selection returns exact Ampere and Ada compute/DMA/GPFIFO/SASS values" {
+  amp := gsp_select_classes(GpuArch.ampere_sm86);
+  #assert amp.valid && amp.arch == GpuArch.ampere_sm86;
+  #assert amp.gpfifo_class == 0xC56F && amp.dma_copy_class == 0xC7B5;
+  #assert amp.compute_class == 0xC7C0 && amp.sass_version == 0x86 && amp.qmd_major == 3;
+
+  ada := gsp_select_classes(GpuArch.ada_sm89);
+  #assert ada.valid && ada.arch == GpuArch.ada_sm89;
+  #assert ada.gpfifo_class == 0xC56F && ada.dma_copy_class == 0xC7B5;
+  #assert ada.compute_class == 0xC9C0 && ada.sass_version == 0x89 && ada.qmd_major == 3;
+
+  none := gsp_select_classes(GpuArch.unsupported);
+  #assert !none.valid && none.arch == GpuArch.unsupported;
+  #assert none.gpfifo_class == 0 && none.dma_copy_class == 0 && none.compute_class == 0;
+  #assert none.sass_version == 0 && none.qmd_major == 0;
+}
+
+#test "downward WPR2 layout matches R610 24 GiB golden values and enforces every boundary" {
+  // Golden RTX 3090 24 GiB layout from R610 bring-up.
+  inp := WprLayoutInput.{
+    usable_fb = 24 * 1024 * 1024 * 1024,
+    vga_workspace = 0,
+    mmu_lock_lo = 0,
+    end_margin = 0,
+    boot_bin_size = 24576,
+    gsp_fw_size = 0x5053000,
+    gsp_heap_size = 129 * 1024 * 1024,
+    non_wpr_size = 1 * 1024 * 1024,
+  };
+  l := gsp_compute_wpr_layout(inp);
+  #assert l.ok;
+  #assert l.vga_workspace == 0x5FFF00000;
+  #assert l.wpr_end == 0x5FFF00000;
+  #assert l.frts_offset == 0x5FFE00000;
+  #assert l.boot_bin_offset == 0x5FFDFA000;
+  #assert l.gsp_fw_offset == 0x5FADA0000;
+  #assert l.gsp_heap_offset == 0x5F2C00000;
+  #assert l.wpr_start == 0x5F2B00000;
+  #assert l.non_wpr_offset == 0x5F2A00000;
+
+  // Explicit VGA workspace >= vga_default is honored; < vga_default falls back to usable_fb - 128 KiB.
+  inp_vga_hi := inp;
+  inp_vga_hi.vga_workspace = 0x5FFF40000;
+  l_hi := gsp_compute_wpr_layout(inp_vga_hi);
+  #assert l_hi.ok && l_hi.vga_workspace == 0x5FFF40000 && l_hi.wpr_end == 0x5FFF40000;
+
+  inp_vga_eq := inp;
+  inp_vga_eq.vga_workspace = 0x5FFF00000;
+  l_eq := gsp_compute_wpr_layout(inp_vga_eq);
+  #assert l_eq.ok && l_eq.vga_workspace == 0x5FFF00000;
+
+  inp_vga_lo := inp;
+  inp_vga_lo.vga_workspace = 0x5FFEFFFFF;
+  l_lo := gsp_compute_wpr_layout(inp_vga_lo);
+  #assert l_lo.ok && l_lo.vga_workspace == 0x5FFFE0000 && l_lo.wpr_end == 0x5FFFE0000;
+
+  // vga_workspace >= usable_fb rejected.
+  inp_vga_bad := inp;
+  inp_vga_bad.vga_workspace = inp.usable_fb;
+  #assert !gsp_compute_wpr_layout(inp_vga_bad).ok;
+
+  // mmu_lock_lo clamps top only when non-zero and < vga_ws; unaligned end_margin rounds down to 128 KiB.
+  inp_lock := inp;
+  inp_lock.mmu_lock_lo = 0x5FFE50000;
+  inp_lock.end_margin = 0x10001;
+  l_lock := gsp_compute_wpr_layout(inp_lock);
+  #assert l_lock.ok && l_lock.wpr_end == 0x5FFE20000;
+
+  inp_lock_hi := inp;
+  inp_lock_hi.mmu_lock_lo = 0x5FFF80000;
+  l_lock_hi := gsp_compute_wpr_layout(inp_lock_hi);
+  #assert l_lock_hi.ok && l_lock_hi.wpr_end == 0x5FFF00000;
+
+  // Non-aligned boot_bin, fw_size, heap_size, and non_wpr_size verify rounding directions.
+  inp_unaligned := WprLayoutInput.{
+    usable_fb = 0x1000000,
+    vga_workspace = 0,
+    mmu_lock_lo = 0,
+    end_margin = 1,
+    boot_bin_size = 1,
+    gsp_fw_size = 1,
+    gsp_heap_size = 1,
+    non_wpr_size = 1,
+  };
+  l_u := gsp_compute_wpr_layout(inp_unaligned);
+  #assert l_u.ok;
+  #assert l_u.wpr_end == 0xEE0000;
+  #assert l_u.frts_offset == 0xDE0000;
+  #assert l_u.boot_bin_offset == 0xDDF000;
+  #assert l_u.gsp_fw_offset == 0xDD0000;
+  #assert l_u.gsp_heap_offset == 0xD00000;
+  #assert l_u.wpr_start == 0xC00000;
+  #assert l_u.non_wpr_offset == 0xB00000;
+
+  // Exact-zero remaining boundaries succeed; 1 byte over each fails.
+  // usable_fb < 1 MiB fails; usable_fb == 0x300000 with zero sizes hits exact 0 at wpr_start.
+  zero_min := WprLayoutInput.{
+    usable_fb = 0x300000,
+    vga_workspace = 0,
+    mmu_lock_lo = 0,
+    end_margin = 0,
+    boot_bin_size = 0,
+    gsp_fw_size = 0,
+    gsp_heap_size = 0,
+    non_wpr_size = 0,
+  };
+  l_zm := gsp_compute_wpr_layout(zero_min);
+  #assert l_zm.ok && l_zm.wpr_start == 0 && l_zm.non_wpr_offset == 0;
+
+  // Usable FB too small (< 1 MiB).
+  bad_fb := zero_min;
+  bad_fb.usable_fb = 0xFFFFF;
+  #assert !gsp_compute_wpr_layout(bad_fb).ok;
+
+  // top < end_margin fails; top == end_margin gives wpr_end == 0 < 1 MiB -> fails.
+  bad_margin := zero_min;
+  bad_margin.end_margin = 0x200001;
+  #assert !gsp_compute_wpr_layout(bad_margin).ok;
+  bad_wpr_end := zero_min;
+  bad_wpr_end.end_margin = 0x100001;
+  #assert !gsp_compute_wpr_layout(bad_wpr_end).ok;
+
+  // frts < boot_bin_size fails.
+  bad_bl := zero_min;
+  bad_bl.boot_bin_size = 0x100001;
+  #assert !gsp_compute_wpr_layout(bad_bl).ok;
+
+  // boot_bin < gsp_fw_size fails.
+  bad_fw := zero_min;
+  bad_fw.gsp_fw_size = 0x100001;
+  #assert !gsp_compute_wpr_layout(bad_fw).ok;
+
+  // gsp_fw < gsp_heap_size fails.
+  bad_heap := zero_min;
+  bad_heap.gsp_heap_size = 0x100001;
+  #assert !gsp_compute_wpr_layout(bad_heap).ok;
+
+  // gsp_heap < 1 MiB fails.
+  bad_wpr_start := zero_min;
+  bad_wpr_start.gsp_heap_size = 1;
+  #assert !gsp_compute_wpr_layout(bad_wpr_start).ok;
+
+  // non_wpr_size exact fit vs 1 byte over wpr_start (also checks large u64 values without overflow).
+  exact_nw := zero_min;
+  exact_nw.usable_fb = 0x400000;
+  exact_nw.non_wpr_size = 0x100000;
+  l_enw := gsp_compute_wpr_layout(exact_nw);
+  #assert l_enw.ok && l_enw.wpr_start == 0x100000 && l_enw.non_wpr_offset == 0;
+  bad_nw_ovf := inp;
+  bad_nw_ovf.non_wpr_size = U64_MAX_VAL;
+  #assert !gsp_compute_wpr_layout(bad_nw_ovf).ok;
+  bad_nw_big := zero_min;
+  bad_nw_big.non_wpr_size = 1;
+  #assert !gsp_compute_wpr_layout(bad_nw_big).ok;
+}
+
+#test "GMMU v2 arena, map, and dual-PDE conflict admission" {
+  // Arena admission: policy 0/1 ok, 2 rejected.
+  #assert gsp_admit_gmmu_arena(0x100000, 16, GMMU_TBL_AP_FB, GMMU_POLICY_NO_ATS);
+  #assert gsp_admit_gmmu_arena(0x100000, 16, GMMU_TBL_AP_SYS_COH, GMMU_POLICY_UVM_VOL);
+  #assert !gsp_admit_gmmu_arena(0x100000, 16, GMMU_TBL_AP_FB, 2);
+
+  // Arena page_cap bounds: 0 rejected, 1<<40 rejected, (1<<40)-1 in sysmem if in 58-bit range.
+  #assert !gsp_admit_gmmu_arena(0x1000, 0, GMMU_TBL_AP_FB, 0);
+  #assert !gsp_admit_gmmu_arena(0, cast(u64)1 << 40, GMMU_TBL_AP_SYS_COH, 0);
+  #assert gsp_admit_gmmu_arena(0, (cast(u64)1 << 40) - 1, GMMU_TBL_AP_SYS_COH, 0);
+
+  // Arena alignment & 64-bit overflow check.
+  #assert !gsp_admit_gmmu_arena(0x1001, 1, GMMU_TBL_AP_FB, 0);
+  #assert !gsp_admit_gmmu_arena(U64_MAX_VAL - 0xFFF, 2, GMMU_TBL_AP_SYS_COH, 0);
+  #assert !gsp_admit_gmmu_arena(U64_MAX_VAL - 0xFFF, 1, GMMU_TBL_AP_SYS_COH, 0);
+
+  // Arena PA width boundaries: exact top byte of 37-bit FB and 58-bit sysmem.
+  fb_top := (cast(u64)1 << 37) - 0x1000;
+  #assert gsp_admit_gmmu_arena(fb_top, 1, GMMU_TBL_AP_FB, 0);
+  #assert !gsp_admit_gmmu_arena(fb_top, 2, GMMU_TBL_AP_FB, 0);
+  sys_top := (cast(u64)1 << 58) - 0x1000;
+  #assert gsp_admit_gmmu_arena(sys_top, 1, GMMU_TBL_AP_SYS_COH, 1);
+  #assert !gsp_admit_gmmu_arena(sys_top, 2, GMMU_TBL_AP_SYS_COH, 1);
+  #assert !gsp_admit_gmmu_arena(0x1000, 1, 0, 0);
+  #assert !gsp_admit_gmmu_arena(0x1000, 1, 3, 0);
+
+  // Map admission: valid 4K and 2M on FB and coherent sysmem.
+  #assert gsp_admit_gmmu_map(0x0000FFFFFFFFF000, fb_top, 12, GMMU_DATA_AP_FB, 0);
+  #assert gsp_admit_gmmu_map(0x0000FFFFFFE00000, (cast(u64)1 << 37) - 0x200000, 21, GMMU_DATA_AP_FB, 1);
+  #assert gsp_admit_gmmu_map(0x0000100000000000, sys_top, 12, GMMU_DATA_AP_SYS_COH, 1);
+  #assert gsp_admit_gmmu_map(0x0000100000200000, (cast(u64)1 << 58) - 0x200000, 21, GMMU_DATA_AP_SYS_COH, 0);
+
+  // Map rejections: VA >= 1<<48, bad shift, unaligned VA/PA, bad volatile, bad aperture, PA overflow.
+  #assert !gsp_admit_gmmu_map(cast(u64)1 << 48, 0, 12, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0, 0, 16, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0x1001, 0, 12, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0, 0x1001, 12, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0x100000, 0, 21, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0, 0x100000, 21, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0, 0, 12, GMMU_DATA_AP_FB, 2);
+  #assert !gsp_admit_gmmu_map(0, 0, 12, 1, 0);
+  #assert !gsp_admit_gmmu_map(0, 0, 12, 3, 0);
+  #assert !gsp_admit_gmmu_map(0, cast(u64)1 << 37, 12, GMMU_DATA_AP_FB, 0);
+  #assert !gsp_admit_gmmu_map(0, cast(u64)1 << 58, 12, GMMU_DATA_AP_SYS_COH, 0);
+
+  // Dual-PDE large/small conflict rules.
+  #assert gsp_admit_gmmu_no_conflict(0, 0, 12);
+  #assert gsp_admit_gmmu_no_conflict(0, 0, 21);
+  #assert gsp_admit_gmmu_no_conflict(32, 0x10000, 12);
+  #assert !gsp_admit_gmmu_no_conflict(1, 0, 12);
+  #assert !gsp_admit_gmmu_no_conflict(1, 0, 21);
+  #assert !gsp_admit_gmmu_no_conflict(0, 0x10000, 21);
+}
+
+#test "R610 63-slot SPSC queue and fragmentation rules cover boundaries and wraparound" {
+  // Padded wire size.
+  #assert gsp_rpc_padded_wire_size(0) == 48;
+  #assert gsp_rpc_padded_wire_size(1) == 56;
+  #assert gsp_rpc_padded_wire_size(8) == 56;
+  #assert gsp_rpc_padded_wire_size(9) == 64;
+  #assert gsp_rpc_padded_wire_size(65488) == 65536;
+  #assert gsp_rpc_padded_wire_size(65489) == 0;
+
+  // Slots needed.
+  #assert gsp_rpc_slots_needed(40) == 0;
+  #assert gsp_rpc_slots_needed(48) == 1;
+  #assert gsp_rpc_slots_needed(49) == 0;
+  #assert gsp_rpc_slots_needed(4096) == 1;
+  #assert gsp_rpc_slots_needed(4104) == 2;
+  #assert gsp_rpc_slots_needed(65536) == 16;
+  #assert gsp_rpc_slots_needed(65544) == 0;
+
+  // RX header offset bounds.
+  #assert !gsp_queue_rx_off_valid(28);
+  #assert gsp_queue_rx_off_valid(32);
+  #assert !gsp_queue_rx_off_valid(33);
+  #assert gsp_queue_rx_off_valid(64);
+  #assert gsp_queue_rx_off_valid(4092);
+  #assert !gsp_queue_rx_off_valid(4096);
+
+  // Used slots, push/pop, wraparound, sentinel full slot (62 usable of 63).
+  #assert gsp_queue_used_slots(0, 0) == 0;
+  #assert gsp_queue_used_slots(5, 2) == 3;
+  #assert gsp_queue_used_slots(2, 60) == 5;
+
+  #assert gsp_queue_can_push(0, 0, 62);
+  #assert !gsp_queue_can_push(0, 0, 63);
+  #assert !gsp_queue_can_push(0, 0, 0);
+  #assert !gsp_queue_can_push(62, 0, 1);
+  #assert gsp_queue_can_push(61, 0, 1);
+  #assert !gsp_queue_can_push(61, 0, 2);
+  #assert gsp_queue_can_push(2, 60, 57);
+  #assert !gsp_queue_can_push(2, 60, 58);
+  #assert !gsp_queue_can_push(63, 0, 1);
+  #assert !gsp_queue_can_push(0, 63, 1);
+
+  #assert !gsp_queue_can_pop(0, 0, 1);
+  #assert !gsp_queue_can_pop(5, 0, 0);
+  #assert gsp_queue_can_pop(5, 0, 5);
+  #assert !gsp_queue_can_pop(5, 0, 6);
+  #assert gsp_queue_can_pop(62, 0, 62);
+  #assert !gsp_queue_can_pop(62, 0, 63);
+  #assert gsp_queue_can_pop(2, 60, 5);
+  #assert !gsp_queue_can_pop(2, 60, 6);
+  #assert !gsp_queue_can_pop(63, 0, 1);
+  #assert !gsp_queue_can_pop(1, 63, 1);
+
+  #assert gsp_queue_advance(0, 1) == 1;
+  #assert gsp_queue_advance(62, 1) == 0;
+  #assert gsp_queue_advance(60, 5) == 2;
+  #assert gsp_queue_advance(0, 62) == 62;
+
+  // Fragmentation chunking and continuation function 71.
+  #assert gsp_rpc_frag_chunk(0) == 0;
+  #assert gsp_rpc_frag_chunk(65488) == 65488;
+  #assert gsp_rpc_frag_chunk(65489) == 65488;
+  #assert gsp_rpc_frag_fn(76, 0) == 76;
+  #assert gsp_rpc_frag_fn(76, 1) == 71;
+  #assert gsp_rpc_frag_fn(103, 5) == 71;
+}
+
+#forall "63-slot queue push and pop preserve non-overlapping capacity invariant" w: 0..<63, r: 0..<63 {
+  used := gsp_queue_used_slots(cast(u32)w, cast(u32)r);
+  #assert used <= R610_QUEUE_USABLE_SLOTS;
+  free := R610_QUEUE_USABLE_SLOTS - used;
+  if free > 0 {
+    #assert gsp_queue_can_push(cast(u32)w, cast(u32)r, free);
+    #assert !gsp_queue_can_push(cast(u32)w, cast(u32)r, free + 1);
+  } else {
+    #assert !gsp_queue_can_push(cast(u32)w, cast(u32)r, 1);
+  }
+  if used > 0 {
+    #assert gsp_queue_can_pop(cast(u32)w, cast(u32)r, used);
+    #assert !gsp_queue_can_pop(cast(u32)w, cast(u32)r, used + 1);
+  } else {
+    #assert !gsp_queue_can_pop(cast(u32)w, cast(u32)r, 1);
+  }
+}
+
+#forall "WPR2 layout boundaries are strictly ordered and aligned for all valid FB sizes" gib: 1..<9, extra: 0..<3 {
+  fb := cast(u64)gib * 1024 * 1024 * 1024;
+  inp := WprLayoutInput.{
+    usable_fb = fb,
+    vga_workspace = 0,
+    mmu_lock_lo = 0,
+    end_margin = cast(u64)extra * 0x10001,
+    boot_bin_size = 24576 + cast(u64)extra * 17,
+    gsp_fw_size = 0x5053000,
+    gsp_heap_size = 129 * 1024 * 1024,
+    non_wpr_size = 1 * 1024 * 1024 + cast(u64)extra,
+  };
+  l := gsp_compute_wpr_layout(inp);
+  #assert l.ok;
+  #assert l.non_wpr_offset < l.wpr_start;
+  #assert l.wpr_start < l.gsp_heap_offset;
+  #assert l.gsp_heap_offset < l.gsp_fw_offset;
+  #assert l.gsp_fw_offset < l.boot_bin_offset;
+  #assert l.boot_bin_offset < l.frts_offset;
+  #assert l.frts_offset < l.wpr_end;
+  #assert l.wpr_end <= l.vga_workspace;
+  #assert l.vga_workspace < fb;
+  #assert (l.wpr_end & 0x1FFFF) == 0;
+  #assert (l.frts_offset & 0x1FFFF) == 0;
+  #assert (l.boot_bin_offset & 0xFFF) == 0;
+  #assert (l.gsp_fw_offset & 0xFFFF) == 0;
+  #assert (l.gsp_heap_offset & 0xFFFFF) == 0;
+  #assert (l.wpr_start & 0xFFFFF) == 0;
+  #assert (l.non_wpr_offset & 0xFFFFF) == 0;
+}

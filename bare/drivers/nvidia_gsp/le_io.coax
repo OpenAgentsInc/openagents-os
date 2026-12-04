@@ -1,0 +1,90 @@
+// OpenAgents OS: Bounds-checked freestanding little-endian byte codecs for bare-metal drivers.
+// Pure safe Coax over slices (`[] u8` / `[] const u8`), zero raw pointers, zero libc.
+
+le_rd16 :: (buf: [] const u8, off: int) -> u16 #effects(reads, traps) {
+  b0 := cast(u16)buf[off];
+  b1 := cast(u16)buf[off + 1];
+  return b0 | (b1 << 8);
+}
+
+le_rd32 :: (buf: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  b0 := cast(u32)buf[off];
+  b1 := cast(u32)buf[off + 1];
+  b2 := cast(u32)buf[off + 2];
+  b3 := cast(u32)buf[off + 3];
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+le_rd64 :: (buf: [] const u8, off: int) -> u64 #effects(reads, traps) {
+  lo := cast(u64)le_rd32(buf, off);
+  hi := cast(u64)le_rd32(buf, off + 4);
+  return lo | (hi << 32);
+}
+
+le_wr16 :: (buf: [] u8, off: int, v: u16) #effects(writes, traps) {
+  buf[off] = cast(u8)(v & 0xFF);
+  buf[off + 1] = cast(u8)((v >> 8) & 0xFF);
+}
+
+le_wr32 :: (buf: [] u8, off: int, v: u32) #effects(writes, traps) {
+  buf[off] = cast(u8)(v & 0xFF);
+  buf[off + 1] = cast(u8)((v >> 8) & 0xFF);
+  buf[off + 2] = cast(u8)((v >> 16) & 0xFF);
+  buf[off + 3] = cast(u8)((v >> 24) & 0xFF);
+}
+
+le_wr64 :: (buf: [] u8, off: int, v: u64) #effects(writes, traps) {
+  le_wr32(buf, off, cast(u32)(v & 0xFFFFFFFF));
+  le_wr32(buf, off + 4, cast(u32)((v >> 32) & 0xFFFFFFFF));
+}
+
+le_rd16_mut :: (buf: [] u8, off: int) -> u16 #effects(reads, traps) {
+  b0 := cast(u16)buf[off];
+  b1 := cast(u16)buf[off + 1];
+  return b0 | (b1 << 8);
+}
+
+le_rd32_mut :: (buf: [] u8, off: int) -> u32 #effects(reads, traps) {
+  b0 := cast(u32)buf[off];
+  b1 := cast(u32)buf[off + 1];
+  b2 := cast(u32)buf[off + 2];
+  b3 := cast(u32)buf[off + 3];
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+le_rd64_mut :: (buf: [] u8, off: int) -> u64 #effects(reads, traps) {
+  lo := cast(u64)le_rd32_mut(buf, off);
+  hi := cast(u64)le_rd32_mut(buf, off + 4);
+  return lo | (hi << 32);
+}
+
+bytes_zero :: (buf: [] u8, off: int, count: int) #effects(writes, traps) {
+  for i: 0..<count {
+    buf[off + i] = 0;
+  }
+}
+
+bytes_copy :: (dst: [] u8, dst_off: int, src: [] const u8, src_off: int, count: int) #effects(reads, writes, traps) {
+  for i: 0..<count {
+    dst[dst_off + i] = src[src_off + i];
+  }
+}
+
+bytes_copy_mut :: (dst: [] u8, dst_off: int, src: [] u8, src_off: int, count: int) #effects(reads, writes, traps) {
+  for i: 0..<count {
+    dst[dst_off + i] = src[src_off + i];
+  }
+}
+
+#test "little-endian codecs round-trip 16/32/64-bit values" {
+  buf: [16] u8;
+  le_wr16(buf[..], 0, 0xAA55);
+  le_wr32(buf[..], 2, 0x52494350);
+  le_wr64(buf[..], 8, 0xDC3AAE21371A60B3);
+  #assert le_rd16_mut(buf[..], 0) == 0xAA55;
+  #assert le_rd32_mut(buf[..], 2) == 0x52494350;
+  #assert le_rd64_mut(buf[..], 8) == 0xDC3AAE21371A60B3;
+  #assert buf[0] == 0x55 && buf[1] == 0xAA;
+  #assert buf[2] == 'P' && buf[3] == 'C' && buf[4] == 'I' && buf[5] == 'R';
+  #assert buf[8] == 0xB3 && buf[15] == 0xDC;
+}
