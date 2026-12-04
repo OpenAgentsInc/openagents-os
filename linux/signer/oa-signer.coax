@@ -1,0 +1,1132 @@
+// OpenAgents OS: `oa-signer` TPM2-sealed Nostr & wallet custody daemon.
+// Enforces `#authority` policy (`core/policy/signer-policy.coax`), strict 0700/0600
+// vault storage, real BIP-340 Schnorr signing (`@coax/nostr/event_sign.coax`),
+// RFC 8439 ChaCha20-Poly1305 AEAD, HMAC-SHA256 scoped tokens, SO_PEERCRED host
+// admin admission, and mandatory `secure_zero(...)` erasure of secret buffers.
+#run_steps 100000000;
+
+#load "@os/hal/signer_ops.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/json/json.coax";
+#load "@coax/nostr/event_sign.coax";
+#load "@coax/crypto/chacha20_poly1305.coax";
+#load "@coax/crypto/hmac.coax";
+#load "@coax/crypto/rand_foreign.coax";
+
+// ---- Foreign #boundary effects (linux/signer/tpm2_boundary.c) ----
+
+OA_VAULT_OK :: 0;
+OA_VAULT_MISSING :: 1;
+OA_VAULT_ERR_FILE_PERM :: -3;
+
+OA_TPM2_ABSENT :: 0;
+OA_TPM2_DEV_READY :: 1;
+OA_TPM2_TOOLS_READY :: 2;
+
+oa_geteuid :: () -> int #foreign #effects(all);
+oa_now_sec :: () -> int #foreign #effects(all);
+oa_signal_install :: () -> int #foreign #effects(all);
+oa_signal_stopped :: () -> int #foreign #effects(all);
+oa_getenv :: (name: [] u8, out: [] u8) -> int #foreign #effects(all);
+oa_explicit_zero :: (buf: [] u8) -> int #foreign #effects(all);
+oa_stdout_write :: (s: [] u8) -> int #foreign #effects(all);
+oa_stderr_write :: (s: [] u8) -> int #foreign #effects(all);
+
+oa_vault_ensure_dir :: (dir_path: [] u8) -> int #foreign #effects(all);
+oa_vault_stat_dir_mode :: (dir_path: [] u8) -> int #foreign #effects(all);
+oa_vault_check_file :: (file_path: [] u8) -> int #foreign #effects(all);
+oa_vault_file_mode :: (file_path: [] u8) -> int #foreign #effects(all);
+oa_vault_file_uid :: (file_path: [] u8) -> int #foreign #effects(all);
+oa_vault_read_file :: (file_path: [] u8, out: [] u8) -> int #foreign #effects(all);
+oa_vault_write_file :: (dir_path: [] u8, file_path: [] u8, data: [] u8) -> int #foreign #effects(all);
+
+oa_tpm2_probe :: (dev_path: [] u8) -> int #foreign #effects(all);
+oa_tpm2_get_random :: (dev_path: [] u8, out: [] u8) -> int #foreign #effects(all);
+oa_tpm2_seal_tools :: (state_dir: [] u8, tcti: [] u8, secret: [] u8) -> int #foreign #effects(all);
+oa_tpm2_unseal_tools :: (state_dir: [] u8, tcti: [] u8, out_secret: [] u8) -> int #foreign #effects(all);
+
+oa_unix_listen :: (sock_path: [] u8, mode: int) -> int #foreign #effects(all);
+oa_unix_poll :: (timeout_ms: int) -> int #foreign #effects(all);
+oa_unix_take_line :: (out_buf: [] u8) -> int #foreign #effects(all);
+oa_last_conn_id :: () -> int #foreign #effects(all);
+oa_peer_uid :: (conn_id: int) -> int #foreign #effects(all);
+oa_peer_pid :: (conn_id: int) -> int #foreign #effects(all);
+oa_unix_send_line :: (conn_id: int, line: [] u8) -> int #foreign #effects(all);
+oa_unix_close_server :: () -> int #foreign #effects(all);
+
+write_stdout_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = oa_stdout_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+write_stderr_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = oa_stderr_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+getenv_s :: (name: string, out: [] u8) -> int {
+  nb: [128] u8;
+  if name.count <= 0 || name.count > 128 { return -1; }
+  for i: 0..<name.count { nb[i] = name[i]; }
+  return oa_getenv(nb[0..<name.count], out);
+}
+
+// ---- Daemon state structures ----
+
+MAX_APPROVALS :: 32;
+MAX_PATH_LEN :: 512;
+
+PendingApproval :: struct {
+  used: bool;
+  approved: bool;
+  id_len: int;
+  id: [SIGNER_MAX_APPROVAL_ID] u8;
+  domain: DomainKind;
+  amount_cents: int;
+  epoch: int;
+  created_at: int;
+}
+
+DaemonState :: struct {
+  state_dir_len: int;
+  state_dir: [MAX_PATH_LEN] u8;
+  vault_path_len: int;
+  vault_path: [MAX_PATH_LEN] u8;
+  ledger_path_len: int;
+  ledger_path: [MAX_PATH_LEN] u8;
+  tpm_dev_len: int;
+  tpm_dev: [MAX_PATH_LEN] u8;
+  tcti_len: int;
+  tcti: [MAX_PATH_LEN] u8;
+
+  backend: VaultBackend;
+  tpm_present: bool;
+  require_tpm: bool;
+  sealed: bool;
+  host_uid: int;
+  euid: int;
+  per_tx_cap_cents: int;
+  daily_cap_cents: int;
+
+  pubkey_hex: [SIGNER_PUBKEY_HEX_LEN] u8;
+
+  current_epoch: int;
+  day_bucket: int;
+  spent_today_cents: int;
+  next_approval_seq: int;
+  approvals: [MAX_APPROVALS] PendingApproval;
+}
+
+IntParse :: struct { ok: bool; value: int; }
+
+parse_nonneg_int :: (s: string) -> IntParse {
+  if s.count < 1 || s.count > 18 { return IntParse.{}; }
+  val := 0;
+  for c: s {
+    if c < '0' || c > '9' { return IntParse.{}; }
+    val = val * 10 + cast(int) (c - '0');
+  }
+  return IntParse.{ ok = true, value = val };
+}
+
+parse_octal_mode :: (s: string) -> IntParse {
+  if s.count < 1 || s.count > 6 { return IntParse.{}; }
+  val := 0;
+  for c: s {
+    if c < '0' || c > '7' { return IntParse.{}; }
+    val = val * 8 + cast(int) (c - '0');
+  }
+  if val <= 0 || val > 0x1ff { return IntParse.{}; }
+  return IntParse.{ ok = true, value = val };
+}
+
+buf_append_str :: (buf: [] u8, at: int, s: string) -> int {
+  if at < 0 || at + s.count > buf.count { return -1; }
+  for i: 0..<s.count { buf[at + i] = s[i]; }
+  return at + s.count;
+}
+
+buf_append_int :: (buf: [] u8, at: int, v: int) -> int {
+  if at < 0 { return -1; }
+  tmp: [24] u8;
+  k := 0;
+  neg := v < 0;
+  x := v;
+  while true {
+    d := x % 10;
+    if d < 0 { d = -d; }
+    tmp[k] = cast(u8) ('0' + d);
+    k += 1;
+    x /= 10;
+    if x == 0 { break; }
+  }
+  need := k + (ifx neg then 1 else 0);
+  if at + need > buf.count { return -1; }
+  pos := at;
+  if neg { buf[pos] = '-'; pos += 1; }
+  for i: 0..<k { buf[pos + i] = tmp[k - 1 - i]; }
+  return pos + k;
+}
+
+join_path :: (dir: string, leaf: string, dst: [] u8) -> int {
+  need_slash := dir.count > 0 && dir[dir.count - 1] != '/';
+  n := dir.count + (ifx need_slash then 1 else 0) + leaf.count;
+  if n <= 0 || n > dst.count { return -1; }
+  pos := buf_append_str(dst, 0, dir);
+  if need_slash { pos = buf_append_str(dst, pos, "/"); }
+  pos = buf_append_str(dst, pos, leaf);
+  return pos;
+}
+
+log_err :: (msg: string) {
+  write_stderr_s("oa-signer: ");
+  write_stderr_s(msg);
+  write_stderr_s("\n");
+}
+
+// ---- Software AEAD wrap key derivation (for --test-soft-seal / non-tools TPM2 fallback) ----
+
+derive_wrap_key :: (backend_name: string, euid: int, salt: [] u8, out_key: [] u8) -> bool {
+  pre: [256] u8;
+  defer { secure_zero(pre[..]); _ = oa_explicit_zero(pre[..]); }
+  pos := buf_append_str(pre[..], 0, "openagents-os.signer.wrap.v1|");
+  pos = buf_append_str(pre[..], pos, backend_name);
+  pos = buf_append_str(pre[..], pos, "|uid=");
+  pos = buf_append_int(pre[..], pos, euid);
+  pos = buf_append_str(pre[..], pos, "|");
+  if pos < 0 || pos + salt.count > pre.count { return false; }
+  for i: 0..<salt.count { pre[pos + i] = salt[i]; }
+  pos += salt.count;
+  return sha256_hash_checked(pre[0..<pos], out_key, false) == SHA_OK;
+}
+
+build_vault_aad :: (backend_name: string, out_aad: [] u8) -> int {
+  pos := buf_append_str(out_aad, 0, "openagents-os.signer.vault.v1:");
+  pos = buf_append_str(out_aad, pos, backend_name);
+  return pos;
+}
+
+// ---- Vault strict permission check (C boundary + #authority policy) ----
+
+check_vault_permissions :: (st: [] DaemonState, file_path: [] u8) -> bool {
+  dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+  dir_mode := oa_vault_stat_dir_mode(dir_v);
+  if dir_mode < 0 { return false; }
+  fc := oa_vault_check_file(file_path);
+  if fc != OA_VAULT_OK { return false; }
+  file_mode := oa_vault_file_mode(file_path);
+  file_uid := oa_vault_file_uid(file_path);
+  return sp_admit_vault_mode(dir_mode, file_mode, file_uid, st[0].euid) == SignerVerdict.allow;
+}
+
+// ---- Vault seal & unseal ----
+
+seal_and_write_vault :: (st: [] DaemonState, sec_key: [] u8) -> bool {
+  dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+  vpath := st[0].vault_path[0..<st[0].vault_path_len];
+  bname := signer_backend_name(st[0].backend);
+  pub_s := cast(string) st[0].pubkey_hex[..];
+
+  json_buf: [2048] u8;
+  jo: [1] Jo;
+  jo_start(jo[..], json_buf[..]);
+
+  if st[0].backend == VaultBackend.tpm2_tools {
+    tcti_v := st[0].tcti[0..<st[0].tcti_len];
+    if oa_tpm2_seal_tools(dir_v, tcti_v, sec_key) != 0 {
+      log_err("tpm2_create sealing failed");
+      return false;
+    }
+    jo_obj(jo[..]);
+    jo_key(jo[..], "version"); jo_int(jo[..], 1);
+    jo_key(jo[..], "backend"); jo_str(jo[..], bname);
+    jo_key(jo[..], "pubkey"); jo_str(jo[..], pub_s);
+    jo_end(jo[..]);
+  } else {
+    salt: [16] u8;
+    nonce: [12] u8;
+    wrap_key: [32] u8;
+    aad: [128] u8;
+    box: [48] u8;
+    salt_hex: [32] u8;
+    nonce_hex: [24] u8;
+    box_hex: [96] u8;
+    defer {
+      secure_zero(salt[..]);
+      secure_zero(nonce[..]);
+      secure_zero(wrap_key[..]);
+      secure_zero(box[..]);
+      _ = oa_explicit_zero(wrap_key[..]);
+    }
+    if cxrand_draw(salt[..], 16) != 0 || cxrand_draw(nonce[..], 12) != 0 {
+      log_err("failed to draw CSPRNG bytes for vault seal");
+      return false;
+    }
+    if !derive_wrap_key(bname, st[0].euid, salt[..], wrap_key[..]) {
+      return false;
+    }
+    aad_len := build_vault_aad(bname, aad[..]);
+    if aad_len <= 0 { return false; }
+    if chacha20_poly1305_seal(wrap_key[..], nonce[..], aad[0..<aad_len], sec_key, box[..], false) != CCP_OK {
+      return false;
+    }
+    if hex_encode_checked(cast(string) salt[..], salt_hex[..], false).error != NC_OK { return false; }
+    if hex_encode_checked(cast(string) nonce[..], nonce_hex[..], false).error != NC_OK { return false; }
+    if hex_encode_checked(cast(string) box[..], box_hex[..], false).error != NC_OK { return false; }
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "version"); jo_int(jo[..], 1);
+    jo_key(jo[..], "backend"); jo_str(jo[..], bname);
+    jo_key(jo[..], "pubkey"); jo_str(jo[..], pub_s);
+    jo_key(jo[..], "salt"); jo_str(jo[..], cast(string) salt_hex[..]);
+    jo_key(jo[..], "nonce"); jo_str(jo[..], cast(string) nonce_hex[..]);
+    jo_key(jo[..], "ciphertext"); jo_str(jo[..], cast(string) box_hex[..]);
+    jo_end(jo[..]);
+  }
+
+  if jo[0].bad { return false; }
+  if oa_vault_write_file(dir_v, vpath, json_buf[0..<jo[0].n]) != OA_VAULT_OK {
+    log_err("failed to atomically write 0600 vault keyfile");
+    return false;
+  }
+  return check_vault_permissions(st, vpath);
+}
+
+unseal_vault_key :: (st: [] DaemonState, out_sec_key: [] u8) -> bool {
+  if out_sec_key.count != 32 { return false; }
+  vpath := st[0].vault_path[0..<st[0].vault_path_len];
+  if !check_vault_permissions(st, vpath) {
+    log_err("refused: vault keyfile failed strict 0600 permission/ownership check");
+    return false;
+  }
+
+  raw: [4096] u8;
+  n := oa_vault_read_file(vpath, raw[..]);
+  if n <= 0 { return false; }
+
+  nodes: [128] JvNode;
+  doc: [1] Jv;
+  if !jv_parse(doc[..], cast(string) raw[0..<n], nodes[..]) { return false; }
+  v := doc[0];
+
+  b_buf: [64] u8;
+  b_len := jv_str(v, jv_get(v, 0, "backend"), b_buf[..]);
+  if b_len <= 0 { return false; }
+  b_str := cast(string) b_buf[0..<b_len];
+
+  // Never silently accept a test_soft_seal vault when --require-tpm is active!
+  if st[0].require_tpm && b_str == "test_soft_seal" {
+    log_err("refused: cannot open test_soft_seal vault when --require-tpm is set");
+    return false;
+  }
+
+  if b_str == "tpm2_tools" {
+    dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+    tcti_v := st[0].tcti[0..<st[0].tcti_len];
+    got := oa_tpm2_unseal_tools(dir_v, tcti_v, out_sec_key);
+    if got != 32 {
+      secure_zero(out_sec_key);
+      _ = oa_explicit_zero(out_sec_key);
+      return false;
+    }
+    return true;
+  }
+
+  if b_str != "test_soft_seal" && b_str != "tpm2_hw" {
+    return false;
+  }
+
+  salt_hex: [64] u8;
+  nonce_hex: [64] u8;
+  box_hex: [128] u8;
+  s_len := jv_str(v, jv_get(v, 0, "salt"), salt_hex[..]);
+  nn_len := jv_str(v, jv_get(v, 0, "nonce"), nonce_hex[..]);
+  c_len := jv_str(v, jv_get(v, 0, "ciphertext"), box_hex[..]);
+  if s_len != 32 || nn_len != 24 || c_len != 96 { return false; }
+
+  salt: [16] u8;
+  nonce: [12] u8;
+  box: [48] u8;
+  wrap_key: [32] u8;
+  aad: [128] u8;
+  defer {
+    secure_zero(salt[..]);
+    secure_zero(nonce[..]);
+    secure_zero(box[..]);
+    secure_zero(wrap_key[..]);
+    _ = oa_explicit_zero(wrap_key[..]);
+  }
+  if hex_decode_checked(cast(string) salt_hex[0..<s_len], salt[..], false).error != NC_OK { return false; }
+  if hex_decode_checked(cast(string) nonce_hex[0..<nn_len], nonce[..], false).error != NC_OK { return false; }
+  if hex_decode_checked(cast(string) box_hex[0..<c_len], box[..], false).error != NC_OK { return false; }
+  if !derive_wrap_key(b_str, st[0].euid, salt[..], wrap_key[..]) { return false; }
+  aad_len := build_vault_aad(b_str, aad[..]);
+  if aad_len <= 0 { return false; }
+
+  if chacha20_poly1305_open(wrap_key[..], nonce[..], aad[0..<aad_len], box[..], out_sec_key, false) != CCP_OK {
+    secure_zero(out_sec_key);
+    _ = oa_explicit_zero(out_sec_key);
+    return false;
+  }
+  return true;
+}
+
+derive_and_store_pubkey :: (st: [] DaemonState, sec_key: [] u8) -> bool {
+  prep: [1] SignPrepare;
+  defer {
+    secure_zero(prep[0].normalized[..]);
+    secure_zero(prep[0].public_key[..]);
+    prep[0].valid = 0;
+  }
+  if !sk_prepare(sec_key, prep[..], false) || prep[0].valid != 1 {
+    return false;
+  }
+  pub := prep[0].public_key;
+  if hex_encode_checked(cast(string) pub[..], st[0].pubkey_hex[..], false).error != NC_OK {
+    return false;
+  }
+  return true;
+}
+
+init_or_load_vault :: (st: [] DaemonState) -> bool {
+  vpath := st[0].vault_path[0..<st[0].vault_path_len];
+  fc := oa_vault_check_file(vpath);
+  if fc < 0 {
+    log_err("refused: existing vault keyfile failed strict 0600 permission/ownership check");
+    return false;
+  }
+
+  sec_key: [32] u8;
+  defer {
+    secure_zero(sec_key[..]);
+    _ = oa_explicit_zero(sec_key[..]);
+  }
+
+  if fc == OA_VAULT_OK {
+    if !unseal_vault_key(st, sec_key[..]) {
+      log_err("refused: unable to unseal existing vault keyfile");
+      return false;
+    }
+    if !derive_and_store_pubkey(st, sec_key[..]) {
+      log_err("refused: unsealed vault key is not a valid secp256k1 scalar");
+      return false;
+    }
+    st[0].sealed = true;
+    return true;
+  }
+
+  // First boot: generate a fresh valid secp256k1 secret key, mixing TPM2 hardware entropy if present.
+  tpm_dev_v := st[0].tpm_dev[0..<st[0].tpm_dev_len];
+  tpm_rand: [32] u8;
+  defer { secure_zero(tpm_rand[..]); _ = oa_explicit_zero(tpm_rand[..]); }
+  generated := false;
+  for attempt: 0..<8 {
+    if cxrand_draw(sec_key[..], 32) != 0 { return false; }
+    if st[0].tpm_present {
+      got_r := oa_tpm2_get_random(tpm_dev_v, tpm_rand[..]);
+      if got_r == 32 {
+        for i: 0..<32 { sec_key[i] ^= tpm_rand[i]; }
+      }
+    }
+    if derive_and_store_pubkey(st, sec_key[..]) {
+      generated = true;
+      break;
+    }
+  }
+  if !generated { return false; }
+  if !seal_and_write_vault(st, sec_key[..]) { return false; }
+  st[0].sealed = true;
+  return true;
+}
+
+// ---- Persisted Ledger (current_epoch, daily spend, pending approval queue) ----
+
+refresh_day_bucket :: (st: [] DaemonState) {
+  now_day := oa_now_sec() / 86400;
+  if now_day != st[0].day_bucket {
+    st[0].day_bucket = now_day;
+    st[0].spent_today_cents = 0;
+  }
+}
+
+count_pending_approvals :: (st: [] DaemonState) -> int {
+  c := 0;
+  for i: 0..<MAX_APPROVALS {
+    if st[0].approvals[i].used && !st[0].approvals[i].approved && st[0].approvals[i].epoch == st[0].current_epoch {
+      c += 1;
+    }
+  }
+  return c;
+}
+
+save_ledger :: (st: [] DaemonState) -> bool {
+  dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+  lpath := st[0].ledger_path[0..<st[0].ledger_path_len];
+  buf: [16384] u8;
+  jo: [1] Jo;
+  jo_start(jo[..], buf[..]);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "version"); jo_int(jo[..], 1);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_key(jo[..], "day_bucket"); jo_int(jo[..], st[0].day_bucket);
+  jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
+  jo_key(jo[..], "next_approval_seq"); jo_int(jo[..], st[0].next_approval_seq);
+  jo_key(jo[..], "approvals"); jo_arr(jo[..]);
+  for i: 0..<MAX_APPROVALS {
+    a := st[0].approvals[i];
+    if a.used && !a.approved && a.epoch == st[0].current_epoch {
+      jo_obj(jo[..]);
+      jo_key(jo[..], "id"); jo_str(jo[..], cast(string) a.id[0..<a.id_len]);
+      jo_key(jo[..], "domain"); jo_str(jo[..], signer_domain_name(a.domain));
+      jo_key(jo[..], "amount_cents"); jo_int(jo[..], a.amount_cents);
+      jo_key(jo[..], "epoch"); jo_int(jo[..], a.epoch);
+      jo_key(jo[..], "created_at"); jo_int(jo[..], a.created_at);
+      jo_end(jo[..]);
+    }
+  }
+  jo_end(jo[..]);
+  jo_end(jo[..]);
+  if jo[0].bad { return false; }
+  return oa_vault_write_file(dir_v, lpath, buf[0..<jo[0].n]) == OA_VAULT_OK;
+}
+
+load_or_init_ledger :: (st: [] DaemonState) -> bool {
+  lpath := st[0].ledger_path[0..<st[0].ledger_path_len];
+  st[0].current_epoch = SP_MIN_EPOCH;
+  st[0].day_bucket = oa_now_sec() / 86400;
+  st[0].spent_today_cents = 0;
+  st[0].next_approval_seq = 1;
+
+  fc := oa_vault_check_file(lpath);
+  if fc < 0 {
+    log_err("refused: ledger file failed strict 0600 permission/ownership check");
+    return false;
+  }
+  if fc == OA_VAULT_MISSING {
+    return save_ledger(st);
+  }
+
+  raw: [16384] u8;
+  n := oa_vault_read_file(lpath, raw[..]);
+  if n <= 0 { return false; }
+  nodes: [512] JvNode;
+  doc: [1] Jv;
+  if !jv_parse(doc[..], cast(string) raw[0..<n], nodes[..]) { return false; }
+  v := doc[0];
+
+  ep := jv_int(v, jv_get(v, 0, "current_epoch"), SP_MIN_EPOCH);
+  if ep >= SP_MIN_EPOCH { st[0].current_epoch = ep; }
+  st[0].day_bucket = jv_int(v, jv_get(v, 0, "day_bucket"), st[0].day_bucket);
+  spent := jv_int(v, jv_get(v, 0, "spent_today_cents"), 0);
+  if spent >= 0 { st[0].spent_today_cents = spent; }
+  seq := jv_int(v, jv_get(v, 0, "next_approval_seq"), 1);
+  if seq >= 1 { st[0].next_approval_seq = seq; }
+
+  arr := jv_get(v, 0, "approvals");
+  if jv_kind(v, arr) == JV_ARRAY {
+    cnt := jv_len(v, arr);
+    slot := 0;
+    for i: 0..<cnt {
+      if slot >= MAX_APPROVALS { break; }
+      item := jv_at(v, arr, i);
+      if jv_kind(v, item) != JV_OBJECT { continue; }
+      id_buf: [SIGNER_MAX_APPROVAL_ID] u8;
+      dom_buf: [32] u8;
+      id_n := jv_str(v, jv_get(v, item, "id"), id_buf[..]);
+      dom_n := jv_str(v, jv_get(v, item, "domain"), dom_buf[..]);
+      amt := jv_int(v, jv_get(v, item, "amount_cents"), 0);
+      a_ep := jv_int(v, jv_get(v, item, "epoch"), 0);
+      a_ts := jv_int(v, jv_get(v, item, "created_at"), 0);
+      dp := signer_parse_domain(cast(string) dom_buf[0..<dom_n]);
+      if id_n > 0 && dp.ok && amt > 0 && a_ep == st[0].current_epoch {
+        st[0].approvals[slot].used = true;
+        st[0].approvals[slot].approved = false;
+        st[0].approvals[slot].id_len = signer_copy_str(st[0].approvals[slot].id[..], cast(string) id_buf[0..<id_n]);
+        st[0].approvals[slot].domain = dp.domain;
+        st[0].approvals[slot].amount_cents = amt;
+        st[0].approvals[slot].epoch = a_ep;
+        st[0].approvals[slot].created_at = a_ts;
+        slot += 1;
+      }
+    }
+  }
+  refresh_day_bucket(st);
+  return true;
+}
+
+// ---- JSON reply helpers ----
+
+write_deny_json :: (out: [] u8, current_epoch: int, reason: string) -> string {
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], false);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "deny");
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], current_epoch);
+  jo_key(jo[..], "reason"); jo_str(jo[..], reason);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+// ---- Request Handlers ----
+
+handle_status :: (st: [] DaemonState, peer_uid: int, peer_pid: int, out: [] u8) -> string {
+  refresh_day_bucket(st);
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "proto_version"); jo_int(jo[..], SIGNER_PROTO_VERSION);
+  jo_key(jo[..], "backend"); jo_str(jo[..], signer_backend_name(st[0].backend));
+  jo_key(jo[..], "tpm_present"); jo_bool(jo[..], st[0].tpm_present);
+  jo_key(jo[..], "sealed"); jo_bool(jo[..], st[0].sealed);
+  jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) st[0].pubkey_hex[..]);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
+  jo_key(jo[..], "per_tx_cap_cents"); jo_int(jo[..], st[0].per_tx_cap_cents);
+  jo_key(jo[..], "daily_cap_cents"); jo_int(jo[..], st[0].daily_cap_cents);
+  jo_key(jo[..], "pending_approvals"); jo_int(jo[..], count_pending_approvals(st));
+  jo_key(jo[..], "host_uid"); jo_int(jo[..], st[0].host_uid);
+  jo_key(jo[..], "peer_uid"); jo_int(jo[..], peer_uid);
+  jo_key(jo[..], "peer_pid"); jo_int(jo[..], peer_pid);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_pubkey :: (st: [] DaemonState, out: [] u8) -> string {
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) st[0].pubkey_hex[..]);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_sign_nostr :: (st: [] DaemonState, v: Jv, peer_uid: int, out: [] u8) -> string {
+  dom_buf: [64] u8;
+  dom_n := jv_str(v, jv_get(v, 0, "domain"), dom_buf[..]);
+  if dom_n <= 0 { return write_deny_json(out, st[0].current_epoch, "missing_domain"); }
+  dp := signer_parse_domain(cast(string) dom_buf[0..<dom_n]);
+  if !dp.ok { return write_deny_json(out, st[0].current_epoch, "unknown_domain"); }
+
+  // Prevent non-host UIDs from claiming host_session privilege.
+  if dp.domain == DomainKind.host_session && sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+
+  kind := jv_int(v, jv_get(v, 0, "kind"), -1);
+  grant_epoch := jv_int(v, jv_get(v, 0, "grant_epoch"), 0);
+  if !sp_epoch_valid(grant_epoch, st[0].current_epoch) {
+    return write_deny_json(out, st[0].current_epoch, "stale_epoch");
+  }
+  verdict := sp_admit_nostr_kind(dp.domain, kind, grant_epoch, st[0].current_epoch);
+  if verdict != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "nostr_kind_denied");
+  }
+
+  content_buf: [SIGNER_MAX_CONTENT] u8;
+  content_n := jv_str(v, jv_get(v, 0, "content"), content_buf[..]);
+  if content_n < 0 { content_n = 0; }
+
+  tags_buf: [SIGNER_MAX_TAGS] u8;
+  tags_node := jv_get(v, 0, "tags");
+  tags_s := "[]";
+  if jv_kind(v, tags_node) == JV_STRING {
+    tn := jv_str(v, tags_node, tags_buf[..]);
+    if tn > 0 { tags_s = cast(string) tags_buf[0..<tn]; }
+  } else if jv_kind(v, tags_node) == JV_ARRAY {
+    raw_tags := jv_raw(v, tags_node);
+    if raw_tags.count > 0 && raw_tags.count <= SIGNER_MAX_TAGS {
+      tags_s = raw_tags;
+    }
+  }
+
+  created_at := jv_int(v, jv_get(v, 0, "created_at"), 0);
+  if created_at <= 0 { created_at = oa_now_sec(); }
+
+  sec_key: [32] u8;
+  aux: [32] u8;
+  work: [1] NostrSignWork;
+  scratch: [16384] u8;
+  ev_out: [16384] u8;
+  defer {
+    secure_zero(sec_key[..]);
+    secure_zero(aux[..]);
+    _ = oa_explicit_zero(sec_key[..]);
+    _ = oa_explicit_zero(aux[..]);
+    fresh_work: NostrSignWork;
+    work[0] = fresh_work;
+  }
+
+  if !unseal_vault_key(st, sec_key[..]) {
+    return write_deny_json(out, st[0].current_epoch, "vault_unseal_failed");
+  }
+  if cxrand_draw(aux[..], 32) != 0 {
+    return write_deny_json(out, st[0].current_epoch, "entropy_failed");
+  }
+
+  ev_len := EVENT_REFUSED;
+  content_s := cast(string) content_buf[0..<content_n];
+  for step: 0..<16 {
+    rc := nostr_event_sign_step(sec_key[..], aux[..], created_at, kind, tags_s, content_s, work[..], scratch[..], ev_out[..], false);
+    if rc == EVENT_REFUSED {
+      return write_deny_json(out, st[0].current_epoch, "sign_failed");
+    }
+    if rc > 0 {
+      ev_len = rc;
+      break;
+    }
+  }
+  if ev_len <= 0 {
+    return write_deny_json(out, st[0].current_epoch, "sign_incomplete");
+  }
+
+  ev_json := cast(string) ev_out[0..<ev_len];
+  parsed := nostr_event_read(ev_json, scratch[..], false);
+  if parsed.error != NE_OK || !nostr_verify_vartime(parsed.id[..], parsed.public_key[..], parsed.signature[..]) {
+    return write_deny_json(out, st[0].current_epoch, "self_verify_failed");
+  }
+
+  id_hex: [64] u8;
+  pub_hex: [64] u8;
+  sig_hex: [128] u8;
+  _ = hex_encode_checked(cast(string) parsed.id[..], id_hex[..], false);
+  _ = hex_encode_checked(cast(string) parsed.public_key[..], pub_hex[..], false);
+  _ = hex_encode_checked(cast(string) parsed.signature[..], sig_hex[..], false);
+
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_key(jo[..], "id"); jo_str(jo[..], cast(string) id_hex[..]);
+  jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) pub_hex[..]);
+  jo_key(jo[..], "sig"); jo_str(jo[..], cast(string) sig_hex[..]);
+  jo_key(jo[..], "event"); jo_raw(jo[..], ev_json);
+  jo_end(jo[..]);
+  if jo[0].bad { return write_deny_json(out, st[0].current_epoch, "reply_overflow"); }
+  return jo_text(jo[..]);
+}
+
+handle_spend :: (st: [] DaemonState, v: Jv, peer_uid: int, out: [] u8) -> string {
+  refresh_day_bucket(st);
+  dom_buf: [64] u8;
+  dom_n := jv_str(v, jv_get(v, 0, "domain"), dom_buf[..]);
+  if dom_n <= 0 { return write_deny_json(out, st[0].current_epoch, "missing_domain"); }
+  dp := signer_parse_domain(cast(string) dom_buf[0..<dom_n]);
+  if !dp.ok { return write_deny_json(out, st[0].current_epoch, "unknown_domain"); }
+
+  if dp.domain == DomainKind.host_session && sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+
+  amount_cents := jv_int(v, jv_get(v, 0, "amount_cents"), -1);
+  grant_epoch := jv_int(v, jv_get(v, 0, "grant_epoch"), 0);
+  if !sp_epoch_valid(grant_epoch, st[0].current_epoch) {
+    return write_deny_json(out, st[0].current_epoch, "stale_epoch");
+  }
+
+  verdict := sp_admit_spend(
+    dp.domain,
+    amount_cents,
+    st[0].spent_today_cents,
+    st[0].per_tx_cap_cents,
+    st[0].daily_cap_cents,
+    grant_epoch,
+    st[0].current_epoch
+  );
+
+  if verdict == SignerVerdict.deny {
+    return write_deny_json(out, st[0].current_epoch, "spend_denied");
+  }
+
+  if verdict == SignerVerdict.allow {
+    st[0].spent_today_cents += amount_cents;
+    _ = save_ledger(st);
+    rem := st[0].daily_cap_cents - st[0].spent_today_cents;
+    jo: [1] Jo;
+    jo_start(jo[..], out);
+    jo_obj(jo[..]);
+    jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+    jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+    jo_key(jo[..], "amount_cents"); jo_int(jo[..], amount_cents);
+    jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
+    jo_key(jo[..], "remaining_daily_cents"); jo_int(jo[..], rem);
+    jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+    jo_end(jo[..]);
+    return jo_text(jo[..]);
+  }
+
+  // require_human_approval: allocate a bounded pending approval slot.
+  slot := -1;
+  for i: 0..<MAX_APPROVALS {
+    if !st[0].approvals[i].used || st[0].approvals[i].approved || st[0].approvals[i].epoch != st[0].current_epoch {
+      slot = i;
+      break;
+    }
+  }
+  if slot < 0 {
+    return write_deny_json(out, st[0].current_epoch, "approval_queue_full");
+  }
+
+  seq := st[0].next_approval_seq;
+  st[0].next_approval_seq += 1;
+  id_buf: [SIGNER_MAX_APPROVAL_ID] u8;
+  id_n := buf_append_str(id_buf[..], 0, "apr-");
+  id_n = buf_append_int(id_buf[..], id_n, seq);
+  if id_n <= 0 { return write_deny_json(out, st[0].current_epoch, "approval_id_error"); }
+
+  st[0].approvals[slot].used = true;
+  st[0].approvals[slot].approved = false;
+  st[0].approvals[slot].id_len = signer_copy_str(st[0].approvals[slot].id[..], cast(string) id_buf[0..<id_n]);
+  st[0].approvals[slot].domain = dp.domain;
+  st[0].approvals[slot].amount_cents = amount_cents;
+  st[0].approvals[slot].epoch = st[0].current_epoch;
+  st[0].approvals[slot].created_at = oa_now_sec();
+  _ = save_ledger(st);
+
+  rem := st[0].daily_cap_cents - st[0].spent_today_cents;
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], false);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "require_human_approval");
+  jo_key(jo[..], "approval_id"); jo_str(jo[..], cast(string) st[0].approvals[slot].id[0..<st[0].approvals[slot].id_len]);
+  jo_key(jo[..], "amount_cents"); jo_int(jo[..], amount_cents);
+  jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
+  jo_key(jo[..], "remaining_daily_cents"); jo_int(jo[..], rem);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_key(jo[..], "reason"); jo_str(jo[..], "require_human_approval");
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_mint_token :: (st: [] DaemonState, v: Jv, peer_uid: int, out: [] u8) -> string {
+  dom_buf: [64] u8;
+  dom_n := jv_str(v, jv_get(v, 0, "domain"), dom_buf[..]);
+  if dom_n <= 0 { return write_deny_json(out, st[0].current_epoch, "missing_domain"); }
+  dp := signer_parse_domain(cast(string) dom_buf[0..<dom_n]);
+  if !dp.ok { return write_deny_json(out, st[0].current_epoch, "unknown_domain"); }
+
+  if dp.domain == DomainKind.host_session && sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+
+  requested_s := jv_int(v, jv_get(v, 0, "ttl_s"), 0);
+  grant_epoch := jv_int(v, jv_get(v, 0, "grant_epoch"), 0);
+  if !sp_epoch_valid(grant_epoch, st[0].current_epoch) {
+    return write_deny_json(out, st[0].current_epoch, "stale_epoch");
+  }
+
+  td := sp_admit_token_ttl(dp.domain, requested_s, grant_epoch, st[0].current_epoch);
+  if td.verdict != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "token_ttl_denied");
+  }
+
+  scope_buf: [SIGNER_MAX_SCOPE] u8;
+  scope_n := jv_str(v, jv_get(v, 0, "scope"), scope_buf[..]);
+  scope_s := ifx scope_n > 0 then cast(string) scope_buf[0..<scope_n] else "default";
+
+  expires_at := oa_now_sec() + td.granted_s;
+  payload: [256] u8;
+  p_n := buf_append_str(payload[..], 0, "v1|");
+  p_n = buf_append_str(payload[..], p_n, signer_domain_name(dp.domain));
+  p_n = buf_append_str(payload[..], p_n, "|");
+  p_n = buf_append_str(payload[..], p_n, scope_s);
+  p_n = buf_append_str(payload[..], p_n, "|e=");
+  p_n = buf_append_int(payload[..], p_n, st[0].current_epoch);
+  p_n = buf_append_str(payload[..], p_n, "|exp=");
+  p_n = buf_append_int(payload[..], p_n, expires_at);
+  if p_n <= 0 { return write_deny_json(out, st[0].current_epoch, "scope_too_long"); }
+
+  sec_key: [32] u8;
+  kdf_in: [64] u8;
+  token_key: [32] u8;
+  mac: [32] u8;
+  mac_hex: [64] u8;
+  defer {
+    secure_zero(sec_key[..]);
+    secure_zero(kdf_in[..]);
+    secure_zero(token_key[..]);
+    _ = oa_explicit_zero(sec_key[..]);
+    _ = oa_explicit_zero(kdf_in[..]);
+    _ = oa_explicit_zero(token_key[..]);
+  }
+  if !unseal_vault_key(st, sec_key[..]) {
+    return write_deny_json(out, st[0].current_epoch, "vault_unseal_failed");
+  }
+  k_pos := buf_append_str(kdf_in[..], 0, "oa-signer-token-v1:");
+  for i: 0..<32 { kdf_in[k_pos + i] = sec_key[i]; }
+  if sha256_hash_checked(kdf_in[0..<k_pos + 32], token_key[..], false) != SHA_OK {
+    return write_deny_json(out, st[0].current_epoch, "kdf_failed");
+  }
+  if hmac_sha256_checked(token_key[..], payload[0..<p_n], mac[..], false) != SHA_OK {
+    return write_deny_json(out, st[0].current_epoch, "hmac_failed");
+  }
+  _ = hex_encode_checked(cast(string) mac[..], mac_hex[..], false);
+
+  tok_buf: [512] u8;
+  t_n := buf_append_str(tok_buf[..], 0, "oat1.");
+  t_n = buf_append_str(tok_buf[..], t_n, cast(string) payload[0..<p_n]);
+  t_n = buf_append_str(tok_buf[..], t_n, ".");
+  t_n = buf_append_str(tok_buf[..], t_n, cast(string) mac_hex[..]);
+  if t_n <= 0 { return write_deny_json(out, st[0].current_epoch, "token_overflow"); }
+
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "token"); jo_str(jo[..], cast(string) tok_buf[0..<t_n]);
+  jo_key(jo[..], "granted_ttl_s"); jo_int(jo[..], td.granted_s);
+  jo_key(jo[..], "expires_at"); jo_int(jo[..], expires_at);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_approve :: (st: [] DaemonState, v: Jv, peer_uid: int, out: [] u8) -> string {
+  refresh_day_bucket(st);
+  if sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+
+  id_buf: [SIGNER_MAX_APPROVAL_ID] u8;
+  id_n := jv_str(v, jv_get(v, 0, "approval_id"), id_buf[..]);
+  if id_n <= 0 { return write_deny_json(out, st[0].current_epoch, "missing_approval_id"); }
+  want_id := cast(string) id_buf[0..<id_n];
+
+  found := -1;
+  for i: 0..<MAX_APPROVALS {
+    if st[0].approvals[i].used && !st[0].approvals[i].approved {
+      cur_id := cast(string) st[0].approvals[i].id[0..<st[0].approvals[i].id_len];
+      if cur_id == want_id {
+        found = i;
+        break;
+      }
+    }
+  }
+  if found < 0 {
+    return write_deny_json(out, st[0].current_epoch, "approval_not_found");
+  }
+
+  if !sp_epoch_valid(st[0].approvals[found].epoch, st[0].current_epoch) {
+    st[0].approvals[found].used = false;
+    _ = save_ledger(st);
+    return write_deny_json(out, st[0].current_epoch, "stale_epoch");
+  }
+
+  amt := st[0].approvals[found].amount_cents;
+  if amt <= 0 || amt > SP_HARD_TX_CEILING_CENTS || amt > st[0].daily_cap_cents - st[0].spent_today_cents {
+    return write_deny_json(out, st[0].current_epoch, "daily_cap_exceeded");
+  }
+
+  st[0].spent_today_cents += amt;
+  st[0].approvals[found].approved = true;
+  st[0].approvals[found].used = false;
+  _ = save_ledger(st);
+
+  rem := st[0].daily_cap_cents - st[0].spent_today_cents;
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "approval_id"); jo_str(jo[..], want_id);
+  jo_key(jo[..], "amount_cents"); jo_int(jo[..], amt);
+  jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
+  jo_key(jo[..], "remaining_daily_cents"); jo_int(jo[..], rem);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_revoke_epoch :: (st: [] DaemonState, peer_uid: int, out: [] u8) -> string {
+  if sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+  st[0].current_epoch += 1;
+  // Invalidate every pending approval issued under revoked epochs.
+  for i: 0..<MAX_APPROVALS {
+    st[0].approvals[i].used = false;
+    st[0].approvals[i].approved = false;
+  }
+  _ = save_ledger(st);
+
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+dispatch_request :: (st: [] DaemonState, line: string, peer_uid: int, peer_pid: int, out: [] u8) -> string {
+  nodes: [256] JvNode;
+  doc: [1] Jv;
+  if !jv_parse(doc[..], line, nodes[..]) || jv_kind(doc[0], 0) != JV_OBJECT {
+    return write_deny_json(out, st[0].current_epoch, "invalid_json");
+  }
+  v := doc[0];
+  op_buf: [64] u8;
+  op_n := jv_str(v, jv_get(v, 0, "op"), op_buf[..]);
+  if op_n <= 0 {
+    return write_deny_json(out, st[0].current_epoch, "missing_op");
+  }
+  op := cast(string) op_buf[0..<op_n];
+
+  if op == "status" { return handle_status(st, peer_uid, peer_pid, out); }
+  if op == "pubkey" { return handle_pubkey(st, out); }
+  if op == "sign_nostr" { return handle_sign_nostr(st, v, peer_uid, out); }
+  if op == "spend" { return handle_spend(st, v, peer_uid, out); }
+  if op == "mint_token" { return handle_mint_token(st, v, peer_uid, out); }
+  if op == "approve" { return handle_approve(st, v, peer_uid, out); }
+  if op == "revoke_epoch" { return handle_revoke_epoch(st, peer_uid, out); }
+  return write_deny_json(out, st[0].current_epoch, "unknown_op");
+}
+
+// ---- Daemon entrypoint ----
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) {
+    log_err("failed to load CLI arguments");
+    return 2;
+  }
+
+  if args_has(a[..], "--help") || args_has(a[..], "-h") {
+    write_stdout_s("usage: oa-signer --socket PATH --state-dir PATH [--socket-mode 0660] [--per-tx-cap CENTS] [--daily-cap CENTS] [--host-uid UID] [--tpm-dev PATH] [--require-tpm | --test-soft-seal]\n");
+    return 0;
+  }
+
+  sock_path := args_value(a[..], "--socket", "/tmp/oa-signer.sock");
+  state_dir := args_value(a[..], "--state-dir", "/tmp/oa-signer-state");
+  sock_mode_s := args_value(a[..], "--socket-mode", "0660");
+  per_tx_s := args_value(a[..], "--per-tx-cap", "500");
+  daily_s := args_value(a[..], "--daily-cap", "2000");
+  host_uid_s := args_value(a[..], "--host-uid", "");
+  tpm_dev := args_value(a[..], "--tpm-dev", "");
+  require_tpm := args_has(a[..], "--require-tpm");
+  test_soft_seal := args_has(a[..], "--test-soft-seal");
+
+  if require_tpm && test_soft_seal {
+    log_err("conflicting flags: --require-tpm and --test-soft-seal cannot both be set");
+    return 2;
+  }
+
+  mp := parse_octal_mode(sock_mode_s);
+  if !mp.ok { log_err("invalid --socket-mode octal value"); return 2; }
+  ptp := parse_nonneg_int(per_tx_s);
+  if !ptp.ok || ptp.value > SP_HARD_TX_CEILING_CENTS { log_err("invalid --per-tx-cap"); return 2; }
+  dcp := parse_nonneg_int(daily_s);
+  if !dcp.ok || dcp.value > SP_HARD_DAILY_CEILING_CENTS { log_err("invalid --daily-cap"); return 2; }
+
+  st: [1] DaemonState;
+  st[0].euid = oa_geteuid();
+  st[0].host_uid = st[0].euid;
+  if host_uid_s.count > 0 {
+    hup := parse_nonneg_int(host_uid_s);
+    if !hup.ok { log_err("invalid --host-uid"); return 2; }
+    st[0].host_uid = hup.value;
+  }
+  st[0].per_tx_cap_cents = ptp.value;
+  st[0].daily_cap_cents = dcp.value;
+  st[0].require_tpm = require_tpm;
+
+  st[0].state_dir_len = signer_copy_str(st[0].state_dir[..], state_dir);
+  st[0].vault_path_len = join_path(state_dir, "vault.key", st[0].vault_path[..]);
+  st[0].ledger_path_len = join_path(state_dir, "ledger.json", st[0].ledger_path[..]);
+  st[0].tpm_dev_len = signer_copy_str(st[0].tpm_dev[..], tpm_dev);
+  tcti_n := getenv_s("TPM2TOOLS_TCTI", st[0].tcti[..]);
+  st[0].tcti_len = ifx tcti_n > 0 then tcti_n else 0;
+  if st[0].vault_path_len <= 0 || st[0].ledger_path_len <= 0 {
+    log_err("state directory path too long");
+    return 2;
+  }
+
+  // 1. Strict 0700 state directory creation / check
+  if oa_vault_ensure_dir(st[0].state_dir[0..<st[0].state_dir_len]) != OA_VAULT_OK {
+    log_err("refused: state directory must exist as 0700 owned by daemon UID");
+    return 1;
+  }
+
+  // 2. TPM2 hardware probe & backend selection (never silently fall back!)
+  tpm_probe := oa_tpm2_probe(st[0].tpm_dev[0..<st[0].tpm_dev_len]);
+  st[0].tpm_present = (tpm_probe == OA_TPM2_DEV_READY || tpm_probe == OA_TPM2_TOOLS_READY);
+  if require_tpm {
+    if !st[0].tpm_present {
+      log_err("refused: --require-tpm set but no working TPM2 device found");
+      return 1;
+    }
+    st[0].backend = ifx tpm_probe == OA_TPM2_TOOLS_READY then VaultBackend.tpm2_tools else VaultBackend.tpm2_hw;
+  } else if st[0].tpm_present && !test_soft_seal {
+    st[0].backend = ifx tpm_probe == OA_TPM2_TOOLS_READY then VaultBackend.tpm2_tools else VaultBackend.tpm2_hw;
+  } else if test_soft_seal {
+    st[0].backend = VaultBackend.test_soft_seal;
+  } else {
+    log_err("refused: no TPM2 hardware detected (pass --test-soft-seal ONLY in non-TPM CI harnesses)");
+    return 1;
+  }
+
+  // 3. Vault keyfile initialization / unseal verification (0600 enforced!)
+  if !init_or_load_vault(st[..]) {
+    return 1;
+  }
+
+  // 4. Ledger load / init (0600 enforced!)
+  if !load_or_init_ledger(st[..]) {
+    return 1;
+  }
+
+  // 5. Bind AF_UNIX control socket and serve JSONL requests
+  sock_buf: [MAX_PATH_LEN] u8;
+  sock_n := signer_copy_str(sock_buf[..], sock_path);
+  if sock_n <= 0 || sock_n != sock_path.count {
+    log_err("socket path too long");
+    return 2;
+  }
+  _ = oa_signal_install();
+  if oa_unix_listen(sock_buf[0..<sock_n], mp.value) != 0 {
+    log_err("failed to bind AF_UNIX socket");
+    return 1;
+  }
+  defer { _ = oa_unix_close_server(); }
+
+  in_line: [65536] u8;
+  out_reply: [65536] u8;
+
+  while oa_signal_stopped() == 0 {
+    ready := oa_unix_poll(200);
+    if ready < 0 { break; }
+    while oa_signal_stopped() == 0 {
+      n := oa_unix_take_line(in_line[..]);
+      if n < 0 { break; }
+      cid := oa_last_conn_id();
+      puid := oa_peer_uid(cid);
+      ppid := oa_peer_pid(cid);
+      reply := dispatch_request(st[..], cast(string) in_line[0..<n], puid, ppid, out_reply[..]);
+      _ = oa_unix_send_line(cid, out_reply[0..<reply.count]);
+      secure_zero(in_line[0..<n]);
+    }
+  }
+  return 0;
+}

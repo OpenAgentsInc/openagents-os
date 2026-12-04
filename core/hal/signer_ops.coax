@@ -1,0 +1,172 @@
+// OpenAgents OS: Signer & wallet custody HAL contract (`core/hal/signer_ops.coax`).
+// Shared typed request/reply/status structures decoupling safe OS policy and
+// client callers from substrate backends (Linux `oa-signer` daemon over AF_UNIX,
+// microVM AF_VSOCK bridge, or future bare-metal UEFI / seL4 TPM2 vaults).
+#load "../policy/signer-policy.coax";
+
+SIGNER_PROTO_VERSION :: 1;
+SIGNER_PUBKEY_HEX_LEN :: 64;
+SIGNER_ID_HEX_LEN :: 64;
+SIGNER_SIG_HEX_LEN :: 128;
+SIGNER_MAX_CONTENT :: 4096;
+SIGNER_MAX_TAGS :: 1024;
+SIGNER_MAX_SCOPE :: 128;
+SIGNER_MAX_REASON :: 128;
+SIGNER_MAX_TOKEN :: 256;
+SIGNER_MAX_APPROVAL_ID :: 64;
+
+SignerOp :: enum u8 {
+  status = 0;
+  pubkey = 1;
+  sign_nostr = 2;
+  spend = 3;
+  mint_token = 4;
+  approve = 5;
+  revoke_epoch = 6;
+}
+
+VaultBackend :: enum u8 {
+  none = 0;
+  tpm2_hw = 1;
+  tpm2_tools = 2;
+  test_soft_seal = 3;
+}
+
+// Substrate-neutral custody request evaluated against `core/policy/signer-policy.coax`.
+SignerRequest :: struct {
+  op: SignerOp;
+  domain: DomainKind;
+  grant_epoch: int;
+  peer_uid: int;
+  peer_pid: int;
+  kind: int;
+  created_at: int;
+  amount_cents: int;
+  ttl_s: int;
+  content_len: int;
+  content: [SIGNER_MAX_CONTENT] u8;
+  tags_len: int;
+  tags: [SIGNER_MAX_TAGS] u8;
+  scope_len: int;
+  scope: [SIGNER_MAX_SCOPE] u8;
+  approval_id_len: int;
+  approval_id: [SIGNER_MAX_APPROVAL_ID] u8;
+}
+
+// Live status snapshot reported by a signer backend.
+SignerStatus :: struct {
+  proto_version: int;
+  backend: VaultBackend;
+  tpm_present: bool;
+  sealed: bool;
+  current_epoch: int;
+  spent_today_cents: int;
+  per_tx_cap_cents: int;
+  daily_cap_cents: int;
+  pending_approvals: int;
+  host_uid: int;
+  pubkey_hex_len: int;
+  pubkey_hex: [SIGNER_PUBKEY_HEX_LEN] u8;
+}
+
+// Fail-closed reply record (zero-initialized `ok == false`, `verdict == SignerVerdict.deny`).
+SignerReply :: struct {
+  ok: bool;
+  verdict: SignerVerdict;
+  current_epoch: int;
+  granted_ttl_s: int;
+  spent_today_cents: int;
+  remaining_daily_cents: int;
+  reason_len: int;
+  reason: [SIGNER_MAX_REASON] u8;
+  pubkey_hex_len: int;
+  pubkey_hex: [SIGNER_PUBKEY_HEX_LEN] u8;
+  event_id_hex_len: int;
+  event_id_hex: [SIGNER_ID_HEX_LEN] u8;
+  sig_hex_len: int;
+  sig_hex: [SIGNER_SIG_HEX_LEN] u8;
+  token_len: int;
+  token: [SIGNER_MAX_TOKEN] u8;
+  approval_id_len: int;
+  approval_id: [SIGNER_MAX_APPROVAL_ID] u8;
+}
+
+DomainParse :: struct {
+  ok: bool;
+  domain: DomainKind;
+}
+
+signer_parse_domain :: (name: string) -> DomainParse #effects(reads, traps) {
+  if name == "host_session" { return DomainParse.{ ok = true, domain = DomainKind.host_session }; }
+  if name == "agent_vm" { return DomainParse.{ ok = true, domain = DomainKind.agent_vm }; }
+  if name == "pylon_vm" { return DomainParse.{ ok = true, domain = DomainKind.pylon_vm }; }
+  if name == "untrusted_app" { return DomainParse.{ ok = true, domain = DomainKind.untrusted_app }; }
+  return DomainParse.{ ok = false, domain = DomainKind.untrusted_app };
+}
+
+signer_domain_name :: (d: DomainKind) -> string #effects(computes) {
+  if d == DomainKind.host_session { return "host_session"; }
+  if d == DomainKind.agent_vm { return "agent_vm"; }
+  if d == DomainKind.pylon_vm { return "pylon_vm"; }
+  return "untrusted_app";
+}
+
+signer_verdict_name :: (v: SignerVerdict) -> string #effects(computes) {
+  if v == SignerVerdict.allow { return "allow"; }
+  if v == SignerVerdict.require_human_approval { return "require_human_approval"; }
+  return "deny";
+}
+
+signer_backend_name :: (b: VaultBackend) -> string #effects(computes) {
+  if b == VaultBackend.tpm2_hw { return "tpm2_hw"; }
+  if b == VaultBackend.tpm2_tools { return "tpm2_tools"; }
+  if b == VaultBackend.test_soft_seal { return "test_soft_seal"; }
+  return "none";
+}
+
+signer_copy_str :: (dst: [] u8, src: string) -> int #effects(reads, writes, traps) {
+  n := ifx src.count > dst.count then dst.count else src.count;
+  for i: 0..<n { dst[i] = src[i]; }
+  return n;
+}
+
+signer_reply_deny :: (current_epoch: int, reason: string) -> SignerReply #effects(reads, writes, traps) {
+  r: SignerReply;
+  r.ok = false;
+  r.verdict = SignerVerdict.deny;
+  r.current_epoch = current_epoch;
+  r.reason_len = signer_copy_str(r.reason[..], reason);
+  return r;
+}
+
+#test "HAL defaults fail closed and domain/verdict codecs round-trip" {
+  r: SignerReply;
+  #assert !r.ok && r.verdict == SignerVerdict.deny;
+
+  d := signer_reply_deny(3, "stale_epoch");
+  #assert !d.ok && d.verdict == SignerVerdict.deny && d.current_epoch == 3;
+  #assert cast(string) d.reason[0..<d.reason_len] == "stale_epoch";
+
+  #assert signer_parse_domain("host_session").ok && signer_parse_domain("host_session").domain == DomainKind.host_session;
+  #assert signer_parse_domain("agent_vm").ok && signer_parse_domain("agent_vm").domain == DomainKind.agent_vm;
+  #assert signer_parse_domain("pylon_vm").ok && signer_parse_domain("pylon_vm").domain == DomainKind.pylon_vm;
+  #assert signer_parse_domain("untrusted_app").ok && signer_parse_domain("untrusted_app").domain == DomainKind.untrusted_app;
+  #assert !signer_parse_domain("root").ok && !signer_parse_domain("").ok;
+
+  #assert signer_domain_name(DomainKind.host_session) == "host_session";
+  #assert signer_domain_name(DomainKind.agent_vm) == "agent_vm";
+  #assert signer_domain_name(DomainKind.pylon_vm) == "pylon_vm";
+  #assert signer_domain_name(DomainKind.untrusted_app) == "untrusted_app";
+
+  #assert signer_verdict_name(SignerVerdict.allow) == "allow";
+  #assert signer_verdict_name(SignerVerdict.require_human_approval) == "require_human_approval";
+  #assert signer_verdict_name(SignerVerdict.deny) == "deny";
+
+  #assert signer_backend_name(VaultBackend.tpm2_hw) == "tpm2_hw";
+  #assert signer_backend_name(VaultBackend.tpm2_tools) == "tpm2_tools";
+  #assert signer_backend_name(VaultBackend.test_soft_seal) == "test_soft_seal";
+  #assert signer_backend_name(VaultBackend.none) == "none";
+
+  st: SignerStatus;
+  #assert !st.tpm_present && !st.sealed && st.backend == VaultBackend.none;
+}

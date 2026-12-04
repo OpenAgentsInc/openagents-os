@@ -1,0 +1,287 @@
+// OpenAgents OS: `oa-signer-ctl` CLI control client for `oa-signer`.
+// Talks JSONL over AF_UNIX (`--socket PATH --json`) for:
+//   status, pubkey, sign-nostr, spend, mint-token, approve <id>, revoke-epoch,
+//   and offline BIP-340 signature verification (`verify-nostr --event JSON`).
+#load "@os/hal/signer_ops.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/json/json.coax";
+#load "@coax/nostr/event.coax";
+
+oa_stdout_write :: (s: [] u8) -> int #foreign #effects(all);
+oa_stderr_write :: (s: [] u8) -> int #foreign #effects(all);
+oa_getenv :: (name: [] u8, out: [] u8) -> int #foreign #effects(all);
+oa_unix_exchange :: (sock_path: [] u8, req_line: [] u8, out_reply: [] u8, timeout_ms: int) -> int #foreign #effects(all);
+
+write_stdout_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = oa_stdout_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+write_stderr_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = oa_stderr_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+getenv_s :: (name: string, out: [] u8) -> int {
+  nb: [128] u8;
+  if name.count <= 0 || name.count > 128 { return -1; }
+  for i: 0..<name.count { nb[i] = name[i]; }
+  return oa_getenv(nb[0..<name.count], out);
+}
+
+IntParse :: struct { ok: bool; value: int; }
+
+parse_int_arg :: (s: string) -> IntParse {
+  if s.count < 1 || s.count > 18 { return IntParse.{}; }
+  start := 0;
+  neg := false;
+  if s[0] == '-' {
+    if s.count == 1 { return IntParse.{}; }
+    neg = true;
+    start = 1;
+  }
+  val := 0;
+  for i: start..<s.count {
+    c := s[i];
+    if c < '0' || c > '9' { return IntParse.{}; }
+    val = val * 10 + cast(int) (c - '0');
+  }
+  return IntParse.{ ok = true, value = ifx neg then -val else val };
+}
+
+is_value_flag :: (arg: string) -> bool {
+  return arg == "--socket" || arg == "--domain" || arg == "--kind" || arg == "--content" ||
+         arg == "--tags" || arg == "--epoch" || arg == "--created-at" || arg == "--amount-cents" ||
+         arg == "--memo" || arg == "--scope" || arg == "--ttl" || arg == "--event" || arg == "--timeout-ms";
+}
+
+find_positional :: (a: [] Args, index: int) -> string {
+  seen := 0;
+  i := 0;
+  n := args_count(a);
+  while i < n {
+    w := args_at(a, i);
+    if is_value_flag(w) {
+      i += 2;
+      continue;
+    }
+    if w.count > 0 && w[0] == '-' {
+      i += 1;
+      continue;
+    }
+    if seen == index { return w; }
+    seen += 1;
+    i += 1;
+  }
+  return "";
+}
+
+err_line :: (msg: string) {
+  write_stderr_s("oa-signer-ctl: ");
+  write_stderr_s(msg);
+  write_stderr_s("\n");
+}
+
+emit_usage :: () {
+  write_stdout_s("usage: oa-signer-ctl [--socket PATH] [--json] <command> [options]\n");
+  write_stdout_s("commands:\n");
+  write_stdout_s("  status\n");
+  write_stdout_s("  pubkey\n");
+  write_stdout_s("  sign-nostr --domain D --kind K --content TEXT [--tags JSON] [--epoch E] [--created-at TS]\n");
+  write_stdout_s("  spend --domain D --amount-cents N [--epoch E] [--memo TEXT]\n");
+  write_stdout_s("  mint-token --domain D --scope S --ttl SEC [--epoch E]\n");
+  write_stdout_s("  approve <approval-id>\n");
+  write_stdout_s("  revoke-epoch\n");
+  write_stdout_s("  verify-nostr --event <signed-event-json>\n");
+}
+
+verify_nostr_offline :: (event_json: string) -> int {
+  scratch: [16384] u8;
+  ev := nostr_event_read(event_json, scratch[..], false);
+  valid := ev.error == NE_OK && nostr_verify_vartime(ev.id[..], ev.public_key[..], ev.signature[..]);
+  out: [512] u8;
+  jo: [1] Jo;
+  jo_start(jo[..], out[..]);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], valid);
+  jo_key(jo[..], "verified"); jo_bool(jo[..], valid);
+  if valid {
+    id_hex: [64] u8;
+    pub_hex: [64] u8;
+    _ = hex_encode_checked(cast(string) ev.id[..], id_hex[..], false);
+    _ = hex_encode_checked(cast(string) ev.public_key[..], pub_hex[..], false);
+    jo_key(jo[..], "id"); jo_str(jo[..], cast(string) id_hex[..]);
+    jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) pub_hex[..]);
+    jo_key(jo[..], "kind"); jo_int(jo[..], ev.kind);
+  } else {
+    jo_key(jo[..], "error_code"); jo_int(jo[..], ev.error);
+  }
+  jo_end(jo[..]);
+  _ = oa_stdout_write(out[0..<jo[0].n]);
+  write_stdout_s("\n");
+  return ifx valid then 0 else 2;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) {
+    err_line("failed to load CLI arguments");
+    return 1;
+  }
+
+  if args_has(a[..], "--help") || args_has(a[..], "-h") {
+    emit_usage();
+    return 0;
+  }
+
+  cmd := find_positional(a[..], 0);
+  if cmd.count == 0 {
+    emit_usage();
+    return 1;
+  }
+
+  if cmd == "verify-nostr" {
+    ev_s := args_value(a[..], "--event", "");
+    if ev_s.count == 0 {
+      err_line("verify-nostr requires --event <json>");
+      return 1;
+    }
+    return verify_nostr_offline(ev_s);
+  }
+
+  env_sock: [512] u8;
+  env_n := getenv_s("OA_SIGNER_SOCKET", env_sock[..]);
+  default_sock := ifx env_n > 0 then cast(string) env_sock[0..<env_n] else "/tmp/oa-signer.sock";
+  sock_path := args_value(a[..], "--socket", default_sock);
+  timeout_p := parse_int_arg(args_value(a[..], "--timeout-ms", "5000"));
+  timeout_ms := ifx timeout_p.ok && timeout_p.value > 0 then timeout_p.value else 5000;
+
+  req_buf: [16384] u8;
+  jo: [1] Jo;
+  jo_start(jo[..], req_buf[..]);
+
+  if cmd == "status" {
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "status");
+    jo_end(jo[..]);
+  } else if cmd == "pubkey" {
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "pubkey");
+    jo_end(jo[..]);
+  } else if cmd == "sign-nostr" {
+    dom := args_value(a[..], "--domain", "agent_vm");
+    kind_p := parse_int_arg(args_value(a[..], "--kind", ""));
+    if !kind_p.ok { err_line("sign-nostr requires integer --kind"); return 1; }
+    content := args_value(a[..], "--content", "");
+    tags := args_value(a[..], "--tags", "[]");
+    epoch_p := parse_int_arg(args_value(a[..], "--epoch", "1"));
+    if !epoch_p.ok { err_line("invalid --epoch"); return 1; }
+    ts_p := parse_int_arg(args_value(a[..], "--created-at", "0"));
+    if !ts_p.ok { err_line("invalid --created-at"); return 1; }
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "sign_nostr");
+    jo_key(jo[..], "domain"); jo_str(jo[..], dom);
+    jo_key(jo[..], "kind"); jo_int(jo[..], kind_p.value);
+    jo_key(jo[..], "content"); jo_str(jo[..], content);
+    jo_key(jo[..], "tags"); jo_str(jo[..], tags);
+    jo_key(jo[..], "grant_epoch"); jo_int(jo[..], epoch_p.value);
+    jo_key(jo[..], "created_at"); jo_int(jo[..], ts_p.value);
+    jo_end(jo[..]);
+  } else if cmd == "spend" {
+    dom := args_value(a[..], "--domain", "agent_vm");
+    amt_p := parse_int_arg(args_value(a[..], "--amount-cents", ""));
+    if !amt_p.ok { err_line("spend requires integer --amount-cents"); return 1; }
+    epoch_p := parse_int_arg(args_value(a[..], "--epoch", "1"));
+    if !epoch_p.ok { err_line("invalid --epoch"); return 1; }
+    memo := args_value(a[..], "--memo", "");
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "spend");
+    jo_key(jo[..], "domain"); jo_str(jo[..], dom);
+    jo_key(jo[..], "amount_cents"); jo_int(jo[..], amt_p.value);
+    jo_key(jo[..], "grant_epoch"); jo_int(jo[..], epoch_p.value);
+    if memo.count > 0 { jo_key(jo[..], "memo"); jo_str(jo[..], memo); }
+    jo_end(jo[..]);
+  } else if cmd == "mint-token" {
+    dom := args_value(a[..], "--domain", "agent_vm");
+    scope := args_value(a[..], "--scope", "default");
+    ttl_p := parse_int_arg(args_value(a[..], "--ttl", "300"));
+    if !ttl_p.ok { err_line("mint-token requires integer --ttl"); return 1; }
+    epoch_p := parse_int_arg(args_value(a[..], "--epoch", "1"));
+    if !epoch_p.ok { err_line("invalid --epoch"); return 1; }
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "mint_token");
+    jo_key(jo[..], "domain"); jo_str(jo[..], dom);
+    jo_key(jo[..], "scope"); jo_str(jo[..], scope);
+    jo_key(jo[..], "ttl_s"); jo_int(jo[..], ttl_p.value);
+    jo_key(jo[..], "grant_epoch"); jo_int(jo[..], epoch_p.value);
+    jo_end(jo[..]);
+  } else if cmd == "approve" {
+    aid := find_positional(a[..], 1);
+    if aid.count == 0 { err_line("approve requires <approval-id>"); return 1; }
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "approve");
+    jo_key(jo[..], "approval_id"); jo_str(jo[..], aid);
+    jo_end(jo[..]);
+  } else if cmd == "revoke-epoch" {
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "revoke_epoch");
+    jo_end(jo[..]);
+  } else {
+    err_line("unknown command");
+    emit_usage();
+    return 1;
+  }
+
+  if jo[0].bad {
+    err_line("request JSON exceeded buffer");
+    return 1;
+  }
+
+  sock_buf: [512] u8;
+  sock_n := signer_copy_str(sock_buf[..], sock_path);
+  if sock_n <= 0 || sock_n != sock_path.count {
+    err_line("socket path too long");
+    return 1;
+  }
+
+  reply_buf: [65536] u8;
+  n := oa_unix_exchange(sock_buf[0..<sock_n], req_buf[0..<jo[0].n], reply_buf[..], timeout_ms);
+  if n <= 0 {
+    err_line("failed to communicate with oa-signer daemon");
+    return 1;
+  }
+
+  reply_s := cast(string) reply_buf[0..<n];
+  _ = oa_stdout_write(reply_buf[0..<n]);
+  write_stdout_s("\n");
+
+  // Map verdict cleanly to exit status: 0=allow, 3=require_human_approval, 2=deny.
+  nodes: [256] JvNode;
+  doc: [1] Jv;
+  if !jv_parse(doc[..], reply_s, nodes[..]) {
+    return 1;
+  }
+  v := doc[0];
+  if jv_bool(v, jv_get(v, 0, "ok")) { return 0; }
+  vb: [64] u8;
+  vn := jv_str(v, jv_get(v, 0, "verdict"), vb[..]);
+  if vn > 0 && cast(string) vb[0..<vn] == "require_human_approval" {
+    return 3;
+  }
+  return 2;
+}

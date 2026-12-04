@@ -1,0 +1,325 @@
+// OpenAgents OS: Signer & wallet custody admission policy (#authority).
+// Enforces domain-scoped Nostr event-kind allowlists, USD-credit spending caps
+// with human-approval escalation, bounded scoped-token TTLs, instant epoch
+// revocation, host-UID-only admin control, and strict 0700/0600 vault modes.
+#authority;
+
+SP_MIN_EPOCH :: 1;
+SP_PYLON_KIND_MIN :: 5000;
+SP_PYLON_KIND_MAX :: 7000;
+SP_HARD_TX_CEILING_CENTS :: 100000;
+SP_HARD_DAILY_CEILING_CENTS :: 500000;
+SP_DAILY_APPROVAL_PCT :: 80;
+SP_MIN_TOKEN_TTL_S :: 1;
+SP_AGENT_MAX_TOKEN_TTL_S :: 600;
+SP_HOST_MAX_TOKEN_TTL_S :: 3600;
+SP_VAULT_DIR_MODE :: 0x1c0;
+SP_VAULT_FILE_MODE :: 0x180;
+
+DomainKind :: enum u8 {
+  host_session = 0;
+  agent_vm = 1;
+  pylon_vm = 2;
+  untrusted_app = 3;
+}
+
+// Fail-closed zero default: deny == 0.
+SignerVerdict :: enum u8 {
+  deny = 0;
+  allow = 1;
+  require_human_approval = 2;
+}
+
+TokenDecision :: struct {
+  verdict: SignerVerdict;
+  granted_s: int;
+}
+
+// Instant epoch revocation: only positive epochs matching current_epoch pass.
+sp_epoch_valid :: (grant_epoch: int, current_epoch: int) -> bool #effects(computes) {
+  return current_epoch >= SP_MIN_EPOCH && grant_epoch == current_epoch;
+}
+
+// Domain-scoped Nostr event-kind admission.
+// - host_session: standard user kinds (0, 1, 3, 7, 27235, 30023).
+// - agent_vm: allowlisted work kinds only (1, 27235, 30078); never metadata (0),
+//   contacts (3), delegation (26), or wallet/custody (13194/23194/23195).
+// - pylon_vm: compute/receipt DVM kinds (5000..=7000) and NIP-98 auth (27235).
+// - untrusted_app: denied all signing.
+sp_admit_nostr_kind :: (
+  domain: DomainKind,
+  kind: int,
+  grant_epoch: int,
+  current_epoch: int
+) -> SignerVerdict #effects(computes) {
+  if !sp_epoch_valid(grant_epoch, current_epoch) {
+    return SignerVerdict.deny;
+  }
+  if domain == DomainKind.host_session {
+    if kind == 0 || kind == 1 || kind == 3 || kind == 7 || kind == 27235 || kind == 30023 {
+      return SignerVerdict.allow;
+    }
+    return SignerVerdict.deny;
+  }
+  if domain == DomainKind.agent_vm {
+    if kind == 1 || kind == 27235 || kind == 30078 {
+      return SignerVerdict.allow;
+    }
+    return SignerVerdict.deny;
+  }
+  if domain == DomainKind.pylon_vm {
+    if (kind >= SP_PYLON_KIND_MIN && kind <= SP_PYLON_KIND_MAX) || kind == 27235 {
+      return SignerVerdict.allow;
+    }
+    return SignerVerdict.deny;
+  }
+  return SignerVerdict.deny;
+}
+
+// USD-credit spending admission (amounts and caps in whole cents).
+// - Fails closed on stale epoch, untrusted_app, invalid/negative inputs, or
+//   hard-ceiling / daily-cap breaches.
+// - Returns allow when amount <= per_tx_cap and new daily total stays within
+//   autonomous threshold (100% of daily cap for host_session; <= 80% for VMs).
+// - Returns require_human_approval when exceeding per_tx_cap (within daily cap
+//   and hard tx ceiling) or when a VM approaches its daily cap (> 80%).
+sp_admit_spend :: (
+  domain: DomainKind,
+  amount_cents: int,
+  spent_today_cents: int,
+  per_tx_cap_cents: int,
+  daily_cap_cents: int,
+  grant_epoch: int,
+  current_epoch: int
+) -> SignerVerdict #effects(traps) {
+  if !sp_epoch_valid(grant_epoch, current_epoch) {
+    return SignerVerdict.deny;
+  }
+  if domain == DomainKind.untrusted_app {
+    return SignerVerdict.deny;
+  }
+  if amount_cents <= 0 || spent_today_cents < 0 || per_tx_cap_cents < 0 {
+    return SignerVerdict.deny;
+  }
+  if daily_cap_cents < 0 { // mutant: equivalent — daily_cap_cents == 0 is always denied below since amount_cents >= 1 and spent_today_cents >= 0
+    return SignerVerdict.deny;
+  }
+  if per_tx_cap_cents > SP_HARD_TX_CEILING_CENTS || daily_cap_cents > SP_HARD_DAILY_CEILING_CENTS {
+    return SignerVerdict.deny;
+  }
+  if amount_cents > SP_HARD_TX_CEILING_CENTS {
+    return SignerVerdict.deny;
+  }
+  if amount_cents > daily_cap_cents - spent_today_cents {
+    return SignerVerdict.deny;
+  }
+  new_total := spent_today_cents + amount_cents;
+  if amount_cents > per_tx_cap_cents {
+    return SignerVerdict.require_human_approval;
+  }
+  if domain != DomainKind.host_session && new_total * 100 > daily_cap_cents * SP_DAILY_APPROVAL_PCT {
+    return SignerVerdict.require_human_approval;
+  }
+  return SignerVerdict.allow;
+}
+
+// Scoped token TTL admission.
+// Caps agent_vm and pylon_vm tokens to <= 600s, host_session to <= 3600s;
+// refuses <= 0, untrusted_app, or stale epoch.
+sp_admit_token_ttl :: (
+  domain: DomainKind,
+  requested_s: int,
+  grant_epoch: int,
+  current_epoch: int
+) -> TokenDecision #effects(computes) {
+  if !sp_epoch_valid(grant_epoch, current_epoch) || domain == DomainKind.untrusted_app || requested_s < SP_MIN_TOKEN_TTL_S {
+    return TokenDecision.{ verdict = SignerVerdict.deny, granted_s = 0 };
+  }
+  cap := ifx domain == DomainKind.host_session then SP_HOST_MAX_TOKEN_TTL_S else SP_AGENT_MAX_TOKEN_TTL_S;
+  granted := ifx requested_s > cap then cap else requested_s; // mutant: equivalent — when requested_s == cap both branches return cap
+  return TokenDecision.{ verdict = SignerVerdict.allow, granted_s = granted };
+}
+
+// Host-UID-only admission for privileged signer control operations (approve, revoke_epoch).
+sp_admit_host_admin :: (peer_uid: int, host_uid: int) -> SignerVerdict #effects(computes) {
+  if host_uid < 0 || peer_uid != host_uid {
+    return SignerVerdict.deny;
+  }
+  return SignerVerdict.allow;
+}
+
+// Vault directory (0700) and sealed keyfile (0600) ownership & mode check.
+sp_admit_vault_mode :: (
+  dir_mode: int,
+  file_mode: int,
+  file_uid: int,
+  expected_uid: int
+) -> SignerVerdict #effects(computes) {
+  if expected_uid < 0 || file_uid != expected_uid {
+    return SignerVerdict.deny;
+  }
+  if dir_mode != SP_VAULT_DIR_MODE || file_mode != SP_VAULT_FILE_MODE {
+    return SignerVerdict.deny;
+  }
+  return SignerVerdict.allow;
+}
+
+#test "epoch validation refuses zero, negative, and mismatched epochs" {
+  #assert sp_epoch_valid(1, 1);
+  #assert sp_epoch_valid(42, 42);
+  #assert !sp_epoch_valid(0, 0);
+  #assert !sp_epoch_valid(-1, -1);
+  #assert !sp_epoch_valid(1, 2);
+  #assert !sp_epoch_valid(2, 1);
+  #assert !sp_epoch_valid(0, 1);
+}
+
+#test "nostr event-kind admission enforces per-domain allowlists and epoch revocation" {
+  // host_session allowed kinds
+  for k: [6] int.[0, 1, 3, 7, 27235, 30023] {
+    #assert sp_admit_nostr_kind(DomainKind.host_session, k, 1, 1) == SignerVerdict.allow;
+    #assert sp_admit_nostr_kind(DomainKind.host_session, k, 1, 2) == SignerVerdict.deny;
+  }
+  // host_session rejected dangerous/unknown/negative kinds
+  for k: [10] int.[-1, 2, 4, 26, 5000, 13194, 23194, 23195, 30078, 65536] {
+    #assert sp_admit_nostr_kind(DomainKind.host_session, k, 1, 1) == SignerVerdict.deny;
+  }
+
+  // agent_vm allowed work kinds only
+  for k: [3] int.[1, 27235, 30078] {
+    #assert sp_admit_nostr_kind(DomainKind.agent_vm, k, 3, 3) == SignerVerdict.allow;
+    #assert sp_admit_nostr_kind(DomainKind.agent_vm, k, 2, 3) == SignerVerdict.deny;
+  }
+  // agent_vm strictly refuses metadata, contacts, delegation, wallet/custody, compute, negative
+  for k: [11] int.[-1, 0, 2, 3, 7, 26, 5000, 13194, 23194, 23195, 30023] {
+    #assert sp_admit_nostr_kind(DomainKind.agent_vm, k, 3, 3) == SignerVerdict.deny;
+  }
+
+  // pylon_vm compute/receipt range (5000..=7000) and NIP-98 (27235)
+  for k: [4] int.[5000, 6000, 7000, 27235] {
+    #assert sp_admit_nostr_kind(DomainKind.pylon_vm, k, 5, 5) == SignerVerdict.allow;
+    #assert sp_admit_nostr_kind(DomainKind.pylon_vm, k, 4, 5) == SignerVerdict.deny;
+  }
+  for k: [9] int.[-1, 0, 1, 3, 4999, 7001, 23194, 27234, 30078] {
+    #assert sp_admit_nostr_kind(DomainKind.pylon_vm, k, 5, 5) == SignerVerdict.deny;
+  }
+
+  // untrusted_app is denied everything
+  for k: [6] int.[0, 1, 3, 5000, 27235, 30078] {
+    #assert sp_admit_nostr_kind(DomainKind.untrusted_app, k, 1, 1) == SignerVerdict.deny;
+  }
+}
+
+#test "spending admission enforces caps, approval escalation, and fail-closed validation" {
+  // Autonomous allow within per_tx_cap and below VM daily-approval threshold
+  #assert sp_admit_spend(DomainKind.host_session, 1, 0, 1, 1, 1, 1) == SignerVerdict.allow;
+  #assert sp_admit_spend(DomainKind.agent_vm, 500, 0, 500, 2000, 1, 1) == SignerVerdict.allow;
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, 1500, 500, 2000, 1, 1) == SignerVerdict.allow; // 1600 == 80% of 2000
+  #assert sp_admit_spend(DomainKind.pylon_vm, 200, 0, 500, 2000, 1, 1) == SignerVerdict.allow;
+
+  // VM approaching daily cap (> 80%) escalates to human approval
+  #assert sp_admit_spend(DomainKind.agent_vm, 101, 1500, 500, 2000, 1, 1) == SignerVerdict.require_human_approval; // 1601 > 80% of 2000
+  #assert sp_admit_spend(DomainKind.pylon_vm, 500, 1200, 500, 2000, 1, 1) == SignerVerdict.require_human_approval; // 1700 > 80% of 2000
+
+  // host_session is allowed all the way up to 100% of daily cap when <= per_tx_cap
+  #assert sp_admit_spend(DomainKind.host_session, 500, 1500, 500, 2000, 1, 1) == SignerVerdict.allow;
+
+  // Exceeding per_tx_cap (while within daily cap and hard tx ceiling) requires human approval
+  #assert sp_admit_spend(DomainKind.agent_vm, 501, 0, 500, 2000, 1, 1) == SignerVerdict.require_human_approval;
+  #assert sp_admit_spend(DomainKind.host_session, 501, 0, 500, 2000, 1, 1) == SignerVerdict.require_human_approval;
+  #assert sp_admit_spend(DomainKind.agent_vm, 1, 0, 0, 2000, 1, 1) == SignerVerdict.require_human_approval;
+  #assert sp_admit_spend(DomainKind.host_session, 100000, 0, 500, 500000, 1, 1) == SignerVerdict.require_human_approval;
+  #assert sp_admit_spend(DomainKind.host_session, 100000, 400000, 100000, 500000, 1, 1) == SignerVerdict.allow;
+
+  // Daily cap breach -> deny
+  #assert sp_admit_spend(DomainKind.agent_vm, 501, 1500, 1000, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.host_session, 1, 0, 0, 0, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.host_session, 1, 2000, 500, 2000, 1, 1) == SignerVerdict.deny;
+
+  // Hard ceiling breaches -> deny
+  #assert sp_admit_spend(DomainKind.host_session, 100001, 0, 100000, 500000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.host_session, 100, 0, 100001, 500000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.host_session, 100, 0, 500, 500001, 1, 1) == SignerVerdict.deny;
+
+  // Overflow-safe check on huge spent_today_cents or negative daily_cap_cents -> deny without trapping
+  #assert sp_admit_spend(DomainKind.agent_vm, 1, 9223372036854775807, 500, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 1, 9223372036854775807, 500, -1, 1, 1) == SignerVerdict.deny;
+
+  // Stale epoch, untrusted_app, invalid/negative inputs -> deny
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, 0, 500, 2000, 1, 2) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, 0, 500, 2000, 0, 0) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.untrusted_app, 100, 0, 500, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 0, 0, 500, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, -1, 0, 500, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, -1, 500, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, 0, -1, 2000, 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.agent_vm, 100, 0, 500, -1, 1, 1) == SignerVerdict.deny;
+}
+
+#test "token TTL admission caps agent/pylon to 600s and host to 3600s" {
+  t1 := sp_admit_token_ttl(DomainKind.agent_vm, 1, 1, 1);
+  #assert t1.verdict == SignerVerdict.allow && t1.granted_s == 1;
+  t2 := sp_admit_token_ttl(DomainKind.agent_vm, 600, 1, 1);
+  #assert t2.verdict == SignerVerdict.allow && t2.granted_s == 600;
+  t3 := sp_admit_token_ttl(DomainKind.agent_vm, 601, 1, 1);
+  #assert t3.verdict == SignerVerdict.allow && t3.granted_s == 600;
+  t4 := sp_admit_token_ttl(DomainKind.pylon_vm, 1200, 2, 2);
+  #assert t4.verdict == SignerVerdict.allow && t4.granted_s == 600;
+  t5 := sp_admit_token_ttl(DomainKind.host_session, 1800, 1, 1);
+  #assert t5.verdict == SignerVerdict.allow && t5.granted_s == 1800;
+  t6 := sp_admit_token_ttl(DomainKind.host_session, 3600, 1, 1);
+  #assert t6.verdict == SignerVerdict.allow && t6.granted_s == 3600;
+  t7 := sp_admit_token_ttl(DomainKind.host_session, 9000, 1, 1);
+  #assert t7.verdict == SignerVerdict.allow && t7.granted_s == 3600;
+
+  // Refusals: <= 0, untrusted_app, stale epoch
+  r0 := sp_admit_token_ttl(DomainKind.agent_vm, 0, 1, 1);
+  #assert r0.verdict == SignerVerdict.deny && r0.granted_s == 0;
+  rn := sp_admit_token_ttl(DomainKind.agent_vm, -10, 1, 1);
+  #assert rn.verdict == SignerVerdict.deny && rn.granted_s == 0;
+  ru := sp_admit_token_ttl(DomainKind.untrusted_app, 60, 1, 1);
+  #assert ru.verdict == SignerVerdict.deny && ru.granted_s == 0;
+  re := sp_admit_token_ttl(DomainKind.agent_vm, 60, 1, 2);
+  #assert re.verdict == SignerVerdict.deny && re.granted_s == 0;
+}
+
+#test "host admin and vault file mode admission fail closed" {
+  #assert sp_admit_host_admin(0, 0) == SignerVerdict.allow;
+  #assert sp_admit_host_admin(1000, 1000) == SignerVerdict.allow;
+  #assert sp_admit_host_admin(1001, 1000) == SignerVerdict.deny;
+  #assert sp_admit_host_admin(-1, -1) == SignerVerdict.deny;
+
+  #assert sp_admit_vault_mode(0x1c0, 0x180, 0, 0) == SignerVerdict.allow;
+  #assert sp_admit_vault_mode(0x1c0, 0x180, 1000, 1000) == SignerVerdict.allow;
+  #assert sp_admit_vault_mode(0x1c0, 0x180, 1001, 1000) == SignerVerdict.deny;
+  #assert sp_admit_vault_mode(0x1c0, 0x180, -1, -1) == SignerVerdict.deny;
+  #assert sp_admit_vault_mode(0x1ed, 0x180, 1000, 1000) == SignerVerdict.deny; // 0755 dir
+  #assert sp_admit_vault_mode(0x1c0, 0x1a4, 1000, 1000) == SignerVerdict.deny; // 0644 file
+}
+
+#forall "untrusted_app is never admitted across kinds, spends, or tokens" k: 0..<6, amt: 1..<5 {
+  kinds := [6] int.[0, 1, 3, 5000, 27235, 30078];
+  #assert sp_admit_nostr_kind(DomainKind.untrusted_app, kinds[k], 1, 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(DomainKind.untrusted_app, amt * 100, 0, 1000, 5000, 1, 1) == SignerVerdict.deny;
+  t := sp_admit_token_ttl(DomainKind.untrusted_app, amt * 60, 1, 1);
+  #assert t.verdict == SignerVerdict.deny && t.granted_s == 0;
+}
+
+#forall "stale epochs are always denied across every domain" d_idx: 0..<4, epoch: 1..<4 {
+  domains := [4] DomainKind.[DomainKind.host_session, DomainKind.agent_vm, DomainKind.pylon_vm, DomainKind.untrusted_app];
+  d := domains[d_idx];
+  #assert sp_admit_nostr_kind(d, 27235, epoch, epoch + 1) == SignerVerdict.deny;
+  #assert sp_admit_spend(d, 100, 0, 500, 2000, epoch, epoch + 1) == SignerVerdict.deny;
+  t := sp_admit_token_ttl(d, 60, epoch, epoch + 1);
+  #assert t.verdict == SignerVerdict.deny && t.granted_s == 0;
+}
+
+#test "policy constants and fail-closed default verdict are pinned" {
+  v: SignerVerdict;
+  #assert v == SignerVerdict.deny;
+  #assert SP_MIN_EPOCH == 1 && SP_PYLON_KIND_MIN == 5000 && SP_PYLON_KIND_MAX == 7000;
+  #assert SP_HARD_TX_CEILING_CENTS == 100000 && SP_HARD_DAILY_CEILING_CENTS == 500000;
+  #assert SP_DAILY_APPROVAL_PCT == 80 && SP_MIN_TOKEN_TTL_S == 1;
+  #assert SP_AGENT_MAX_TOKEN_TTL_S == 600 && SP_HOST_MAX_TOKEN_TTL_S == 3600;
+  #assert SP_VAULT_DIR_MODE == 0x1c0 && SP_VAULT_FILE_MODE == 0x180;
+}
