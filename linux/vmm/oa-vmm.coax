@@ -1,0 +1,1280 @@
+// OpenAgents OS: Host KVM/Firecracker MicroVM Workroom Orchestrator (`linux/vmm/oa-vmm.coax`).
+// Enforces:
+//   - `#authority` workroom capacity admission (`core/policy/isolation-policy.coax`)
+//     returning structured `VmLimitError` naming exact limit, usage, cap, and knob.
+//   - `#authority` workspace secret masking (`core/policy/egress-policy.coax`)
+//     staging isolated 9p/virtiofs workspaces with `.env*`, `.aws`, `.npmrc`,
+//     `.netrc`, `.ssh`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519` stripped.
+//   - `#authority` durable crash-recovery settlement (`core/agent/journal.coax`)
+//     guaranteeing every admitted run settles to exactly one terminal state and
+//     interrupted ordinary tool calls settle as `unknown_outcome` without retry.
+//   - Isolated KVM microVM lifecycle (`qemu-system-x86_64 -enable-kvm`, `-net none`,
+//     `-device vhost-vsock-pci,guest-cid=...`, `virtio-9p-pci`) + `AF_VSOCK :10420` RPC.
+#run_steps 100000000;
+
+#load "@os/hal/vm_ops.coax";
+#load "@coax/sys/tool.coax";
+#load "@coax/json/json.coax";
+
+// ---- Foreign #boundary effects (linux/vmm/vmm_boundary.c) ----
+
+vmm_now_ms :: () -> int #foreign #effects(all);
+vmm_sleep_ms :: (ms: int) -> int #foreign #effects(all);
+vmm_getpid :: () -> int #foreign #effects(all);
+vmm_signal_install :: () -> int #foreign #effects(all);
+vmm_stdout_write :: (s: [] u8) -> int #foreign #effects(all);
+vmm_stderr_write :: (s: [] u8) -> int #foreign #effects(all);
+
+vmm_host_free_ram_gb :: () -> int #foreign #effects(all);
+vmm_host_total_cores :: () -> int #foreign #effects(all);
+vmm_host_free_disk_gb :: (path: [] u8) -> int #foreign #effects(all);
+
+vmm_mkdir_p :: (path: [] u8) -> int #foreign #effects(all);
+vmm_path_exists :: (path: [] u8) -> int #foreign #effects(all);
+vmm_file_read :: (path: [] u8, out: [] u8) -> int #foreign #effects(all);
+vmm_file_write :: (path: [] u8, data: [] u8) -> int #foreign #effects(all);
+vmm_file_append_line :: (path: [] u8, line: [] u8) -> int #foreign #effects(all);
+vmm_remove_file :: (path: [] u8) -> int #foreign #effects(all);
+vmm_remove_tree :: (path: [] u8) -> int #foreign #effects(all);
+vmm_dir_list_entries :: (dir_path: [] u8, out: [] u8) -> int #foreign #effects(all);
+vmm_dir_walk_rel :: (root_dir: [] u8, out: [] u8) -> int #foreign #effects(all);
+vmm_copy_file_rel :: (src_root: [] u8, dst_root: [] u8, rel_path: [] u8) -> int #foreign #effects(all);
+vmm_mkdir_rel :: (dst_root: [] u8, rel_path: [] u8) -> int #foreign #effects(all);
+
+vmm_connect_vsock :: (cid: int, port: int, timeout_ms: int) -> int #foreign #effects(all);
+vmm_connect_unix :: (sock_path: [] u8, timeout_ms: int) -> int #foreign #effects(all);
+vmm_read_line :: (fd: int, out: [] u8, timeout_ms: int) -> int #foreign #effects(all);
+vmm_write_all :: (fd: int, data: [] u8, timeout_ms: int) -> int #foreign #effects(all);
+vmm_close_fd :: (fd: int) -> int #foreign #effects(all);
+
+vmm_spawn_argv :: (argv_nul: [] u8, log_path: [] u8) -> int #foreign #effects(all);
+vmm_pid_alive :: (pid: int) -> int #foreign #effects(all);
+vmm_kill_pid :: (pid: int, sig: int) -> int #foreign #effects(all);
+vmm_wait_pid :: (pid: int, timeout_ms: int) -> int #foreign #effects(all);
+
+// ---- Small string/buffer helpers ----
+
+write_stdout_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = vmm_stdout_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+write_stderr_s :: (s: string) {
+  tmp: [1024] u8;
+  off := 0;
+  while off < s.count {
+    take := ifx s.count - off > 1024 then 1024 else s.count - off;
+    for i: 0..<take { tmp[i] = s[off + i]; }
+    _ = vmm_stderr_write(tmp[0..<take]);
+    off += take;
+  }
+}
+
+str_to_buf :: (dst: [] u8, s: string) -> int {
+  n := ifx s.count > dst.count then dst.count else s.count;
+  for i: 0..<n { dst[i] = s[i]; }
+  return n;
+}
+
+append_s :: (dst: [] u8, pos: int, s: string) -> int {
+  p := pos;
+  for i: 0..<s.count {
+    if p >= dst.count { break; }
+    dst[p] = s[i];
+    p += 1;
+  }
+  return p;
+}
+
+append_int :: (dst: [] u8, pos: int, v: int) -> int {
+  if v == 0 { return append_s(dst, pos, "0"); }
+  p := pos;
+  x := v;
+  if x < 0 {
+    p = append_s(dst, p, "-");
+    x = -x;
+  }
+  rev: [32] u8;
+  k := 0;
+  while x > 0 && k < 32 {
+    rev[k] = cast,trunc(u8) ('0' + (x % 10));
+    x = x / 10;
+    k += 1;
+  }
+  while k > 0 {
+    k -= 1;
+    if p < dst.count {
+      dst[p] = rev[k];
+      p += 1;
+    }
+  }
+  return p;
+}
+
+append_argv :: (dst: [] u8, pos: int, arg: string) -> int {
+  p := append_s(dst, pos, arg);
+  if p < dst.count {
+    dst[p] = 0;
+    p += 1;
+  }
+  return p;
+}
+
+IntParse :: struct { ok: bool; value: int; }
+
+parse_int :: (s: string) -> IntParse {
+  if s.count < 1 || s.count > 18 { return IntParse.{}; }
+  neg := false;
+  start := 0;
+  if s[0] == '-' {
+    if s.count < 2 { return IntParse.{}; }
+    neg = true;
+    start = 1;
+  }
+  v := 0;
+  for i: start..<s.count {
+    c := s[i];
+    if c < '0' || c > '9' { return IntParse.{}; }
+    v = v * 10 + cast(int) (c - '0');
+  }
+  return IntParse.{ ok = true, value = ifx neg then -v else v };
+}
+
+hash_payload_str :: (s: string) -> int {
+  h := 7;
+  for i: 0..<s.count {
+    h = (h * 31 + cast(int) s[i]) % JR_HASH_MOD;
+  }
+  return h;
+}
+
+mkdir_p_s :: (path: string) -> int {
+  b: [1024] u8;
+  n := str_to_buf(b[..], path);
+  return vmm_mkdir_p(b[0..<n]);
+}
+
+file_write_s :: (path: string, content: string) -> int {
+  pb: [1024] u8;
+  pn := str_to_buf(pb[..], path);
+  cb: [16384] u8;
+  cn := str_to_buf(cb[..], content);
+  return vmm_file_write(pb[0..<pn], cb[0..<cn]);
+}
+
+file_append_s :: (path: string, line: string) -> int {
+  pb: [1024] u8;
+  pn := str_to_buf(pb[..], path);
+  lb: [16384] u8;
+  ln := str_to_buf(lb[..], line);
+  return vmm_file_append_line(pb[0..<pn], lb[0..<ln]);
+}
+
+file_read_s :: (path: string, out: [] u8) -> int {
+  pb: [1024] u8;
+  pn := str_to_buf(pb[..], path);
+  return vmm_file_read(pb[0..<pn], out);
+}
+
+remove_file_s :: (path: string) -> int {
+  pb: [1024] u8;
+  pn := str_to_buf(pb[..], path);
+  return vmm_remove_file(pb[0..<pn]);
+}
+
+remove_tree_s :: (path: string) -> int {
+  pb: [1024] u8;
+  pn := str_to_buf(pb[..], path);
+  return vmm_remove_tree(pb[0..<pn]);
+}
+
+path_join2 :: (out: [] u8, a: string, b: string) -> string {
+  p := append_s(out, 0, a);
+  p = append_s(out, p, "/");
+  p = append_s(out, p, b);
+  return cast(string) out[0..<p];
+}
+
+path_join3 :: (out: [] u8, a: string, b: string, c: string) -> string {
+  p := append_s(out, 0, a);
+  p = append_s(out, p, "/");
+  p = append_s(out, p, b);
+  p = append_s(out, p, "/");
+  p = append_s(out, p, c);
+  return cast(string) out[0..<p];
+}
+
+parse_event_kind :: (s: string) -> JournalEventKind {
+  if s == "submitted" { return JournalEventKind.submitted; }
+  if s == "stream_delta" { return JournalEventKind.stream_delta; }
+  if s == "tool_started" { return JournalEventKind.tool_started; }
+  if s == "tool_finished" { return JournalEventKind.tool_finished; }
+  if s == "terminal_completed" { return JournalEventKind.terminal_completed; }
+  if s == "terminal_failed" { return JournalEventKind.terminal_failed; }
+  if s == "terminal_aborted" { return JournalEventKind.terminal_aborted; }
+  return JournalEventKind.none;
+}
+
+parse_recovery_action :: (s: string) -> RecoveryAction {
+  if s == "already_settled" { return RecoveryAction.already_settled; }
+  if s == "close_as_aborted" { return RecoveryAction.close_as_aborted; }
+  if s == "settle_unknown_outcome" { return RecoveryAction.settle_unknown_outcome; }
+  if s == "retry_idempotent_tool" { return RecoveryAction.retry_idempotent_tool; }
+  return RecoveryAction.invalid_log;
+}
+
+parse_terminal_state :: (s: string) -> TerminalState {
+  if s == "completed" { return TerminalState.completed; }
+  if s == "failed" { return TerminalState.failed; }
+  if s == "aborted" { return TerminalState.aborted; }
+  return TerminalState.none;
+}
+
+// ---- Count live VMs registered in <state-dir>/vms/ ----
+
+count_active_vms :: (state_dir: string) -> int {
+  if state_dir.count == 0 { return 0; }
+  vms_dir_buf: [1024] u8;
+  vms_dir := path_join2(vms_dir_buf[..], state_dir, "vms");
+  db: [1024] u8;
+  dn := str_to_buf(db[..], vms_dir);
+  list_buf: [8192] u8;
+  ln := vmm_dir_list_entries(db[0..<dn], list_buf[..]);
+  if ln <= 0 { return 0; }
+  listing := cast(string) list_buf[0..<ln];
+  alive := 0;
+  start := 0;
+  for i: 0..<listing.count {
+    if listing[i] == '\n' {
+      name := listing[start..<i];
+      start = i + 1;
+      if name.count > 5 && name[name.count - 5..<name.count] == ".json" {
+        fp_buf: [1024] u8;
+        fp := path_join2(fp_buf[..], vms_dir, name);
+        fbuf: [4096] u8;
+        fn := file_read_s(fp, fbuf[..]);
+        if fn > 0 {
+          nodes: [64] JvNode;
+          d: [1] Jv;
+          if jv_parse(d[..], cast(string) fbuf[0..<fn], nodes[..]) {
+            pid := jv_int(d[0], jv_get(d[0], 0, "pid"), -1);
+            if pid > 1 && vmm_pid_alive(pid) == 1 {
+              alive += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  return alive;
+}
+
+// ---- Format VmLimitError JSON ----
+
+emit_limit_error_json :: (err_in: VmLimitError) {
+  err := err_in;
+  out: [1024] u8;
+  o: [1] Jo;
+  jo_start(o[..], out[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], false);
+  jo_key(o[..], "error"); jo_str(o[..], "VmLimitError");
+  jo_key(o[..], "verdict"); jo_str(o[..], vm_iso_verdict_name(err.verdict));
+  jo_key(o[..], "limit_name"); jo_str(o[..], cast(string) err.limit_name[0..<err.limit_name_len]);
+  jo_key(o[..], "current_value"); jo_int(o[..], err.current_value);
+  jo_key(o[..], "limit_value"); jo_int(o[..], err.limit_value);
+  jo_key(o[..], "knob"); jo_str(o[..], cast(string) err.knob[0..<err.knob_len]);
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+}
+
+// ---- Stage workspace enforcing #authority eg_path_masked ----
+
+StageResult :: struct {
+  ok: bool;
+  copied: int;
+  masked: int;
+}
+
+stage_workspace_masked :: (src_dir: string, dst_dir: string) -> StageResult {
+  res: StageResult;
+  if mkdir_p_s(dst_dir) != 0 { return res; }
+  sb: [1024] u8; sn := str_to_buf(sb[..], src_dir);
+  db: [1024] u8; dn := str_to_buf(db[..], dst_dir);
+  walk_buf: [65536] u8;
+  wn := vmm_dir_walk_rel(sb[0..<sn], walk_buf[..]);
+  if wn < 0 { return res; }
+  listing := cast(string) walk_buf[0..<wn];
+
+  start := 0;
+  for i: 0..<listing.count {
+    if listing[i] == '\n' {
+      line := listing[start..<i];
+      start = i + 1;
+      if line.count < 3 || line[1] != '\t' { continue; }
+      kind := line[0];
+      rel := line[2..<line.count];
+      // Single source of truth: #authority core/policy/egress-policy.coax
+      if eg_path_masked(rel) {
+        res.masked += 1;
+        continue;
+      }
+      rb: [1024] u8;
+      rn := str_to_buf(rb[..], rel);
+      if kind == 'D' {
+        _ = vmm_mkdir_rel(db[0..<dn], rb[0..<rn]);
+      } else if kind == 'F' {
+        if vmm_copy_file_rel(sb[0..<sn], db[0..<dn], rb[0..<rn]) >= 0 {
+          res.copied += 1;
+        }
+      }
+    }
+  }
+  res.ok = true;
+  return res;
+}
+
+// ---- AF_VSOCK / AF_UNIX single-request RPC exchange ----
+
+rpc_exchange :: (use_unix: bool, unix_sock: string, cid: int, port: int, req_json: string, reply_out: [] u8, timeout_ms: int) -> int {
+  fd := -1;
+  if use_unix {
+    ub: [256] u8;
+    un := str_to_buf(ub[..], unix_sock);
+    fd = vmm_connect_unix(ub[0..<un], timeout_ms);
+  } else {
+    fd = vmm_connect_vsock(cid, port, timeout_ms);
+  }
+  if fd < 0 { return -1; }
+
+  wbuf: [8192] u8;
+  wp := append_s(wbuf[..], 0, req_json);
+  wp = append_s(wbuf[..], wp, "\n");
+  if vmm_write_all(fd, wbuf[0..<wp], timeout_ms) < 0 {
+    _ = vmm_close_fd(fd);
+    return -1;
+  }
+  rn := vmm_read_line(fd, reply_out, timeout_ms);
+  _ = vmm_close_fd(fd);
+  return rn;
+}
+
+// ---- Durable JSONL journal helpers ----
+
+append_journal_event :: (
+  log_path: string,
+  seq: int,
+  kind: JournalEventKind,
+  tool_call_id: int,
+  idempotent: bool,
+  unknown_outcome: bool,
+  exit_code: int,
+  payload: string
+) -> int {
+  buf: [8192] u8;
+  o: [1] Jo;
+  jo_start(o[..], buf[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "seq"); jo_int(o[..], seq);
+  jo_key(o[..], "kind"); jo_str(o[..], vm_event_kind_name(kind));
+  jo_key(o[..], "tool_call_id"); jo_int(o[..], tool_call_id);
+  jo_key(o[..], "idempotent"); jo_bool(o[..], idempotent);
+  jo_key(o[..], "payload_hash"); jo_int(o[..], hash_payload_str(payload));
+  jo_key(o[..], "unknown_outcome"); jo_bool(o[..], unknown_outcome);
+  jo_key(o[..], "exit_code"); jo_int(o[..], exit_code);
+  jo_key(o[..], "payload"); jo_str(o[..], payload);
+  jo_end(o[..]);
+  return file_append_s(log_path, jo_text(o[..]));
+}
+
+load_journal_events :: (log_path: string, events: [] JournalEvent) -> int {
+  raw: [65536] u8;
+  rn := file_read_s(log_path, raw[..]);
+  if rn <= 0 { return 0; }
+  text := cast(string) raw[0..<rn];
+  count := 0;
+  start := 0;
+  for i: 0..<text.count {
+    if text[i] == '\n' || i == text.count - 1 {
+      end := ifx text[i] == '\n' then i else i + 1;
+      line := text[start..<end];
+      start = i + 1;
+      if line.count < 2 { continue; }
+      if count >= events.count { break; }
+      nodes: [64] JvNode;
+      d: [1] Jv;
+      if !jv_parse(d[..], line, nodes[..]) {
+        return -1;
+      }
+      kb: [64] u8;
+      kn := jv_str(d[0], jv_get(d[0], 0, "kind"), kb[..]);
+      if kn <= 0 { return -1; }
+      events[count] = JournalEvent.{
+        seq = jv_int(d[0], jv_get(d[0], 0, "seq"), 0),
+        kind = parse_event_kind(cast(string) kb[0..<kn]),
+        tool_call_id = jv_int(d[0], jv_get(d[0], 0, "tool_call_id"), 0),
+        idempotent = jv_bool(d[0], jv_get(d[0], 0, "idempotent")),
+        payload_hash = jv_int(d[0], jv_get(d[0], 0, "payload_hash"), 0)
+      };
+      count += 1;
+    }
+  }
+  return count;
+}
+
+load_checkpoint :: (ckpt_path: string) -> FoldCheckpoint {
+  cp: FoldCheckpoint;
+  raw: [4096] u8;
+  rn := file_read_s(ckpt_path, raw[..]);
+  if rn <= 0 { return cp; }
+  nodes: [64] JvNode;
+  d: [1] Jv;
+  if !jv_parse(d[..], cast(string) raw[0..<rn], nodes[..]) { return cp; }
+
+  ab: [64] u8;
+  an := jv_str(d[0], jv_get(d[0], 0, "action"), ab[..]);
+  tb: [64] u8;
+  tn := jv_str(d[0], jv_get(d[0], 0, "terminal"), tb[..]);
+  if an <= 0 || tn <= 0 { return cp; }
+
+  cp.present = true;
+  cp.schema_version = jv_int(d[0], jv_get(d[0], 0, "schema_version"), 0);
+  cp.event_count = jv_int(d[0], jv_get(d[0], 0, "event_count"), 0);
+  cp.log_checksum = jv_int(d[0], jv_get(d[0], 0, "log_checksum"), -1);
+  cp.plan = RecoveryPlan.{
+    valid = jv_bool(d[0], jv_get(d[0], 0, "valid")),
+    action = parse_recovery_action(cast(string) ab[0..<an]),
+    terminal = parse_terminal_state(cast(string) tb[0..<tn]),
+    may_auto_retry = jv_bool(d[0], jv_get(d[0], 0, "may_auto_retry")),
+    unknown_outcome_tool_id = jv_int(d[0], jv_get(d[0], 0, "unknown_outcome_tool_id"), 0),
+    retry_tool_id = jv_int(d[0], jv_get(d[0], 0, "retry_tool_id"), 0),
+    completed_tools = jv_int(d[0], jv_get(d[0], 0, "completed_tools"), 0),
+    stream_deltas = jv_int(d[0], jv_get(d[0], 0, "stream_deltas"), 0),
+    log_checksum = jv_int(d[0], jv_get(d[0], 0, "plan_checksum"), -1),
+    last_seq = jv_int(d[0], jv_get(d[0], 0, "last_seq"), 0)
+  };
+  return cp;
+}
+
+save_checkpoint :: (ckpt_path: string, event_count: int, plan: RecoveryPlan) {
+  buf: [2048] u8;
+  o: [1] Jo;
+  jo_start(o[..], buf[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "schema_version"); jo_int(o[..], JR_CHECKPOINT_SCHEMA_V1);
+  jo_key(o[..], "event_count"); jo_int(o[..], event_count);
+  jo_key(o[..], "log_checksum"); jo_int(o[..], plan.log_checksum);
+  jo_key(o[..], "valid"); jo_bool(o[..], plan.valid);
+  jo_key(o[..], "action"); jo_str(o[..], vm_recovery_action_name(plan.action));
+  jo_key(o[..], "terminal"); jo_str(o[..], vm_terminal_name(plan.terminal));
+  jo_key(o[..], "may_auto_retry"); jo_bool(o[..], plan.may_auto_retry);
+  jo_key(o[..], "unknown_outcome_tool_id"); jo_int(o[..], plan.unknown_outcome_tool_id);
+  jo_key(o[..], "retry_tool_id"); jo_int(o[..], plan.retry_tool_id);
+  jo_key(o[..], "completed_tools"); jo_int(o[..], plan.completed_tools);
+  jo_key(o[..], "stream_deltas"); jo_int(o[..], plan.stream_deltas);
+  jo_key(o[..], "plan_checksum"); jo_int(o[..], plan.log_checksum);
+  jo_key(o[..], "last_seq"); jo_int(o[..], plan.last_seq);
+  jo_end(o[..]);
+  _ = file_write_s(ckpt_path, jo_text(o[..]));
+}
+
+// ---- Boot a real KVM microVM with QEMU (-enable-kvm, vhost-vsock-pci, virtio-9p-pci, -net none) ----
+
+cmd_boot_vm :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  vm_id := "vm-1";
+  cid := 10;
+  vm_ram_gb := 1;
+  qemu_ram_mb := 256;
+  vm_cpus := 1;
+  qemu_bin := "qemu-system-x86_64";
+  kernel_path := "/run/current-system/kernel";
+  initrd_path := "";
+  workspace_src := "";
+  boot_timeout_ms := 15000;
+
+  has_free_ram := false; free_ram_gb := 0;
+  has_cores := false; total_cores := 0;
+  has_free_disk := false; free_disk_gb := 0;
+  has_active := false; active_vms := 0;
+
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--vm-id" && i + 1 < n { i += 1; vm_id = args_at(a, i); }
+    else if arg == "--cid" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { cid = p.value; } }
+    else if arg == "--vm-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_ram_gb = p.value; } }
+    else if arg == "--qemu-ram-mb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { qemu_ram_mb = p.value; } }
+    else if arg == "--vm-cpus" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_cpus = p.value; } }
+    else if arg == "--qemu" && i + 1 < n { i += 1; qemu_bin = args_at(a, i); }
+    else if arg == "--kernel" && i + 1 < n { i += 1; kernel_path = args_at(a, i); }
+    else if arg == "--initrd" && i + 1 < n { i += 1; initrd_path = args_at(a, i); }
+    else if arg == "--workspace" && i + 1 < n { i += 1; workspace_src = args_at(a, i); }
+    else if arg == "--boot-timeout-ms" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { boot_timeout_ms = p.value; } }
+    else if arg == "--free-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_ram_gb = p.value; has_free_ram = true; } }
+    else if arg == "--total-cores" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { total_cores = p.value; has_cores = true; } }
+    else if arg == "--free-disk-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_disk_gb = p.value; has_free_disk = true; } }
+    else if arg == "--active-vms" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { active_vms = p.value; has_active = true; } }
+    i += 1;
+  }
+
+  _ = mkdir_p_s(state_dir);
+  vms_dir_b: [1024] u8; vms_dir := path_join2(vms_dir_b[..], state_dir, "vms");
+  _ = mkdir_p_s(vms_dir);
+
+  if !has_free_ram { free_ram_gb = vmm_host_free_ram_gb(); }
+  if !has_cores { total_cores = vmm_host_total_cores(); }
+  if !has_free_disk {
+    sb: [1024] u8; sn := str_to_buf(sb[..], state_dir);
+    free_disk_gb = vmm_host_free_disk_gb(sb[0..<sn]);
+  }
+  if !has_active { active_vms = count_active_vms(state_dir); }
+
+  // Enforce #authority core/policy/isolation-policy.coax BEFORE booting any microVM!
+  lim := vm_admit_or_limit_error(free_ram_gb, total_cores, free_disk_gb, vm_ram_gb, vm_cpus, active_vms);
+  if lim.refused {
+    emit_limit_error_json(lim);
+    return 1;
+  }
+
+  if initrd_path.count == 0 {
+    write_stdout_s("{\"ok\":false,\"error\":\"missing_initrd\"}\n");
+    return 2;
+  }
+
+  // Stage isolated secret-masked workspace for 9p mount
+  ws_stage_b: [1024] u8;
+  ws_stage := path_join3(ws_stage_b[..], state_dir, "workspaces", vm_id);
+  _ = remove_tree_s(ws_stage);
+  _ = mkdir_p_s(ws_stage);
+  staged := StageResult.{ ok = true };
+  if workspace_src.count > 0 {
+    staged = stage_workspace_masked(workspace_src, ws_stage);
+    if !staged.ok {
+      write_stdout_s("{\"ok\":false,\"error\":\"workspace_stage_failed\"}\n");
+      return 1;
+    }
+  }
+
+  // Construct QEMU KVM argv with zero raw networking (-net none), vhost-vsock-pci, and virtio-9p-pci
+  argv: [4096] u8;
+  ap := 0;
+  ap = append_argv(argv[..], ap, qemu_bin);
+  ap = append_argv(argv[..], ap, "-enable-kvm");
+  ap = append_argv(argv[..], ap, "-cpu");
+  ap = append_argv(argv[..], ap, "host");
+  ap = append_argv(argv[..], ap, "-machine");
+  ap = append_argv(argv[..], ap, "q35,accel=kvm");
+
+  ram_arg_b: [64] u8;
+  rp := append_int(ram_arg_b[..], 0, qemu_ram_mb);
+  rp = append_s(ram_arg_b[..], rp, "M");
+  ap = append_argv(argv[..], ap, "-m");
+  ap = append_argv(argv[..], ap, cast(string) ram_arg_b[0..<rp]);
+
+  cpu_arg_b: [32] u8;
+  cp := append_int(cpu_arg_b[..], 0, vm_cpus);
+  ap = append_argv(argv[..], ap, "-smp");
+  ap = append_argv(argv[..], ap, cast(string) cpu_arg_b[0..<cp]);
+
+  ap = append_argv(argv[..], ap, "-nographic");
+  ap = append_argv(argv[..], ap, "-nodefaults");
+  ap = append_argv(argv[..], ap, "-no-reboot");
+  ap = append_argv(argv[..], ap, "-serial");
+  ap = append_argv(argv[..], ap, "stdio");
+  ap = append_argv(argv[..], ap, "-net");
+  ap = append_argv(argv[..], ap, "none");
+
+  ap = append_argv(argv[..], ap, "-kernel");
+  ap = append_argv(argv[..], ap, kernel_path);
+  ap = append_argv(argv[..], ap, "-initrd");
+  ap = append_argv(argv[..], ap, initrd_path);
+  ap = append_argv(argv[..], ap, "-append");
+  ap = append_argv(argv[..], ap, "console=ttyS0 quiet panic=-1 rdinit=/init");
+
+  vsock_arg_b: [128] u8;
+  vp := append_s(vsock_arg_b[..], 0, "vhost-vsock-pci,guest-cid=");
+  vp = append_int(vsock_arg_b[..], vp, cid);
+  ap = append_argv(argv[..], ap, "-device");
+  ap = append_argv(argv[..], ap, cast(string) vsock_arg_b[0..<vp]);
+
+  fsdev_arg_b: [1280] u8;
+  fp := append_s(fsdev_arg_b[..], 0, "local,id=fsdev0,path=");
+  fp = append_s(fsdev_arg_b[..], fp, ws_stage);
+  fp = append_s(fsdev_arg_b[..], fp, ",security_model=none");
+  ap = append_argv(argv[..], ap, "-fsdev");
+  ap = append_argv(argv[..], ap, cast(string) fsdev_arg_b[0..<fp]);
+  ap = append_argv(argv[..], ap, "-device");
+  ap = append_argv(argv[..], ap, "virtio-9p-pci,fsdev=fsdev0,mount_tag=workspace");
+
+  log_path_b: [1024] u8;
+  lp := append_s(log_path_b[..], 0, vms_dir);
+  lp = append_s(log_path_b[..], lp, "/");
+  lp = append_s(log_path_b[..], lp, vm_id);
+  lp = append_s(log_path_b[..], lp, ".console.log");
+
+  t0 := vmm_now_ms();
+  pid := vmm_spawn_argv(argv[0..<ap], log_path_b[0..<lp]);
+  if pid <= 1 {
+    write_stdout_s("{\"ok\":false,\"error\":\"spawn_qemu_failed\"}\n");
+    return 1;
+  }
+
+  // Wait for guest oa-vsockd to respond to ping over AF_VSOCK :10420
+  ready := false;
+  boot_ms := 0;
+  reply_b: [1024] u8;
+  while vmm_now_ms() - t0 < boot_timeout_ms {
+    if vmm_pid_alive(pid) == 0 {
+      break;
+    }
+    rn := rpc_exchange(false, "", cid, VM_VSOCK_RPC_PORT, "{\"op\":\"ping\"}", reply_b[..], 500);
+    if rn > 0 {
+      ready = true;
+      boot_ms = vmm_now_ms() - t0;
+      break;
+    }
+    _ = vmm_sleep_ms(50);
+  }
+
+  if !ready {
+    _ = vmm_kill_pid(pid, 9);
+    _ = vmm_wait_pid(pid, 1000);
+    out_err: [1024] u8;
+    oe: [1] Jo;
+    jo_start(oe[..], out_err[..]);
+    jo_obj(oe[..]);
+    jo_key(oe[..], "ok"); jo_bool(oe[..], false);
+    jo_key(oe[..], "error"); jo_str(oe[..], "vm_boot_timeout");
+    jo_key(oe[..], "vm_id"); jo_str(oe[..], vm_id);
+    jo_key(oe[..], "cid"); jo_int(oe[..], cid);
+    jo_key(oe[..], "console_log"); jo_str(oe[..], cast(string) log_path_b[0..<lp]);
+    jo_end(oe[..]);
+    write_stdout_s(jo_text(oe[..]));
+    write_stdout_s("\n");
+    return 1;
+  }
+
+  // Persist VM state record
+  meta_path_b: [1024] u8;
+  mp := append_s(meta_path_b[..], 0, vms_dir);
+  mp = append_s(meta_path_b[..], mp, "/");
+  mp = append_s(meta_path_b[..], mp, vm_id);
+  mp = append_s(meta_path_b[..], mp, ".json");
+
+  meta_b: [2048] u8;
+  mo: [1] Jo;
+  jo_start(mo[..], meta_b[..]);
+  jo_obj(mo[..]);
+  jo_key(mo[..], "ok"); jo_bool(mo[..], true);
+  jo_key(mo[..], "vm_id"); jo_str(mo[..], vm_id);
+  jo_key(mo[..], "state"); jo_str(mo[..], vm_state_name(VmState.running));
+  jo_key(mo[..], "pid"); jo_int(mo[..], pid);
+  jo_key(mo[..], "cid"); jo_int(mo[..], cid);
+  jo_key(mo[..], "boot_ms"); jo_int(mo[..], boot_ms);
+  jo_key(mo[..], "workspace_staged"); jo_str(mo[..], ws_stage);
+  jo_key(mo[..], "files_copied"); jo_int(mo[..], staged.copied);
+  jo_key(mo[..], "secrets_masked"); jo_int(mo[..], staged.masked);
+  jo_key(mo[..], "console_log"); jo_str(mo[..], cast(string) log_path_b[0..<lp]);
+  jo_end(mo[..]);
+  meta_txt := jo_text(mo[..]);
+  _ = file_write_s(cast(string) meta_path_b[0..<mp], meta_txt);
+  write_stdout_s(meta_txt);
+  write_stdout_s("\n");
+  return 0;
+}
+
+cmd_stop_vm :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  vm_id := "vm-1";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--vm-id" && i + 1 < n { i += 1; vm_id = args_at(a, i); }
+    i += 1;
+  }
+
+  meta_path_b: [1024] u8;
+  mp := append_s(meta_path_b[..], 0, state_dir);
+  mp = append_s(meta_path_b[..], mp, "/vms/");
+  mp = append_s(meta_path_b[..], mp, vm_id);
+  mp = append_s(meta_path_b[..], mp, ".json");
+  meta_path := cast(string) meta_path_b[0..<mp];
+
+  fbuf: [4096] u8;
+  fn := file_read_s(meta_path, fbuf[..]);
+  pid := -1;
+  cid := -1;
+  ws_b: [1024] u8;
+  ws_len := 0;
+  if fn > 0 {
+    nodes: [64] JvNode;
+    d: [1] Jv;
+    if jv_parse(d[..], cast(string) fbuf[0..<fn], nodes[..]) {
+      pid = jv_int(d[0], jv_get(d[0], 0, "pid"), -1);
+      cid = jv_int(d[0], jv_get(d[0], 0, "cid"), -1);
+      w := jv_str(d[0], jv_get(d[0], 0, "workspace_staged"), ws_b[..]);
+      if w > 0 { ws_len = w; }
+    }
+  }
+
+  if cid >= VM_CID_MIN {
+    rb: [512] u8;
+    _ = rpc_exchange(false, "", cid, VM_VSOCK_RPC_PORT, "{\"op\":\"shutdown\"}", rb[..], 1000);
+  }
+  if pid > 1 {
+    _ = vmm_wait_pid(pid, 1500);
+    if vmm_pid_alive(pid) == 1 {
+      _ = vmm_kill_pid(pid, 15);
+      _ = vmm_wait_pid(pid, 1000);
+    }
+    if vmm_pid_alive(pid) == 1 {
+      _ = vmm_kill_pid(pid, 9);
+      _ = vmm_wait_pid(pid, 1000);
+    }
+  }
+  if ws_len > 0 {
+    _ = remove_tree_s(cast(string) ws_b[0..<ws_len]);
+  }
+  _ = remove_file_s(meta_path);
+
+  out: [512] u8;
+  o: [1] Jo;
+  jo_start(o[..], out[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], true);
+  jo_key(o[..], "vm_id"); jo_str(o[..], vm_id);
+  jo_key(o[..], "state"); jo_str(o[..], vm_state_name(VmState.stopped));
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return 0;
+}
+
+// ---- order-run: capacity admission + durable journal + AF_VSOCK/AF_UNIX RPC ----
+
+cmd_order_run :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  run_id := "run-1";
+  vm_id := "vm-1";
+  cid := -1;
+  unix_sock := "";
+  tool_name := "exec";
+  cmd_str := "";
+  path_str := "";
+  content_str := "";
+  host_str := "";
+  target_port := 80;
+  egress_port := VM_VSOCK_EGRESS_PORT;
+  msg_str := "workroom commit";
+  idempotent := false;
+  simulate_hang_ms := 0;
+  vm_ram_gb := 1;
+  vm_cpus := 1;
+  has_free_ram := false; free_ram_gb := 0;
+  has_cores := false; total_cores := 0;
+  has_free_disk := false; free_disk_gb := 0;
+  has_active := false; active_vms := 0;
+
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--run-id" && i + 1 < n { i += 1; run_id = args_at(a, i); }
+    else if arg == "--vm-id" && i + 1 < n { i += 1; vm_id = args_at(a, i); }
+    else if arg == "--cid" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { cid = p.value; } }
+    else if arg == "--unix-sock" && i + 1 < n { i += 1; unix_sock = args_at(a, i); }
+    else if arg == "--tool" && i + 1 < n { i += 1; tool_name = args_at(a, i); }
+    else if arg == "--cmd" && i + 1 < n { i += 1; cmd_str = args_at(a, i); }
+    else if arg == "--path" && i + 1 < n { i += 1; path_str = args_at(a, i); }
+    else if arg == "--content" && i + 1 < n { i += 1; content_str = args_at(a, i); }
+    else if arg == "--host" && i + 1 < n { i += 1; host_str = args_at(a, i); }
+    else if arg == "--port" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { target_port = p.value; } }
+    else if arg == "--egress-port" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { egress_port = p.value; } }
+    else if arg == "--message" && i + 1 < n { i += 1; msg_str = args_at(a, i); }
+    else if arg == "--idempotent" { idempotent = true; }
+    else if arg == "--simulate-hang-ms" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { simulate_hang_ms = p.value; } }
+    else if arg == "--vm-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_ram_gb = p.value; } }
+    else if arg == "--vm-cpus" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_cpus = p.value; } }
+    else if arg == "--free-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_ram_gb = p.value; has_free_ram = true; } }
+    else if arg == "--total-cores" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { total_cores = p.value; has_cores = true; } }
+    else if arg == "--free-disk-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_disk_gb = p.value; has_free_disk = true; } }
+    else if arg == "--active-vms" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { active_vms = p.value; has_active = true; } }
+    i += 1;
+  }
+
+  _ = mkdir_p_s(state_dir);
+  runs_dir_b: [1024] u8; runs_dir := path_join2(runs_dir_b[..], state_dir, "runs");
+  _ = mkdir_p_s(runs_dir);
+
+  // Check admission against #authority isolation-policy.coax
+  if !has_free_ram { free_ram_gb = vmm_host_free_ram_gb(); }
+  if !has_cores { total_cores = vmm_host_total_cores(); }
+  if !has_free_disk {
+    sb: [1024] u8; sn := str_to_buf(sb[..], state_dir);
+    free_disk_gb = vmm_host_free_disk_gb(sb[0..<sn]);
+  }
+  if !has_active { active_vms = count_active_vms(state_dir); }
+
+  // If targeting an already-running VM by --cid or --unix-sock without explicit --active-vms override,
+  // verify host isn't below disk floor or invalid budget; if --active-vms was explicitly passed, enforce full cap!
+  check_active := ifx has_active then active_vms else 0;
+  lim := vm_admit_or_limit_error(free_ram_gb, total_cores, free_disk_gb, vm_ram_gb, vm_cpus, check_active);
+  if lim.refused {
+    emit_limit_error_json(lim);
+    return 1;
+  }
+
+  log_path_b: [1024] u8;
+  lp := append_s(log_path_b[..], 0, runs_dir);
+  lp = append_s(log_path_b[..], lp, "/");
+  lp = append_s(log_path_b[..], lp, run_id);
+  lp = append_s(log_path_b[..], lp, ".jsonl");
+  log_path := cast(string) log_path_b[0..<lp];
+
+  ckpt_path_b: [1024] u8;
+  kp := append_s(ckpt_path_b[..], 0, runs_dir);
+  kp = append_s(ckpt_path_b[..], kp, "/");
+  kp = append_s(ckpt_path_b[..], kp, run_id);
+  kp = append_s(ckpt_path_b[..], kp, ".ckpt.json");
+  ckpt_path := cast(string) ckpt_path_b[0..<kp];
+
+  pid_path_b: [1024] u8;
+  pp := append_s(pid_path_b[..], 0, runs_dir);
+  pp = append_s(pid_path_b[..], pp, "/");
+  pp = append_s(pid_path_b[..], pp, run_id);
+  pp = append_s(pid_path_b[..], pp, ".pid");
+  pid_path := cast(string) pid_path_b[0..<pp];
+
+  _ = remove_file_s(log_path);
+  _ = remove_file_s(ckpt_path);
+
+  pid_str_b: [32] u8;
+  ps_len := append_int(pid_str_b[..], 0, vmm_getpid());
+  _ = file_write_s(pid_path, cast(string) pid_str_b[0..<ps_len]);
+
+  // Step 1: Durably record submission & tool_started BEFORE executing side effect!
+  _ = append_journal_event(log_path, 1, JournalEventKind.submitted, 0, false, false, 0, vm_id);
+  _ = append_journal_event(log_path, 2, JournalEventKind.tool_started, 1, idempotent, false, 0, tool_name);
+
+  if simulate_hang_ms > 0 {
+    // Emit ready line so test harness knows tool_started is fsynced on disk before sending SIGKILL
+    write_stdout_s("{\"status\":\"tool_started\",\"run_id\":\"");
+    write_stdout_s(run_id);
+    write_stdout_s("\"}\n");
+    _ = vmm_sleep_ms(simulate_hang_ms);
+  }
+
+  // Build RPC JSON request for oa-vsockd
+  req_b: [4096] u8;
+  ro: [1] Jo;
+  jo_start(ro[..], req_b[..]);
+  jo_obj(ro[..]);
+  jo_key(ro[..], "op"); jo_str(ro[..], tool_name);
+  if tool_name == "exec" {
+    jo_key(ro[..], "cmd"); jo_str(ro[..], cmd_str);
+  } else if tool_name == "read_file" {
+    jo_key(ro[..], "path"); jo_str(ro[..], path_str);
+  } else if tool_name == "write_file" {
+    jo_key(ro[..], "path"); jo_str(ro[..], path_str);
+    jo_key(ro[..], "content"); jo_str(ro[..], content_str);
+  } else if tool_name == "git_commit" {
+    jo_key(ro[..], "repo"); jo_str(ro[..], ifx path_str.count > 0 then path_str else "/workspace");
+    jo_key(ro[..], "message"); jo_str(ro[..], msg_str);
+  } else if tool_name == "egress_check" {
+    jo_key(ro[..], "host"); jo_str(ro[..], host_str);
+    jo_key(ro[..], "port"); jo_int(ro[..], target_port);
+    jo_key(ro[..], "egress_port"); jo_int(ro[..], egress_port);
+  }
+  jo_end(ro[..]);
+  req_json := jo_text(ro[..]);
+
+  rpc_ok := false;
+  reply_b: [32768] u8;
+  reply_len := 0;
+
+  if unix_sock.count > 0 {
+    reply_len = rpc_exchange(true, unix_sock, -1, 0, req_json, reply_b[..], 15000);
+    rpc_ok = reply_len > 0;
+  } else if cid >= VM_CID_MIN {
+    reply_len = rpc_exchange(false, "", cid, VM_VSOCK_RPC_PORT, req_json, reply_b[..], 15000);
+    rpc_ok = reply_len > 0;
+  } else if simulate_hang_ms > 0 {
+    // Completed without external SIGKILL
+    reply_len = str_to_buf(reply_b[..], "{\"ok\":true,\"simulated\":true}");
+    rpc_ok = true;
+  }
+
+  reply_s := ifx reply_len > 0 then cast(string) reply_b[0..<reply_len] else "{\"ok\":false,\"error\":\"rpc_failed\"}";
+  if rpc_ok {
+    rnodes: [64] JvNode;
+    rd: [1] Jv;
+    if jv_parse(rd[..], reply_s, rnodes[..]) {
+      ok_node := jv_get(rd[0], 0, "ok");
+      if ok_node >= 0 && !jv_bool(rd[0], ok_node) {
+        rpc_ok = false;
+      }
+    }
+  }
+  _ = append_journal_event(log_path, 3, JournalEventKind.tool_finished, 1, idempotent, false, ifx rpc_ok then 0 else 1, reply_s);
+  _ = append_journal_event(
+    log_path,
+    4,
+    ifx rpc_ok then JournalEventKind.terminal_completed else JournalEventKind.terminal_failed,
+    0,
+    false,
+    false,
+    ifx rpc_ok then 0 else 1,
+    ifx rpc_ok then "completed" else "rpc_failed"
+  );
+
+  // Verify settlement through #authority jr_classify_recovery & persist non-authoritative checkpoint
+  evs: [JR_MAX_EVENTS] JournalEvent;
+  ec := load_journal_events(log_path, evs[..]);
+  plan := jr_classify_recovery(evs[..], ec);
+  if plan.valid {
+    save_checkpoint(ckpt_path, ec, plan);
+  }
+  _ = remove_file_s(pid_path);
+
+  out_b: [36864] u8;
+  oo: [1] Jo;
+  jo_start(oo[..], out_b[..]);
+  jo_obj(oo[..]);
+  jo_key(oo[..], "ok"); jo_bool(oo[..], rpc_ok);
+  jo_key(oo[..], "run_id"); jo_str(oo[..], run_id);
+  jo_key(oo[..], "vm_id"); jo_str(oo[..], vm_id);
+  jo_key(oo[..], "terminal"); jo_str(oo[..], vm_terminal_name(plan.terminal));
+  jo_key(oo[..], "events"); jo_int(oo[..], ec);
+  jo_key(oo[..], "reply_raw"); jo_str(oo[..], reply_s);
+  jo_end(oo[..]);
+  write_stdout_s(jo_text(oo[..]));
+  write_stdout_s("\n");
+  return ifx rpc_ok then 0 else 1;
+}
+
+// ---- recover-run: #authority crash-recovery settlement (zero re-execution of ordinary tools!) ----
+
+cmd_recover_run :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  run_id := "run-1";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--run-id" && i + 1 < n { i += 1; run_id = args_at(a, i); }
+    i += 1;
+  }
+
+  runs_dir_b: [1024] u8; runs_dir := path_join2(runs_dir_b[..], state_dir, "runs");
+  log_path_b: [1024] u8;
+  lp := append_s(log_path_b[..], 0, runs_dir);
+  lp = append_s(log_path_b[..], lp, "/");
+  lp = append_s(log_path_b[..], lp, run_id);
+  lp = append_s(log_path_b[..], lp, ".jsonl");
+  log_path := cast(string) log_path_b[0..<lp];
+
+  ckpt_path_b: [1024] u8;
+  kp := append_s(ckpt_path_b[..], 0, runs_dir);
+  kp = append_s(ckpt_path_b[..], kp, "/");
+  kp = append_s(ckpt_path_b[..], kp, run_id);
+  kp = append_s(ckpt_path_b[..], kp, ".ckpt.json");
+  ckpt_path := cast(string) ckpt_path_b[0..<kp];
+
+  evs: [JR_MAX_EVENTS] JournalEvent;
+  ec := load_journal_events(log_path, evs[..]);
+  if ec <= 0 {
+    write_stdout_s("{\"ok\":false,\"error\":\"journal_missing_or_corrupt\"}\n");
+    return 1;
+  }
+
+  cp := load_checkpoint(ckpt_path);
+  res := jr_recover_with_checkpoint(evs[..], ec, cp);
+  if !res.plan.valid {
+    write_stdout_s("{\"ok\":false,\"error\":\"invalid_journal_log\"}\n");
+    return 1;
+  }
+
+  settled_action := res.plan.action;
+  settled_terminal := res.plan.terminal;
+  unknown_tool := res.plan.unknown_outcome_tool_id;
+  retry_tool := res.plan.retry_tool_id;
+  appended_terminal := false;
+
+  if settled_action == RecoveryAction.settle_unknown_outcome {
+    // STRICT INVARIANT: NEVER auto-re-execute interrupted ordinary tool!
+    // Append durable terminal_aborted with unknown_outcome=true.
+    _ = append_journal_event(log_path, ec + 1, JournalEventKind.terminal_aborted, unknown_tool, false, true, 137, "unknown_outcome");
+    ec = load_journal_events(log_path, evs[..]);
+    final_plan := jr_classify_recovery(evs[..], ec);
+    if final_plan.valid {
+      save_checkpoint(ckpt_path, ec, final_plan);
+    }
+    appended_terminal = true;
+  } else if settled_action == RecoveryAction.close_as_aborted {
+    _ = append_journal_event(log_path, ec + 1, JournalEventKind.terminal_aborted, 0, false, false, 137, "aborted_after_crash");
+    ec = load_journal_events(log_path, evs[..]);
+    final_plan := jr_classify_recovery(evs[..], ec);
+    if final_plan.valid {
+      save_checkpoint(ckpt_path, ec, final_plan);
+    }
+    appended_terminal = true;
+  } else {
+    save_checkpoint(ckpt_path, ec, res.plan);
+  }
+
+  out_b: [2048] u8;
+  o: [1] Jo;
+  jo_start(o[..], out_b[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], true);
+  jo_key(o[..], "run_id"); jo_str(o[..], run_id);
+  jo_key(o[..], "action"); jo_str(o[..], vm_recovery_action_name(settled_action));
+  jo_key(o[..], "terminal"); jo_str(o[..], vm_terminal_name(settled_terminal));
+  jo_key(o[..], "unknown_outcome"); jo_bool(o[..], settled_action == RecoveryAction.settle_unknown_outcome);
+  jo_key(o[..], "unknown_outcome_tool_id"); jo_int(o[..], unknown_tool);
+  jo_key(o[..], "may_auto_retry"); jo_bool(o[..], res.plan.may_auto_retry);
+  jo_key(o[..], "retry_tool_id"); jo_int(o[..], retry_tool);
+  jo_key(o[..], "re_executed"); jo_bool(o[..], false);
+  jo_key(o[..], "appended_terminal"); jo_bool(o[..], appended_terminal);
+  jo_key(o[..], "used_checkpoint"); jo_bool(o[..], res.used_checkpoint);
+  jo_key(o[..], "fell_back_to_replay"); jo_bool(o[..], res.fell_back_to_replay);
+  jo_key(o[..], "event_count"); jo_int(o[..], ec);
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return 0;
+}
+
+cmd_read_run_events :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  run_id := "run-1";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--run-id" && i + 1 < n { i += 1; run_id = args_at(a, i); }
+    i += 1;
+  }
+  runs_dir_b: [1024] u8; runs_dir := path_join2(runs_dir_b[..], state_dir, "runs");
+  log_path_b: [1024] u8;
+  lp := append_s(log_path_b[..], 0, runs_dir);
+  lp = append_s(log_path_b[..], lp, "/");
+  lp = append_s(log_path_b[..], lp, run_id);
+  lp = append_s(log_path_b[..], lp, ".jsonl");
+  log_path := cast(string) log_path_b[0..<lp];
+
+  evs: [JR_MAX_EVENTS] JournalEvent;
+  ec := load_journal_events(log_path, evs[..]);
+  if ec <= 0 {
+    write_stdout_s("{\"ok\":false,\"error\":\"run_not_found\"}\n");
+    return 1;
+  }
+  plan := jr_classify_recovery(evs[..], ec);
+
+  raw: [65536] u8;
+  rn := file_read_s(log_path, raw[..]);
+  out_b: [70000] u8;
+  o: [1] Jo;
+  jo_start(o[..], out_b[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], plan.valid);
+  jo_key(o[..], "run_id"); jo_str(o[..], run_id);
+  jo_key(o[..], "event_count"); jo_int(o[..], ec);
+  jo_key(o[..], "action"); jo_str(o[..], vm_recovery_action_name(plan.action));
+  jo_key(o[..], "terminal"); jo_str(o[..], vm_terminal_name(plan.terminal));
+  jo_key(o[..], "log_checksum"); jo_int(o[..], plan.log_checksum);
+  jo_key(o[..], "jsonl"); jo_str(o[..], ifx rn > 0 then cast(string) raw[0..<rn] else "");
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return 0;
+}
+
+cmd_list_runs :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    i += 1;
+  }
+  runs_dir_b: [1024] u8; runs_dir := path_join2(runs_dir_b[..], state_dir, "runs");
+  db: [1024] u8; dn := str_to_buf(db[..], runs_dir);
+  list_buf: [8192] u8;
+  ln := vmm_dir_list_entries(db[0..<dn], list_buf[..]);
+
+  out_b: [16384] u8;
+  o: [1] Jo;
+  jo_start(o[..], out_b[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], true);
+  jo_key(o[..], "runs"); jo_arr(o[..]);
+  if ln > 0 {
+    listing := cast(string) list_buf[0..<ln];
+    start := 0;
+    for k: 0..<listing.count {
+      if listing[k] == '\n' {
+        name := listing[start..<k];
+        start = k + 1;
+        if name.count > 6 && name[name.count - 6..<name.count] == ".jsonl" {
+          rid := name[0..<name.count - 6];
+          fp_b: [1024] u8;
+          fp := path_join2(fp_b[..], runs_dir, name);
+          evs: [JR_MAX_EVENTS] JournalEvent;
+          ec := load_journal_events(fp, evs[..]);
+          plan := jr_classify_recovery(evs[..], ec);
+          jo_obj(o[..]);
+          jo_key(o[..], "run_id"); jo_str(o[..], rid);
+          jo_key(o[..], "events"); jo_int(o[..], ec);
+          jo_key(o[..], "terminal"); jo_str(o[..], vm_terminal_name(plan.terminal));
+          jo_key(o[..], "action"); jo_str(o[..], vm_recovery_action_name(plan.action));
+          jo_end(o[..]);
+        }
+      }
+    }
+  }
+  jo_end(o[..]);
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return 0;
+}
+
+cmd_stop_run :: (a: [] Args) -> int {
+  state_dir := "/tmp/oa-vmm";
+  run_id := "run-1";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--state-dir" && i + 1 < n { i += 1; state_dir = args_at(a, i); }
+    else if arg == "--run-id" && i + 1 < n { i += 1; run_id = args_at(a, i); }
+    i += 1;
+  }
+  runs_dir_b: [1024] u8; runs_dir := path_join2(runs_dir_b[..], state_dir, "runs");
+  pid_path_b: [1024] u8;
+  pp := append_s(pid_path_b[..], 0, runs_dir);
+  pp = append_s(pid_path_b[..], pp, "/");
+  pp = append_s(pid_path_b[..], pp, run_id);
+  pp = append_s(pid_path_b[..], pp, ".pid");
+  pid_path := cast(string) pid_path_b[0..<pp];
+
+  pb: [64] u8;
+  pn := file_read_s(pid_path, pb[..]);
+  if pn > 0 {
+    p := parse_int(cast(string) pb[0..<pn]);
+    if p.ok && p.value > 1 {
+      _ = vmm_kill_pid(p.value, 9);
+      _ = vmm_wait_pid(p.value, 1000);
+    }
+    _ = remove_file_s(pid_path);
+  }
+  return cmd_recover_run(a);
+}
+
+cmd_admit_check :: (a: [] Args) -> int {
+  free_ram_gb := vmm_host_free_ram_gb();
+  total_cores := vmm_host_total_cores();
+  root_b: [2] u8; root_b[0] = '/';
+  free_disk_gb := vmm_host_free_disk_gb(root_b[0..<1]);
+  vm_ram_gb := 1;
+  vm_cpus := 1;
+  active_vms := 0;
+
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--free-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_ram_gb = p.value; } }
+    else if arg == "--total-cores" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { total_cores = p.value; } }
+    else if arg == "--free-disk-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { free_disk_gb = p.value; } }
+    else if arg == "--vm-ram-gb" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_ram_gb = p.value; } }
+    else if arg == "--vm-cpus" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { vm_cpus = p.value; } }
+    else if arg == "--active-vms" && i + 1 < n { i += 1; p := parse_int(args_at(a, i)); if p.ok { active_vms = p.value; } }
+    i += 1;
+  }
+
+  lim := vm_admit_or_limit_error(free_ram_gb, total_cores, free_disk_gb, vm_ram_gb, vm_cpus, active_vms);
+  if lim.refused {
+    emit_limit_error_json(lim);
+    return 1;
+  }
+  out: [512] u8;
+  o: [1] Jo;
+  jo_start(o[..], out[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], true);
+  jo_key(o[..], "verdict"); jo_str(o[..], "admit");
+  jo_key(o[..], "max_vms"); jo_int(o[..], lim.limit_value);
+  jo_key(o[..], "active_vms"); jo_int(o[..], active_vms);
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return 0;
+}
+
+cmd_stage_workspace :: (a: [] Args) -> int {
+  src := "";
+  dst := "";
+  i := 1;
+  n := args_count(a);
+  while i < n {
+    arg := args_at(a, i);
+    if arg == "--src" && i + 1 < n { i += 1; src = args_at(a, i); }
+    else if arg == "--dst" && i + 1 < n { i += 1; dst = args_at(a, i); }
+    i += 1;
+  }
+  if src.count == 0 || dst.count == 0 {
+    write_stdout_s("{\"ok\":false,\"error\":\"missing_src_or_dst\"}\n");
+    return 2;
+  }
+  sr := stage_workspace_masked(src, dst);
+  out: [512] u8;
+  o: [1] Jo;
+  jo_start(o[..], out[..]);
+  jo_obj(o[..]);
+  jo_key(o[..], "ok"); jo_bool(o[..], sr.ok);
+  jo_key(o[..], "copied"); jo_int(o[..], sr.copied);
+  jo_key(o[..], "masked"); jo_int(o[..], sr.masked);
+  jo_end(o[..]);
+  write_stdout_s(jo_text(o[..]));
+  write_stdout_s("\n");
+  return ifx sr.ok then 0 else 1;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  _ = vmm_signal_install();
+  a: [1] Args;
+  if !args_load(a[..]) || args_count(a[..]) < 1 {
+    write_stdout_s("usage: oa-vmm <admit-check|stage-workspace|boot-vm|stop-vm|order-run|list-runs|read-run-events|recover-run|stop-run> [flags]\n");
+    return 2;
+  }
+  cmd := args_at(a[..], 0);
+  if cmd == "admit-check" { return cmd_admit_check(a[..]); }
+  if cmd == "stage-workspace" { return cmd_stage_workspace(a[..]); }
+  if cmd == "boot-vm" { return cmd_boot_vm(a[..]); }
+  if cmd == "stop-vm" { return cmd_stop_vm(a[..]); }
+  if cmd == "order-run" { return cmd_order_run(a[..]); }
+  if cmd == "list-runs" { return cmd_list_runs(a[..]); }
+  if cmd == "read-run-events" { return cmd_read_run_events(a[..]); }
+  if cmd == "recover-run" { return cmd_recover_run(a[..]); }
+  if cmd == "stop-run" { return cmd_stop_run(a[..]); }
+  write_stderr_s("oa-vmm: unknown subcommand\n");
+  return 2;
+}

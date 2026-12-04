@@ -1,0 +1,534 @@
+// OpenAgents OS: Bounded pure-Coax VirtIO 1.2 split-virtqueue & virtio-console
+// device model (`linux/vmm/oa-virtio-console.coax`).
+// Parses guest descriptor tables, avail rings, and used rings strictly within
+// `#effects(reads, writes, traps)` — zero foreign calls, zero I/O, zero unsafe
+// raw pointers — defending against malicious/corrupted guest rings (descriptor
+// cycles, out-of-bounds indices, guest physical address overflows, wrong R/W
+// direction flags, and oversized frames).
+
+VIRTQ_MAX_QUEUE_SIZE :: 64;
+VIRTQ_MAX_CHAIN_LEN :: 16;
+VIRTQ_MAX_FRAME_BYTES :: 1024;
+VIRTQ_IDX_MOD :: 65536;
+
+VIRTQ_DESC_F_NEXT :: 1;
+VIRTQ_DESC_F_WRITE :: 2;
+VIRTQ_DESC_F_INDIRECT :: 4;
+
+VirtqErr :: enum u8 {
+  ok = 0;
+  invalid_queue_size = 1;
+  empty = 2;
+  desc_oob = 3;
+  chain_cycle_or_too_long = 4;
+  guest_addr_oob = 5;
+  frame_too_large = 6;
+  not_writable = 7;
+  not_readable = 8;
+  indirect_unsupported = 9;
+  avail_corrupt = 10;
+}
+
+VirtqDesc :: struct {
+  addr: int;
+  len: int;
+  flags: int;
+  next: int;
+}
+
+VirtqUsedElem :: struct {
+  id: int;
+  len: int;
+}
+
+SplitVirtqueue :: struct {
+  size: int;
+  desc: [VIRTQ_MAX_QUEUE_SIZE] VirtqDesc;
+  avail_idx: int;
+  avail_ring: [VIRTQ_MAX_QUEUE_SIZE] int;
+  last_avail_idx: int;
+  used_idx: int;
+  used_ring: [VIRTQ_MAX_QUEUE_SIZE] VirtqUsedElem;
+}
+
+VirtqFrameResult :: struct {
+  err: VirtqErr;
+  head_id: int;
+  bytes: int;
+  descriptors_walked: int;
+  data: [VIRTQ_MAX_FRAME_BYTES] u8;
+}
+
+VirtioConsole :: struct {
+  rxq: SplitVirtqueue;
+  txq: SplitVirtqueue;
+  tx_frames: int;
+  rx_frames: int;
+  dropped_invalid: int;
+}
+
+virtq_valid_size :: (n: int) -> bool #effects(traps) {
+  if n < 2 || n > VIRTQ_MAX_QUEUE_SIZE {
+    return false;
+  }
+  p := 2;
+  while p < n {
+    p = p * 2;
+  }
+  return p == n;
+}
+
+virtq_init :: (q: [] SplitVirtqueue, size: int) -> VirtqErr #effects(reads, writes, traps) {
+  if q.count < 1 || !virtq_valid_size(size) {
+    return VirtqErr.invalid_queue_size;
+  }
+  q[0] = SplitVirtqueue.{ size = size };
+  return VirtqErr.ok;
+}
+
+// Parse one 16-byte little-endian VirtIO 1.2 `virtq_desc` entry from guest RAM.
+// Layout: addr (u64 LE, bytes 0..7; capped to signed 63-bit guest physical addr),
+// len (u32 LE, bytes 8..11), flags (u16 LE, bytes 12..13), next (u16 LE, bytes 14..15).
+virtq_parse_desc_le :: (raw: [] u8, off: int) -> VirtqDesc #effects(reads, traps) {
+  if off < 0 || off + 16 > raw.count {
+    return VirtqDesc.{ addr = -1, len = -1, flags = 0, next = 0 };
+  }
+  // Reject non-zero high byte (bit 63) so signed 64-bit guest addr never wraps negative.
+  if raw[off + 7] >= 128 {
+    return VirtqDesc.{ addr = -1, len = -1, flags = 0, next = 0 };
+  }
+  addr := cast(int) raw[off]
+        + cast(int) raw[off + 1] * 256
+        + cast(int) raw[off + 2] * 65536
+        + cast(int) raw[off + 3] * 16777216
+        + cast(int) raw[off + 4] * 4294967296
+        + cast(int) raw[off + 5] * 1099511627776
+        + cast(int) raw[off + 6] * 281474976710656
+        + cast(int) raw[off + 7] * 72057594037927936;
+  length := cast(int) raw[off + 8]
+          + cast(int) raw[off + 9] * 256
+          + cast(int) raw[off + 10] * 65536
+          + cast(int) raw[off + 11] * 16777216;
+  flags := cast(int) raw[off + 12] + cast(int) raw[off + 13] * 256;
+  next := cast(int) raw[off + 14] + cast(int) raw[off + 15] * 256;
+  return VirtqDesc.{ addr = addr, len = length, flags = flags, next = next };
+}
+
+virtq_pending_count :: (q: SplitVirtqueue) -> int #effects(traps) {
+  if !virtq_valid_size(q.size) {
+    return -1;
+  }
+  a := q.avail_idx % VIRTQ_IDX_MOD;
+  if a < 0 { return -1; }
+  l := q.last_avail_idx % VIRTQ_IDX_MOD;
+  if l < 0 { return -1; }
+  diff := a - l;
+  if diff < 0 {
+    diff += VIRTQ_IDX_MOD;
+  }
+  if diff > q.size {
+    return -1;
+  }
+  return diff;
+}
+
+virtq_push_used :: (q: [] SplitVirtqueue, head_id: int, written_len: int) -> VirtqErr #effects(reads, writes, traps) {
+  if q.count < 1 || !virtq_valid_size(q[0].size) {
+    return VirtqErr.invalid_queue_size;
+  }
+  if head_id < 0 || head_id >= q[0].size {
+    return VirtqErr.desc_oob;
+  }
+  if written_len < 0 {
+    return VirtqErr.guest_addr_oob;
+  }
+  slot := q[0].used_idx % q[0].size;
+  q[0].used_ring[slot] = VirtqUsedElem.{ id = head_id, len = written_len };
+  q[0].used_idx = (q[0].used_idx + 1) % VIRTQ_IDX_MOD;
+  return VirtqErr.ok;
+}
+
+virtq_desc_bounds_ok :: (d: VirtqDesc, mem_len: int) -> bool #effects(traps) {
+  if d.addr < 0 || d.len < 0 || mem_len < 0 {
+    return false;
+  }
+  if d.addr > mem_len || d.len > mem_len - d.addr {
+    return false;
+  }
+  return true;
+}
+
+// Pop and copy one guest -> host TX frame from `q` out of `guest_mem`.
+// Validates queue state, descriptor bounds, cycle-free chain length <= 16,
+// device-readable flags, guest memory bounds, and frame size <= 1024 B.
+virtq_pop_tx_frame :: (q: [] SplitVirtqueue, guest_mem: [] u8) -> VirtqFrameResult #effects(reads, writes, traps) {
+  res: VirtqFrameResult;
+  if q.count < 1 || !virtq_valid_size(q[0].size) {
+    res.err = VirtqErr.invalid_queue_size;
+    return res;
+  }
+  pending := virtq_pending_count(q[0]);
+  if pending < 0 {
+    res.err = VirtqErr.avail_corrupt;
+    return res;
+  }
+  if pending == 0 {
+    res.err = VirtqErr.empty;
+    return res;
+  }
+
+  avail_slot := q[0].last_avail_idx % q[0].size;
+  head_id := q[0].avail_ring[avail_slot];
+  // Always consume the popped avail slot so a corrupt descriptor cannot wedge the queue.
+  q[0].last_avail_idx = (q[0].last_avail_idx + 1) % VIRTQ_IDX_MOD;
+  res.head_id = head_id;
+
+  if head_id < 0 || head_id >= q[0].size {
+    res.err = VirtqErr.desc_oob;
+    return res;
+  }
+
+  visited: [VIRTQ_MAX_QUEUE_SIZE] bool;
+  cur := head_id;
+  walked := 0;
+  total := 0;
+
+  while true {
+    if cur < 0 || cur >= q[0].size {
+      res.err = VirtqErr.desc_oob;
+      return res;
+    }
+    if visited[cur] || walked >= VIRTQ_MAX_CHAIN_LEN {
+      res.err = VirtqErr.chain_cycle_or_too_long;
+      return res;
+    }
+    visited[cur] = true;
+    walked += 1;
+
+    d := q[0].desc[cur];
+    if (d.flags & VIRTQ_DESC_F_INDIRECT) != 0 {
+      res.err = VirtqErr.indirect_unsupported;
+      return res;
+    }
+    if (d.flags & VIRTQ_DESC_F_WRITE) != 0 {
+      res.err = VirtqErr.not_readable;
+      return res;
+    }
+    if !virtq_desc_bounds_ok(d, guest_mem.count) {
+      res.err = VirtqErr.guest_addr_oob;
+      return res;
+    }
+    if d.len > VIRTQ_MAX_FRAME_BYTES - total {
+      res.err = VirtqErr.frame_too_large;
+      return res;
+    }
+    for i: 0..<d.len {
+      res.data[total + i] = guest_mem[d.addr + i];
+    }
+    total += d.len;
+
+    if (d.flags & VIRTQ_DESC_F_NEXT) == 0 {
+      break;
+    }
+    cur = d.next;
+  }
+
+  res.bytes = total;
+  res.descriptors_walked = walked;
+  res.err = virtq_push_used(q, head_id, 0);
+  return res;
+}
+
+// Deliver one host -> guest RX frame into an available writable descriptor chain
+// on `q`, writing into `guest_mem` and publishing `(head_id, bytes_written)` to
+// `used_ring`.
+virtq_deliver_rx_frame :: (
+  q: [] SplitVirtqueue,
+  guest_mem: [] u8,
+  payload: [] u8
+) -> VirtqFrameResult #effects(reads, writes, traps) {
+  res: VirtqFrameResult;
+  if q.count < 1 || !virtq_valid_size(q[0].size) {
+    res.err = VirtqErr.invalid_queue_size;
+    return res;
+  }
+  if payload.count > VIRTQ_MAX_FRAME_BYTES {
+    res.err = VirtqErr.frame_too_large;
+    return res;
+  }
+  pending := virtq_pending_count(q[0]);
+  if pending < 0 {
+    res.err = VirtqErr.avail_corrupt;
+    return res;
+  }
+  if pending == 0 {
+    res.err = VirtqErr.empty;
+    return res;
+  }
+
+  avail_slot := q[0].last_avail_idx % q[0].size;
+  head_id := q[0].avail_ring[avail_slot];
+  q[0].last_avail_idx = (q[0].last_avail_idx + 1) % VIRTQ_IDX_MOD;
+  res.head_id = head_id;
+
+  if head_id < 0 || head_id >= q[0].size {
+    res.err = VirtqErr.desc_oob;
+    return res;
+  }
+
+  // Pass 1: validate entire chain (bounds, cycle freedom, writable flags, capacity)
+  // before mutating guest memory so invalid chains leave guest RAM untouched.
+  visited: [VIRTQ_MAX_QUEUE_SIZE] bool;
+  cur := head_id;
+  walked := 0;
+  cap := 0;
+  while true {
+    if cur < 0 || cur >= q[0].size {
+      res.err = VirtqErr.desc_oob;
+      return res;
+    }
+    if visited[cur] || walked >= VIRTQ_MAX_CHAIN_LEN {
+      res.err = VirtqErr.chain_cycle_or_too_long;
+      return res;
+    }
+    visited[cur] = true;
+    walked += 1;
+
+    d := q[0].desc[cur];
+    if (d.flags & VIRTQ_DESC_F_INDIRECT) != 0 {
+      res.err = VirtqErr.indirect_unsupported;
+      return res;
+    }
+    if (d.flags & VIRTQ_DESC_F_WRITE) == 0 {
+      res.err = VirtqErr.not_writable;
+      return res;
+    }
+    if !virtq_desc_bounds_ok(d, guest_mem.count) {
+      res.err = VirtqErr.guest_addr_oob;
+      return res;
+    }
+    if cap < payload.count {
+      rem := payload.count - cap;
+      cap += ifx d.len > rem then rem else d.len;
+    }
+    if (d.flags & VIRTQ_DESC_F_NEXT) == 0 {
+      break;
+    }
+    cur = d.next;
+  }
+
+  if cap < payload.count {
+    res.err = VirtqErr.frame_too_large;
+    return res;
+  }
+
+  // Pass 2: scatter payload bytes into validated writable guest descriptors.
+  cur = head_id;
+  off := 0;
+  while off < payload.count {
+    d := q[0].desc[cur];
+    take := payload.count - off;
+    if d.len < take { take = d.len; }
+    for i: 0..<take {
+      guest_mem[d.addr + i] = payload[off + i];
+      res.data[off + i] = payload[off + i];
+    }
+    off += take;
+    if (d.flags & VIRTQ_DESC_F_NEXT) == 0 {
+      break;
+    }
+    cur = d.next;
+  }
+
+  res.bytes = off;
+  res.descriptors_walked = walked;
+  res.err = virtq_push_used(q, head_id, off);
+  return res;
+}
+
+vcon_init :: (c: [] VirtioConsole, queue_size: int) -> VirtqErr #effects(reads, writes, traps) {
+  if c.count < 1 || !virtq_valid_size(queue_size) {
+    return VirtqErr.invalid_queue_size;
+  }
+  c[0] = VirtioConsole.{};
+  c[0].rxq.size = queue_size;
+  c[0].txq.size = queue_size;
+  return VirtqErr.ok;
+}
+
+vcon_handle_tx :: (c: [] VirtioConsole, guest_mem: [] u8) -> VirtqFrameResult #effects(reads, writes, traps) {
+  if c.count < 1 {
+    return VirtqFrameResult.{ err = VirtqErr.invalid_queue_size };
+  }
+  q: [1] SplitVirtqueue;
+  q[0] = c[0].txq;
+  res := virtq_pop_tx_frame(q[..], guest_mem);
+  c[0].txq = q[0];
+  if res.err == VirtqErr.ok {
+    c[0].tx_frames += 1;
+  } else if res.err != VirtqErr.empty {
+    c[0].dropped_invalid += 1;
+  }
+  return res;
+}
+
+vcon_send_rx :: (c: [] VirtioConsole, guest_mem: [] u8, payload: [] u8) -> VirtqFrameResult #effects(reads, writes, traps) {
+  if c.count < 1 {
+    return VirtqFrameResult.{ err = VirtqErr.invalid_queue_size };
+  }
+  q: [1] SplitVirtqueue;
+  q[0] = c[0].rxq;
+  res := virtq_deliver_rx_frame(q[..], guest_mem, payload);
+  c[0].rxq = q[0];
+  if res.err == VirtqErr.ok {
+    c[0].rx_frames += 1;
+  } else if res.err != VirtqErr.empty {
+    c[0].dropped_invalid += 1;
+  }
+  return res;
+}
+
+#test "virtio-console scatter-gather TX/RX round-trip and LE descriptor parsing" {
+  // Verify little-endian virtq_desc parser
+  raw: [16] u8;
+  raw[0] = 0x20; raw[1] = 0x01; // addr = 0x0120 = 288
+  raw[8] = 0x10; raw[9] = 0x00; // len = 16
+  raw[12] = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE; // flags = 3
+  raw[14] = 0x05; // next = 5
+  parsed := virtq_parse_desc_le(raw[..], 0);
+  #assert parsed.addr == 288 && parsed.len == 16 && parsed.flags == 3 && parsed.next == 5;
+
+  // Reject bit-63 negative wrap in LE descriptor
+  raw[7] = 0x80;
+  bad_parsed := virtq_parse_desc_le(raw[..], 0);
+  #assert bad_parsed.addr == -1 && bad_parsed.len == -1;
+
+  con: [1] VirtioConsole;
+  #assert vcon_init(con[..], 8) == VirtqErr.ok;
+  #assert vcon_init(con[..], 3) == VirtqErr.invalid_queue_size;
+  #assert vcon_init(con[..], 128) == VirtqErr.invalid_queue_size;
+
+  mem: [256] u8;
+  msg := "hello-vsock";
+  for i: 0..<5 { mem[16 + i] = msg[i]; }       // "hello"
+  for i: 0..<6 { mem[64 + i] = msg[5 + i]; }   // "-vsock"
+
+  // Build 2-descriptor TX chain: desc[2] -> desc[5]
+  con[0].txq.desc[2] = VirtqDesc.{ addr = 16, len = 5, flags = VIRTQ_DESC_F_NEXT, next = 5 };
+  con[0].txq.desc[5] = VirtqDesc.{ addr = 64, len = 6, flags = 0, next = 0 };
+  con[0].txq.avail_ring[0] = 2;
+  con[0].txq.avail_idx = 1;
+
+  tx := vcon_handle_tx(con[..], mem[..]);
+  #assert tx.err == VirtqErr.ok && tx.head_id == 2 && tx.bytes == 11 && tx.descriptors_walked == 2;
+  #assert cast(string) tx.data[0..<tx.bytes] == "hello-vsock";
+  #assert con[0].tx_frames == 1 && con[0].txq.used_idx == 1 && con[0].txq.used_ring[0].id == 2;
+
+  // Build 2-descriptor writable RX chain: desc[1] (4B) -> desc[3] (8B)
+  con[0].rxq.desc[1] = VirtqDesc.{ addr = 128, len = 4, flags = VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, next = 3 };
+  con[0].rxq.desc[3] = VirtqDesc.{ addr = 160, len = 8, flags = VIRTQ_DESC_F_WRITE, next = 0 };
+  con[0].rxq.avail_ring[0] = 1;
+  con[0].rxq.avail_idx = 1;
+
+  reply: [7] u8;
+  rstr := "ok:pong";
+  for i: 0..<7 { reply[i] = rstr[i]; }
+  rx := vcon_send_rx(con[..], mem[..], reply[..]);
+  #assert rx.err == VirtqErr.ok && rx.head_id == 1 && rx.bytes == 7 && rx.descriptors_walked == 2;
+  #assert cast(string) mem[128..<132] == "ok:p";
+  #assert cast(string) mem[160..<163] == "ong";
+  #assert con[0].rx_frames == 1 && con[0].rxq.used_ring[0].id == 1 && con[0].rxq.used_ring[0].len == 7;
+}
+
+#test "malicious guest descriptor rings refuse cleanly with zero crashes" {
+  con: [1] VirtioConsole;
+  #assert vcon_init(con[..], 8) == VirtqErr.ok;
+  mem: [64] u8;
+
+  // 1. Self-loop descriptor cycle: desc[0].next = 0
+  con[0].txq.desc[0] = VirtqDesc.{ addr = 0, len = 4, flags = VIRTQ_DESC_F_NEXT, next = 0 };
+  con[0].txq.avail_ring[0] = 0;
+  con[0].txq.avail_idx = 1;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.chain_cycle_or_too_long;
+
+  // 2. Two-node descriptor cycle: 1 -> 2 -> 1
+  con[0].txq.desc[1] = VirtqDesc.{ addr = 0, len = 4, flags = VIRTQ_DESC_F_NEXT, next = 2 };
+  con[0].txq.desc[2] = VirtqDesc.{ addr = 4, len = 4, flags = VIRTQ_DESC_F_NEXT, next = 1 };
+  con[0].txq.avail_ring[1] = 1;
+  con[0].txq.avail_idx = 2;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.chain_cycle_or_too_long;
+
+  // 3. OOB head descriptor index
+  con[0].txq.avail_ring[2] = 99;
+  con[0].txq.avail_idx = 3;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.desc_oob;
+
+  // 4. Guest physical address out of bounds
+  con[0].txq.desc[3] = VirtqDesc.{ addr = 60, len = 8, flags = 0, next = 0 };
+  con[0].txq.avail_ring[3] = 3;
+  con[0].txq.avail_idx = 4;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.guest_addr_oob;
+
+  // 5. TX descriptor wrongly marked device-writable
+  con[0].txq.desc[4] = VirtqDesc.{ addr = 0, len = 4, flags = VIRTQ_DESC_F_WRITE, next = 0 };
+  con[0].txq.avail_ring[4] = 4;
+  con[0].txq.avail_idx = 5;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.not_readable;
+
+  // 6. Indirect descriptor refused
+  con[0].txq.desc[5] = VirtqDesc.{ addr = 0, len = 16, flags = VIRTQ_DESC_F_INDIRECT, next = 0 };
+  con[0].txq.avail_ring[5] = 5;
+  con[0].txq.avail_idx = 6;
+  #assert vcon_handle_tx(con[..], mem[..]).err == VirtqErr.indirect_unsupported;
+
+  // 7. RX descriptor missing VIRTQ_DESC_F_WRITE
+  con[0].rxq.desc[0] = VirtqDesc.{ addr = 0, len = 8, flags = 0, next = 0 };
+  con[0].rxq.avail_ring[0] = 0;
+  con[0].rxq.avail_idx = 1;
+  p: [4] u8;
+  #assert vcon_send_rx(con[..], mem[..], p[..]).err == VirtqErr.not_writable;
+
+  // 8. Wraparound avail_idx across 65535 -> 0
+  q: [1] SplitVirtqueue;
+  #assert virtq_init(q[..], 4) == VirtqErr.ok;
+  q[0].last_avail_idx = 65535;
+  q[0].avail_idx = 1;
+  #assert virtq_pending_count(q[0]) == 2;
+  q[0].avail_idx = 10; // diff = 11 > size (4) => corrupt!
+  #assert virtq_pending_count(q[0]) == -1;
+
+  // 9. Chain length exceeding VIRTQ_MAX_CHAIN_LEN on size=32 ring
+  q32: [1] SplitVirtqueue;
+  #assert virtq_init(q32[..], 32) == VirtqErr.ok;
+  for i: 0..<20 {
+    q32[0].desc[i] = VirtqDesc.{ addr = 0, len = 1, flags = ifx i < 19 then VIRTQ_DESC_F_NEXT else 0, next = i + 1 };
+  }
+  q32[0].avail_ring[0] = 0;
+  q32[0].avail_idx = 1;
+  #assert virtq_pop_tx_frame(q32[..], mem[..]).err == VirtqErr.chain_cycle_or_too_long;
+
+  #assert con[0].dropped_invalid == 7;
+}
+
+#forall "bounded fuzz over adversarial descriptor flags, indices, addresses, and chains never crashes" head: 0..<5, next_id: 0..<5, addr_sel: 0..<4, flags_sel: 0..<4 {
+  q: [1] SplitVirtqueue;
+  _ = virtq_init(q[..], 4);
+  mem: [32] u8;
+  for i: 0..<32 { mem[i] = cast,trunc(u8) (i + 65); }
+
+  addr := ifx addr_sel == 0 then 0 else ifx addr_sel == 1 then 28 else ifx addr_sel == 2 then 32 else -4;
+  flags := ifx flags_sel == 0 then 0 else ifx flags_sel == 1 then VIRTQ_DESC_F_NEXT else ifx flags_sel == 2 then VIRTQ_DESC_F_WRITE else VIRTQ_DESC_F_INDIRECT;
+
+  for i: 0..<4 {
+    q[0].desc[i] = VirtqDesc.{ addr = addr, len = 6, flags = flags, next = next_id };
+  }
+  q[0].avail_ring[0] = head;
+  q[0].avail_idx = 1;
+
+  r := virtq_pop_tx_frame(q[..], mem[..]);
+  #assert r.descriptors_walked <= VIRTQ_MAX_CHAIN_LEN;
+  #assert r.bytes <= VIRTQ_MAX_FRAME_BYTES;
+  if r.err == VirtqErr.ok {
+    #assert head < 4 && addr >= 0 && addr + 6 <= 32 && flags == 0 && r.bytes == 6;
+  }
+}

@@ -1,0 +1,519 @@
+// OpenAgents OS: Durable execution & crash-recovery journal contract (#authority).
+// Implements the Flue / Agent OS log-only settlement contract:
+// - Every admitted submission must settle to exactly one terminal state
+//   (`completed`, `failed`, or `aborted`).
+// - Partial assistant streams close as `aborted`.
+// - Interrupted ordinary (`idempotent == false`) tool calls settle as
+//   `unknown_outcome` and are NEVER auto-re-executed.
+// - Only explicitly declared `idempotent == true` tool calls may auto-retry.
+// - Non-authoritative fold checkpoints accelerate replay only when schema,
+//   event count, and log checksum match; any mismatch falls back cleanly to
+//   full authoritative log replay.
+#authority;
+
+JR_MAX_EVENTS :: 256;
+JR_CHECKPOINT_SCHEMA_V1 :: 1;
+JR_HASH_MOD :: 1000000007;
+JR_HASH_SEED :: 17790337;
+
+JournalEventKind :: enum u8 {
+  none = 0;
+  submitted = 1;
+  stream_delta = 2;
+  tool_started = 3;
+  tool_finished = 4;
+  terminal_completed = 5;
+  terminal_failed = 6;
+  terminal_aborted = 7;
+}
+
+TerminalState :: enum u8 {
+  none = 0;
+  completed = 1;
+  failed = 2;
+  aborted = 3;
+}
+
+RecoveryAction :: enum u8 {
+  invalid_log = 0;
+  already_settled = 1;
+  close_as_aborted = 2;
+  settle_unknown_outcome = 3;
+  retry_idempotent_tool = 4;
+}
+
+JournalEvent :: struct {
+  seq: int;
+  kind: JournalEventKind;
+  tool_call_id: int;
+  idempotent: bool;
+  payload_hash: int;
+}
+
+RecoveryPlan :: struct {
+  valid: bool;
+  action: RecoveryAction;
+  terminal: TerminalState;
+  may_auto_retry: bool;
+  unknown_outcome_tool_id: int;
+  retry_tool_id: int;
+  completed_tools: int;
+  stream_deltas: int;
+  log_checksum: int;
+  last_seq: int;
+}
+
+FoldCheckpoint :: struct {
+  present: bool;
+  schema_version: int;
+  event_count: int;
+  log_checksum: int;
+  plan: RecoveryPlan;
+}
+
+CheckpointResolution :: struct {
+  used_checkpoint: bool;
+  fell_back_to_replay: bool;
+  plan: RecoveryPlan;
+}
+
+ChecksumResult :: struct {
+  ok: bool;
+  value: int;
+}
+
+jr_hash_step :: (acc: int, ev: JournalEvent) -> int #effects(traps) {
+  idem_bit := ifx ev.idempotent then 1 else 0;
+  h := (acc * 31 + ev.seq) % JR_HASH_MOD;
+  h = (h * 31 + cast(int) ev.kind) % JR_HASH_MOD;
+  h = (h * 31 + ev.tool_call_id % JR_HASH_MOD) % JR_HASH_MOD;
+  h = (h * 31 + idem_bit) % JR_HASH_MOD;
+  h = (h * 31 + ev.payload_hash % JR_HASH_MOD) % JR_HASH_MOD;
+  return h;
+}
+
+jr_log_checksum :: (events: [] JournalEvent, count: int) -> ChecksumResult #effects(reads, traps) {
+  if count < 1 || count > events.count || count > JR_MAX_EVENTS {
+    return ChecksumResult.{};
+  }
+  acc := JR_HASH_SEED;
+  for i: 0..<count {
+    if events[i].payload_hash < 0 || events[i].tool_call_id < 0 {
+      return ChecksumResult.{};
+    }
+    acc = jr_hash_step(acc, events[i]);
+  }
+  return ChecksumResult.{ ok = true, value = acc };
+}
+
+// Authoritative log-only recovery classifier.
+// Scans the durable event log from sequence 1..count and determines the single
+// sound crash-recovery settlement action without ever re-executing an
+// interrupted non-idempotent tool call.
+jr_classify_recovery :: (events: [] JournalEvent, count: int) -> RecoveryPlan #effects(reads, traps) {
+  if count < 1 || count > events.count || count > JR_MAX_EVENTS {
+    return RecoveryPlan.{};
+  }
+  if events[0].kind != JournalEventKind.submitted {
+    return RecoveryPlan.{};
+  }
+
+  terminal := TerminalState.none;
+  open_tool_id := 0;
+  open_tool_idempotent: bool;
+  completed_tools := 0;
+  stream_deltas := 0;
+  acc := JR_HASH_SEED;
+
+  for i: 0..<count {
+    ev := events[i];
+    if ev.seq != i + 1 {
+      return RecoveryPlan.{};
+    }
+    if ev.kind == JournalEventKind.none {
+      return RecoveryPlan.{};
+    }
+    if ev.payload_hash < 0 || ev.tool_call_id < 0 {
+      return RecoveryPlan.{};
+    }
+    if i > 0 && ev.kind == JournalEventKind.submitted {
+      return RecoveryPlan.{};
+    }
+    if terminal != TerminalState.none {
+      return RecoveryPlan.{};
+    }
+
+    acc = jr_hash_step(acc, ev);
+
+    if ev.kind == JournalEventKind.stream_delta {
+      stream_deltas += 1;
+    } else if ev.kind == JournalEventKind.tool_started {
+      if ev.tool_call_id < 1 || open_tool_id != 0 {
+        return RecoveryPlan.{};
+      }
+      open_tool_id = ev.tool_call_id;
+      open_tool_idempotent = ev.idempotent;
+    } else if ev.kind == JournalEventKind.tool_finished {
+      if open_tool_id == 0 || ev.tool_call_id != open_tool_id {
+        return RecoveryPlan.{};
+      }
+      open_tool_id = 0;
+      completed_tools += 1;
+    } else if ev.kind == JournalEventKind.terminal_completed {
+      if open_tool_id != 0 {
+        return RecoveryPlan.{};
+      }
+      terminal = TerminalState.completed;
+    } else if ev.kind == JournalEventKind.terminal_failed {
+      terminal = TerminalState.failed;
+    } else if ev.kind == JournalEventKind.terminal_aborted {
+      terminal = TerminalState.aborted;
+    }
+  }
+
+  if terminal != TerminalState.none {
+    return RecoveryPlan.{
+      valid = true,
+      action = RecoveryAction.already_settled,
+      terminal = terminal,
+      may_auto_retry = false,
+      unknown_outcome_tool_id = 0,
+      retry_tool_id = 0,
+      completed_tools = completed_tools,
+      stream_deltas = stream_deltas,
+      log_checksum = acc,
+      last_seq = count
+    };
+  }
+
+  if open_tool_id != 0 {
+    if open_tool_idempotent {
+      return RecoveryPlan.{
+        valid = true,
+        action = RecoveryAction.retry_idempotent_tool,
+        terminal = TerminalState.none,
+        may_auto_retry = true,
+        unknown_outcome_tool_id = 0,
+        retry_tool_id = open_tool_id,
+        completed_tools = completed_tools,
+        stream_deltas = stream_deltas,
+        log_checksum = acc,
+        last_seq = count
+      };
+    }
+    return RecoveryPlan.{
+      valid = true,
+      action = RecoveryAction.settle_unknown_outcome,
+      terminal = TerminalState.aborted,
+      may_auto_retry = false,
+      unknown_outcome_tool_id = open_tool_id,
+      retry_tool_id = 0,
+      completed_tools = completed_tools,
+      stream_deltas = stream_deltas,
+      log_checksum = acc,
+      last_seq = count
+    };
+  }
+
+  return RecoveryPlan.{
+    valid = true,
+    action = RecoveryAction.close_as_aborted,
+    terminal = TerminalState.aborted,
+    may_auto_retry = false,
+    unknown_outcome_tool_id = 0,
+    retry_tool_id = 0,
+    completed_tools = completed_tools,
+    stream_deltas = stream_deltas,
+    log_checksum = acc,
+    last_seq = count
+  };
+}
+
+// Validate whether a non-authoritative fold checkpoint matches the current log.
+jr_checkpoint_matches :: (cp: FoldCheckpoint, event_count: int, expected_checksum: int) -> bool #effects(traps) {
+  if !cp.present { return false; }
+  if cp.schema_version != JR_CHECKPOINT_SCHEMA_V1 { return false; }
+  if cp.event_count != event_count { return false; }
+  if cp.log_checksum != expected_checksum { return false; }
+  if !cp.plan.valid { return false; }
+  if cp.plan.log_checksum != expected_checksum { return false; }
+  return true;
+}
+
+// Recover using an optional non-authoritative checkpoint; any mismatch in
+// presence, schema, event count, checksum, or plan validity falls back cleanly
+// to full authoritative log replay.
+jr_recover_with_checkpoint :: (
+  events: [] JournalEvent,
+  count: int,
+  cp: FoldCheckpoint
+) -> CheckpointResolution #effects(reads, traps) {
+  cs := jr_log_checksum(events, count);
+  if cs.ok && jr_checkpoint_matches(cp, count, cs.value) {
+    return CheckpointResolution.{
+      used_checkpoint = true,
+      fell_back_to_replay = false,
+      plan = cp.plan
+    };
+  }
+  replayed := jr_classify_recovery(events, count);
+  return CheckpointResolution.{
+    used_checkpoint = false,
+    fell_back_to_replay = true,
+    plan = replayed
+  };
+}
+
+#test "terminal settlements: completed, failed, aborted, and single-terminal invariant" {
+  ev: [8] JournalEvent;
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, payload_hash = 11 };
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.stream_delta, payload_hash = 22 };
+  ev[2] = JournalEvent.{ seq = 3, kind = JournalEventKind.tool_started, tool_call_id = 1, idempotent = false, payload_hash = 33 };
+  ev[3] = JournalEvent.{ seq = 4, kind = JournalEventKind.tool_finished, tool_call_id = 1, payload_hash = 44 };
+  ev[4] = JournalEvent.{ seq = 5, kind = JournalEventKind.terminal_completed, payload_hash = 55 };
+
+  p_ok := jr_classify_recovery(ev[..], 5);
+  #assert p_ok.valid && p_ok.action == RecoveryAction.already_settled;
+  #assert p_ok.terminal == TerminalState.completed && !p_ok.may_auto_retry;
+  #assert p_ok.completed_tools == 1 && p_ok.stream_deltas == 1 && p_ok.last_seq == 5;
+  #assert p_ok.unknown_outcome_tool_id == 0 && p_ok.retry_tool_id == 0;
+  cs5 := jr_log_checksum(ev[..], 5);
+  #assert cs5.ok && p_ok.log_checksum == cs5.value;
+
+  // Second terminal record after completed is rejected (exactly one terminal invariant)
+  ev[5] = JournalEvent.{ seq = 6, kind = JournalEventKind.terminal_aborted, payload_hash = 66 };
+  #assert !jr_classify_recovery(ev[..], 6).valid;
+
+  // terminal_failed and terminal_aborted settle cleanly
+  ev[4] = JournalEvent.{ seq = 5, kind = JournalEventKind.terminal_failed, payload_hash = 56 };
+  p_fail := jr_classify_recovery(ev[..], 5);
+  #assert p_fail.valid && p_fail.action == RecoveryAction.already_settled && p_fail.terminal == TerminalState.failed;
+
+  ev[4] = JournalEvent.{ seq = 5, kind = JournalEventKind.terminal_aborted, payload_hash = 57 };
+  p_ab := jr_classify_recovery(ev[..], 5);
+  #assert p_ab.valid && p_ab.action == RecoveryAction.already_settled && p_ab.terminal == TerminalState.aborted;
+
+  // terminal_completed with an open tool call is rejected
+  ev_bad: [3] JournalEvent;
+  ev_bad[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted };
+  ev_bad[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_started, tool_call_id = 1, idempotent = false };
+  ev_bad[2] = JournalEvent.{ seq = 3, kind = JournalEventKind.terminal_completed };
+  #assert !jr_classify_recovery(ev_bad[..], 3).valid;
+}
+
+#test "partial stream closes as aborted; interrupted ordinary tool settles unknown_outcome; idempotent tool may retry" {
+  // Submitted only -> close_as_aborted
+  ev: [6] JournalEvent;
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, payload_hash = 100 };
+  p0 := jr_classify_recovery(ev[..], 1);
+  #assert p0.valid && p0.action == RecoveryAction.close_as_aborted;
+  #assert p0.terminal == TerminalState.aborted && !p0.may_auto_retry;
+  #assert p0.unknown_outcome_tool_id == 0 && p0.retry_tool_id == 0;
+  #assert p0.stream_deltas == 0 && p0.completed_tools == 0 && p0.last_seq == 1;
+
+  // Partial assistant stream -> close_as_aborted
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.stream_delta, payload_hash = 101 };
+  ev[2] = JournalEvent.{ seq = 3, kind = JournalEventKind.stream_delta, payload_hash = 102 };
+  p_stream := jr_classify_recovery(ev[..], 3);
+  #assert p_stream.valid && p_stream.action == RecoveryAction.close_as_aborted;
+  #assert p_stream.terminal == TerminalState.aborted && !p_stream.may_auto_retry;
+  #assert p_stream.stream_deltas == 2 && p_stream.last_seq == 3;
+
+  // Interrupted ordinary (non-idempotent) tool -> settle_unknown_outcome, NEVER auto-retry
+  ev[3] = JournalEvent.{ seq = 4, kind = JournalEventKind.tool_started, tool_call_id = 42, idempotent = false, payload_hash = 103 };
+  p_unk := jr_classify_recovery(ev[..], 4);
+  #assert p_unk.valid && p_unk.action == RecoveryAction.settle_unknown_outcome;
+  #assert p_unk.terminal == TerminalState.aborted && !p_unk.may_auto_retry;
+  #assert p_unk.unknown_outcome_tool_id == 42 && p_unk.retry_tool_id == 0;
+  #assert p_unk.stream_deltas == 2 && p_unk.completed_tools == 0 && p_unk.last_seq == 4;
+
+  // Interrupted idempotent tool -> retry_idempotent_tool
+  ev[3] = JournalEvent.{ seq = 4, kind = JournalEventKind.tool_started, tool_call_id = 99, idempotent = true, payload_hash = 103 };
+  p_retry := jr_classify_recovery(ev[..], 4);
+  #assert p_retry.valid && p_retry.action == RecoveryAction.retry_idempotent_tool;
+  #assert p_retry.terminal == TerminalState.none && p_retry.may_auto_retry;
+  #assert p_retry.retry_tool_id == 99 && p_retry.unknown_outcome_tool_id == 0;
+  #assert p_retry.stream_deltas == 2 && p_retry.completed_tools == 0 && p_retry.last_seq == 4;
+  // Distinct idempotent bit changes log checksum
+  #assert p_retry.log_checksum != p_unk.log_checksum;
+
+  // Finished idempotent tool followed by interrupted non-idempotent tool clears idempotent flag!
+  ev[4] = JournalEvent.{ seq = 5, kind = JournalEventKind.tool_finished, tool_call_id = 99, payload_hash = 104 };
+  ev[5] = JournalEvent.{ seq = 6, kind = JournalEventKind.tool_started, tool_call_id = 100, idempotent = false, payload_hash = 105 };
+  p_chain := jr_classify_recovery(ev[..], 6);
+  #assert p_chain.valid && p_chain.action == RecoveryAction.settle_unknown_outcome;
+  #assert !p_chain.may_auto_retry && p_chain.unknown_outcome_tool_id == 100 && p_chain.completed_tools == 1;
+
+  // Finished idempotent tool followed by crash before terminal -> close_as_aborted (not retry!)
+  p_after_done := jr_classify_recovery(ev[..], 5);
+  #assert p_after_done.valid && p_after_done.action == RecoveryAction.close_as_aborted;
+  #assert p_after_done.completed_tools == 1 && !p_after_done.may_auto_retry;
+}
+
+#test "malformed event logs fail closed" {
+  ev: [4] JournalEvent;
+  // Empty, over-slice, over-max
+  #assert !jr_classify_recovery(ev[..], 0).valid;
+  #assert !jr_classify_recovery(ev[..], 5).valid;
+  #assert !jr_log_checksum(ev[..], 0).ok;
+  #assert !jr_log_checksum(ev[..], 5).ok;
+  one: [1] JournalEvent;
+  one[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, payload_hash = 0 };
+  #assert jr_log_checksum(one[..], 1).ok;
+
+  big: [JR_MAX_EVENTS + 1] JournalEvent;
+  for i: 0..<JR_MAX_EVENTS + 1 {
+    big[i] = JournalEvent.{ seq = i + 1, kind = ifx i == 0 then JournalEventKind.submitted else JournalEventKind.stream_delta };
+  }
+  #assert jr_classify_recovery(big[..], JR_MAX_EVENTS).valid;
+  #assert !jr_classify_recovery(big[..], JR_MAX_EVENTS + 1).valid;
+  #assert jr_log_checksum(big[..], JR_MAX_EVENTS).ok;
+  #assert !jr_log_checksum(big[..], JR_MAX_EVENTS + 1).ok;
+
+  // First event not submitted
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.stream_delta };
+  #assert !jr_classify_recovery(ev[..], 1).valid;
+
+  // Bad sequence number
+  ev[0] = JournalEvent.{ seq = 2, kind = JournalEventKind.submitted };
+  #assert !jr_classify_recovery(ev[..], 1).valid;
+
+  // Kind none in body
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted };
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.none };
+  #assert !jr_classify_recovery(ev[..], 2).valid;
+
+  // Duplicate submitted
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.submitted };
+  #assert !jr_classify_recovery(ev[..], 2).valid;
+
+  // tool_started with invalid id (< 1)
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_started, tool_call_id = 0 };
+  #assert !jr_classify_recovery(ev[..], 2).valid;
+
+  // Nested tool_started without tool_finished
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_started, tool_call_id = 1 };
+  ev[2] = JournalEvent.{ seq = 3, kind = JournalEventKind.tool_started, tool_call_id = 2 };
+  #assert !jr_classify_recovery(ev[..], 3).valid;
+
+  // tool_finished without open tool
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_finished, tool_call_id = 1 };
+  #assert !jr_classify_recovery(ev[..], 2).valid;
+
+  // tool_finished with mismatched id
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_started, tool_call_id = 1 };
+  ev[2] = JournalEvent.{ seq = 3, kind = JournalEventKind.tool_finished, tool_call_id = 2 };
+  #assert !jr_classify_recovery(ev[..], 3).valid;
+
+  // Negative payload_hash or tool_call_id fails closed
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, payload_hash = -1 };
+  #assert !jr_classify_recovery(ev[..], 1).valid;
+  #assert !jr_log_checksum(ev[..], 1).ok;
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, tool_call_id = -1 };
+  #assert !jr_classify_recovery(ev[..], 1).valid;
+  #assert !jr_log_checksum(ev[..], 1).ok;
+
+  // Pinned hash vectors killing every arithmetic/modulus/constant mutant in jr_hash_step
+  // acc = 900000000, seq = 5, kind = tool_started (3), tool_call_id = 1000000010, idem = true (1), ph = 1000000002
+  //   h1 = (900000000 * 31 + 5) % 1000000007 = 899999816
+  //   h2 = (899999816 * 31 + 3) % 1000000007 = 899994110
+  //   h3 = (899994110 * 31 + 3) % 1000000007 = 899817224
+  //   h4 = (899817224 * 31 + 1) % 1000000007 = 894333756
+  //   h5 = (894333756 * 31 + 1000000002) % 1000000007 = 724346242
+  e_pin := JournalEvent.{ seq = 5, kind = JournalEventKind.tool_started, tool_call_id = 1000000010, idempotent = true, payload_hash = 1000000002 };
+  #assert jr_hash_step(900000000, e_pin) == 724346242;
+  e_zero := JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, tool_call_id = 0, idempotent = false, payload_hash = 1000000007 };
+  #assert jr_hash_step(1, e_zero) == 29582463;
+  e_bigpos := JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, tool_call_id = 0, idempotent = false, payload_hash = 1000000010 };
+  #assert jr_hash_step(1, e_bigpos) == 29582466;
+}
+
+#test "non-authoritative checkpoint matches cleanly and falls back to full replay on any mismatch" {
+  ev: [3] JournalEvent;
+  ev[0] = JournalEvent.{ seq = 1, kind = JournalEventKind.submitted, payload_hash = 7 };
+  ev[1] = JournalEvent.{ seq = 2, kind = JournalEventKind.tool_started, tool_call_id = 5, idempotent = false, payload_hash = 9 };
+  plan := jr_classify_recovery(ev[..], 2);
+
+  good_cp := FoldCheckpoint.{
+    present = true,
+    schema_version = JR_CHECKPOINT_SCHEMA_V1,
+    event_count = 2,
+    log_checksum = plan.log_checksum,
+    plan = plan
+  };
+  r_hit := jr_recover_with_checkpoint(ev[..], 2, good_cp);
+  #assert r_hit.used_checkpoint && !r_hit.fell_back_to_replay;
+  #assert r_hit.plan.valid && r_hit.plan.action == RecoveryAction.settle_unknown_outcome;
+  #assert r_hit.plan.unknown_outcome_tool_id == 5 && !r_hit.plan.may_auto_retry;
+
+  // Missing checkpoint -> replay
+  cp_absent := good_cp; cp_absent.present = false;
+  r_abs := jr_recover_with_checkpoint(ev[..], 2, cp_absent);
+  #assert !r_abs.used_checkpoint && r_abs.fell_back_to_replay && r_abs.plan.action == RecoveryAction.settle_unknown_outcome;
+
+  // Schema mismatch -> replay
+  cp_ver := good_cp; cp_ver.schema_version = 2;
+  r_ver := jr_recover_with_checkpoint(ev[..], 2, cp_ver);
+  #assert !r_ver.used_checkpoint && r_ver.fell_back_to_replay && r_ver.plan.action == RecoveryAction.settle_unknown_outcome;
+
+  // Stale event_count -> replay
+  cp_cnt := good_cp; cp_cnt.event_count = 1;
+  r_cnt := jr_recover_with_checkpoint(ev[..], 2, cp_cnt);
+  #assert !r_cnt.used_checkpoint && r_cnt.fell_back_to_replay && r_cnt.plan.action == RecoveryAction.settle_unknown_outcome;
+
+  // Corrupted checkpoint checksum -> replay
+  cp_hash := good_cp; cp_hash.log_checksum = plan.log_checksum + 1;
+  r_hash := jr_recover_with_checkpoint(ev[..], 2, cp_hash);
+  #assert !r_hash.used_checkpoint && r_hash.fell_back_to_replay && r_hash.plan.action == RecoveryAction.settle_unknown_outcome;
+
+  // Invalid plan inside checkpoint -> replay
+  cp_badplan := good_cp; cp_badplan.plan.valid = false;
+  r_bp := jr_recover_with_checkpoint(ev[..], 2, cp_badplan);
+  #assert !r_bp.used_checkpoint && r_bp.fell_back_to_replay && r_bp.plan.valid;
+
+  // Plan checksum mismatch inside checkpoint -> replay
+  cp_planhash := good_cp; cp_planhash.plan.log_checksum = plan.log_checksum + 1;
+  r_ph := jr_recover_with_checkpoint(ev[..], 2, cp_planhash);
+  #assert !r_ph.used_checkpoint && r_ph.fell_back_to_replay && r_ph.plan.log_checksum == plan.log_checksum;
+
+  // Invalid log (count == 0) never uses checkpoint even if present
+  cp_zero := good_cp; cp_zero.event_count = 0; cp_zero.log_checksum = -1; cp_zero.plan.log_checksum = -1;
+  r_zero := jr_recover_with_checkpoint(ev[..], 0, cp_zero);
+  #assert !r_zero.used_checkpoint && r_zero.fell_back_to_replay && !r_zero.plan.valid;
+}
+
+#forall "ordinary interrupted tools NEVER auto-retry; every valid run settles deterministically" deltas: 0..<3, idem: 0..<2, term: 0..<4 {
+  ev: [6] JournalEvent;
+  n := 0;
+  ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.submitted, payload_hash = 1 }; n += 1;
+  for d: 0..<deltas {
+    ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.stream_delta, payload_hash = d + 10 }; n += 1;
+  }
+  ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.tool_started, tool_call_id = 3, idempotent = idem == 1, payload_hash = 20 }; n += 1;
+  if term == 1 {
+    ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.tool_finished, tool_call_id = 3, payload_hash = 21 }; n += 1;
+    ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.terminal_completed, payload_hash = 22 }; n += 1;
+  } else if term == 2 {
+    ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.terminal_failed, payload_hash = 23 }; n += 1;
+  } else if term == 3 {
+    ev[n] = JournalEvent.{ seq = n + 1, kind = JournalEventKind.terminal_aborted, payload_hash = 24 }; n += 1;
+  }
+  p := jr_classify_recovery(ev[..], n);
+  #assert p.valid;
+  if term == 0 {
+    if idem == 0 {
+      #assert p.action == RecoveryAction.settle_unknown_outcome && !p.may_auto_retry && p.terminal == TerminalState.aborted;
+    } else {
+      #assert p.action == RecoveryAction.retry_idempotent_tool && p.may_auto_retry && p.retry_tool_id == 3;
+    }
+  } else {
+    #assert p.action == RecoveryAction.already_settled && !p.may_auto_retry && p.terminal != TerminalState.none;
+  }
+}
+
+#test "journal defaults fail closed and constants are pinned" {
+  p: RecoveryPlan;
+  #assert !p.valid && p.action == RecoveryAction.invalid_log && p.terminal == TerminalState.none && !p.may_auto_retry;
+  #assert JR_MAX_EVENTS == 256 && JR_CHECKPOINT_SCHEMA_V1 == 1;
+  #assert JR_HASH_MOD == 1000000007 && JR_HASH_SEED == 17790337;
+}

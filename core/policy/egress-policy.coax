@@ -1,0 +1,592 @@
+// OpenAgents OS: MicroVM egress allowlist, post-DNS SSRF IPv4/IPv6 blocking,
+// and secret-file workspace masking policy (#authority).
+// Enforced by `oa-egress-proxy` (AF_VSOCK :10421) and `oa-vmm` workspace staging
+// so isolated microVM workrooms cannot exfiltrate to arbitrary hosts, reach
+// loopback/RFC1918/cloud-metadata endpoints, or read host/repo secret files.
+#authority;
+
+EG_MAX_HOST_LEN :: 253;
+EG_MAX_PATH_LEN :: 1024;
+
+EgressVerdict :: enum u8 {
+  deny = 0;
+  allow = 1;
+  invalid_host = 2;
+  not_allowlisted = 3;
+  private_ip = 4;
+  loopback_ip = 5;
+  link_local_ip = 6;
+  multicast_or_reserved_ip = 7;
+  invalid_ip = 8;
+}
+
+eg_ascii_lower :: (c: u8) -> u8 #effects(traps) {
+  if c >= 'A' && c <= 'Z' {
+    return cast,trunc(u8) (cast(int) c + 32);
+  }
+  return c;
+}
+
+eg_is_host_char :: (c: u8) -> bool #effects(traps) {
+  if c >= 'a' && c <= 'z' { return true; }
+  if c >= 'A' && c <= 'Z' { return true; }
+  if c >= '0' && c <= '9' { return true; }
+  if c == '-' || c == '.' { return true; }
+  return false;
+}
+
+// Validate a DNS hostname: non-empty, <= 253 bytes, ASCII host chars only
+// (refusing control characters, spaces, slashes, ports, userinfo), no leading
+// or trailing '.', and no empty '..' labels.
+eg_host_valid :: (host: string) -> bool #effects(reads, traps) {
+  if host.count < 1 || host.count > EG_MAX_HOST_LEN {
+    return false;
+  }
+  if host[0] == '.' || host[host.count - 1] == '.' {
+    return false;
+  }
+  for i: 0..<host.count {
+    c := host[i];
+    if !eg_is_host_char(c) {
+      return false;
+    }
+    if c == '.' && host[i - 1] == '.' { // mutant: equivalent — host[0] != '.' and host[count-1] != '.' make adjacent-dot checks symmetric between i-1 and i+1
+      return false;
+    }
+  }
+  return true;
+}
+
+eg_eq_ci :: (a: string, b: string) -> bool #effects(reads, traps) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    if eg_ascii_lower(a[i]) != eg_ascii_lower(b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+eg_starts_with_ci :: (s: string, prefix: string) -> bool #effects(reads, traps) {
+  if s.count < prefix.count { return false; }
+  for i: 0..<prefix.count {
+    if eg_ascii_lower(s[i]) != eg_ascii_lower(prefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+eg_ends_with_ci :: (s: string, suffix: string) -> bool #effects(reads, traps) {
+  if s.count < suffix.count { return false; }
+  base := s.count - suffix.count;
+  for i: 0..<suffix.count {
+    if eg_ascii_lower(s[base + i]) != eg_ascii_lower(suffix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Match a validated hostname against a single allowlist pattern (case-insensitive
+// exact match, or `*.suffix` matching one or more subdomain labels before `.suffix`).
+eg_pattern_matches :: (host: string, pattern: string) -> bool #effects(reads, traps) {
+  if !eg_host_valid(host) {
+    return false;
+  }
+  if pattern.count >= 3 && pattern[0] == '*' && pattern[1] == '.' {
+    suffix := pattern[2..<pattern.count];
+    if !eg_host_valid(suffix) {
+      return false;
+    }
+    if host.count < suffix.count + 2 {
+      return false;
+    }
+    dot_idx := host.count - suffix.count - 1;
+    if host[dot_idx] != '.' {
+      return false;
+    }
+    return eg_eq_ci(host[dot_idx + 1..<host.count], suffix);
+  }
+  if !eg_host_valid(pattern) {
+    return false;
+  }
+  return eg_eq_ci(host, pattern);
+}
+
+// Admit a hostname against a comma-separated allowlist string (e.g.
+// `"api.github.com,*.githubusercontent.com"`). Empty allowlist fails closed.
+eg_admit_host_csv :: (host: string, allowlist_csv: string) -> EgressVerdict #effects(reads, traps) {
+  if !eg_host_valid(host) {
+    return EgressVerdict.invalid_host;
+  }
+  start := 0;
+  i := 0;
+  while i <= allowlist_csv.count {
+    at_end := i == allowlist_csv.count;
+    if at_end || allowlist_csv[i] == ',' {
+      if eg_pattern_matches(host, allowlist_csv[start..<i]) {
+        return EgressVerdict.allow;
+      }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  return EgressVerdict.not_allowlisted;
+}
+
+eg_admit_ipv4_prefix :: (a: int, b: int) -> EgressVerdict #effects(traps) {
+  if a == 0 || a == 10 {
+    return EgressVerdict.private_ip;
+  }
+  if a == 100 && b >= 64 && b <= 127 {
+    return EgressVerdict.private_ip;
+  }
+  if a == 127 {
+    return EgressVerdict.loopback_ip;
+  }
+  if a == 169 && b == 254 {
+    return EgressVerdict.link_local_ip;
+  }
+  if a == 172 && b >= 16 && b <= 31 {
+    return EgressVerdict.private_ip;
+  }
+  if a == 192 && b == 168 {
+    return EgressVerdict.private_ip;
+  }
+  if a >= 224 {
+    return EgressVerdict.multicast_or_reserved_ip;
+  }
+  return EgressVerdict.allow;
+}
+
+// Post-DNS IPv4 SSRF admission: refuses 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10
+// (CGNAT), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / metadata),
+// 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 (multicast), and 240.0.0.0/4 (reserved).
+eg_admit_ipv4 :: (a: int, b: int, c: int, d: int) -> EgressVerdict #effects(traps) {
+  if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 {
+    return EgressVerdict.invalid_ip;
+  }
+  return eg_admit_ipv4_prefix(a, b);
+}
+
+// Post-DNS IPv6 SSRF admission on eight 16-bit words (0..65535):
+// refuses :: (unspecified), ::1 (loopback), fc00::/7 (ULA), fe80::/10 (link-local),
+// ff00::/8 (multicast), and IPv4-mapped ::ffff:a.b.c.d whenever embedded IPv4 is refused.
+eg_admit_ipv6 :: (
+  w0: int, w1: int, w2: int, w3: int,
+  w4: int, w5: int, w6: int, w7: int
+) -> EgressVerdict #effects(traps) {
+  if w0 < 0 || w0 > 65535 || w1 < 0 || w1 > 65535 || w2 < 0 || w2 > 65535 || w3 < 0 || w3 > 65535 {
+    return EgressVerdict.invalid_ip;
+  }
+  if w4 < 0 || w4 > 65535 || w5 < 0 || w5 > 65535 || w6 < 0 || w6 > 65535 || w7 < 0 || w7 > 65535 {
+    return EgressVerdict.invalid_ip;
+  }
+  zero_prefix5 := w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 && w4 == 0;
+  if zero_prefix5 && w5 == 0 && w6 == 0 {
+    if w7 == 0 {
+      return EgressVerdict.private_ip;
+    }
+    if w7 == 1 {
+      return EgressVerdict.loopback_ip;
+    }
+  }
+  if zero_prefix5 && w5 == 0xffff {
+    return eg_admit_ipv4_prefix(w6 / 256, w6 % 256);
+  }
+  if w0 >= 0xfc00 && w0 <= 0xfdff {
+    return EgressVerdict.private_ip;
+  }
+  if w0 >= 0xfe80 && w0 <= 0xfebf {
+    return EgressVerdict.link_local_ip;
+  }
+  if w0 >= 0xff00 {
+    return EgressVerdict.multicast_or_reserved_ip;
+  }
+  return EgressVerdict.allow;
+}
+
+// Convenience wrapper admitting a 16-byte raw network-order IPv6 address.
+eg_admit_ipv6_bytes :: (addr: [] u8) -> EgressVerdict #effects(reads, traps) {
+  if addr.count != 16 {
+    return EgressVerdict.invalid_ip;
+  }
+  w0 := cast(int) addr[0] * 256 + cast(int) addr[1];
+  w1 := cast(int) addr[2] * 256 + cast(int) addr[3];
+  w2 := cast(int) addr[4] * 256 + cast(int) addr[5];
+  w3 := cast(int) addr[6] * 256 + cast(int) addr[7];
+  w4 := cast(int) addr[8] * 256 + cast(int) addr[9];
+  w5 := cast(int) addr[10] * 256 + cast(int) addr[11];
+  w6 := cast(int) addr[12] * 256 + cast(int) addr[13];
+  w7 := cast(int) addr[14] * 256 + cast(int) addr[15];
+  return eg_admit_ipv6(w0, w1, w2, w3, w4, w5, w6, w7);
+}
+
+eg_segment_masked :: (seg: string) -> bool #effects(reads, traps) {
+  if seg == ".." { return true; }
+  if eg_eq_ci(seg, ".env") || eg_starts_with_ci(seg, ".env.") { return true; }
+  if eg_eq_ci(seg, ".npmrc") || eg_eq_ci(seg, ".netrc") { return true; }
+  if eg_eq_ci(seg, ".aws") || eg_eq_ci(seg, ".ssh") { return true; }
+  if eg_eq_ci(seg, "id_rsa") || eg_eq_ci(seg, "id_ed25519") { return true; }
+  if eg_ends_with_ci(seg, ".pem") || eg_ends_with_ci(seg, ".key") { return true; }
+  return false;
+}
+
+// Workspace secret-file masking: returns true when `rel_path` MUST be hidden from
+// a microVM workspace mount (or is malformed / escapes the workspace via `..`,
+// leading `/`, NUL, or backslash).
+eg_path_masked :: (rel_path: string) -> bool #effects(reads, traps) {
+  if rel_path.count < 1 || rel_path.count > EG_MAX_PATH_LEN {
+    return true;
+  }
+  if rel_path[0] == '/' {
+    return true;
+  }
+  start := 0;
+  i := 0;
+  while i <= rel_path.count {
+    at_end := i == rel_path.count;
+    if !at_end && (rel_path[i] == 0 || rel_path[i] == '\\') {
+      return true;
+    }
+    if at_end || rel_path[i] == '/' {
+      if eg_segment_masked(rel_path[start..<i]) {
+        return true;
+      }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+#test "egress host validation and allowlist matching" {
+  // Exact and wildcard case-insensitive matches
+  allow := "api.github.com,*.githubusercontent.com,PyPI.org";
+  #assert eg_admit_host_csv("api.github.com", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("API.GitHub.COM", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("raw.githubusercontent.com", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("a.b.GitHubUserContent.com", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("pypi.org", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("a-1.githubusercontent.com", allow) == EgressVerdict.allow;
+  #assert eg_admit_host_csv("09-az.AZ.githubusercontent.com", allow) == EgressVerdict.allow;
+
+  // Non-allowlisted and wildcard-boundary refusals
+  #assert eg_admit_host_csv("githubusercontent.com", allow) == EgressVerdict.not_allowlisted;
+  #assert eg_admit_host_csv("evilgithubusercontent.com", allow) == EgressVerdict.not_allowlisted;
+  #assert eg_admit_host_csv("evil.com", allow) == EgressVerdict.not_allowlisted;
+  #assert eg_admit_host_csv("api.github.com", "") == EgressVerdict.not_allowlisted;
+  #assert eg_admit_host_csv("api.github.com", ",api.github.com,") == EgressVerdict.allow;
+  #assert eg_admit_host_csv("api.github.com", ",,") == EgressVerdict.not_allowlisted;
+
+  // Pattern edge cases: invalid patterns fail closed
+  #assert eg_pattern_matches("a.b", "a.b");
+  #assert !eg_pattern_matches("x.b", "a.b");
+  #assert !eg_pattern_matches("a.b", "*.");
+  #assert !eg_pattern_matches("a.b", "*..b");
+  #assert !eg_pattern_matches("a.b", "a/b");
+  #assert !eg_pattern_matches("a.b", "*a.b");
+  #assert !eg_pattern_matches("a.b", "a..b");
+  #assert !eg_pattern_matches("a.b", "x.c");
+  #assert !eg_pattern_matches("", "a.b");
+  #assert !eg_pattern_matches("b", "*.b");
+  #assert !eg_pattern_matches("ab", "*.b");
+  #assert eg_pattern_matches("a.b", "*.b");
+  #assert !eg_pattern_matches("aXb", "*.b");
+
+  // Invalid hostnames: empty, control chars, spaces, slashes, dots, overlong
+  #assert eg_admit_host_csv("!example.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv(".api.github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api.github.com.", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api..github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api.github.com:443", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api.github.com/x", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api\ngithub.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api\0github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api_github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api@github.com", allow) == EgressVerdict.invalid_host;
+  #assert eg_admit_host_csv("api[0].com", allow) == EgressVerdict.invalid_host;
+
+  // Boundary lengths: 253 ok, 254 refused; char boundaries around '0'/'9'/'A'/'Z'/'a'/'z'
+  max_ok: [EG_MAX_HOST_LEN] u8;
+  for i: 0..<EG_MAX_HOST_LEN { max_ok[i] = 'a'; }
+  #assert eg_host_valid(cast(string) max_ok[..]);
+  too_long: [EG_MAX_HOST_LEN + 1] u8;
+  for i: 0..<EG_MAX_HOST_LEN + 1 { too_long[i] = 'a'; }
+  #assert !eg_host_valid(cast(string) too_long[..]);
+
+  #assert eg_ascii_lower('A') == 'a' && eg_ascii_lower('Z') == 'z';
+  #assert eg_ascii_lower('@') == '@' && eg_ascii_lower('[') == '[';
+  #assert eg_is_host_char('0') && eg_is_host_char('9') && eg_is_host_char('A') && eg_is_host_char('Z');
+  #assert eg_is_host_char('a') && eg_is_host_char('z') && eg_is_host_char('-') && eg_is_host_char('.');
+  #assert !eg_is_host_char('/') && !eg_is_host_char(':') && !eg_is_host_char('@') && !eg_is_host_char('[');
+  #assert !eg_is_host_char('`') && !eg_is_host_char('{');
+}
+
+#test "post-DNS IPv4 SSRF blocking covers all reserved and private ranges" {
+  // Invalid octets
+  #assert eg_admit_ipv4(-1, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(256, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, -1, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, 256, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, 0, -1, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, 0, 256, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, 0, 0, -1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv4(1, 0, 0, 256) == EgressVerdict.invalid_ip;
+
+  // 0.0.0.0/8 & 10.0.0.0/8
+  #assert eg_admit_ipv4(0, 0, 0, 0) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(0, 255, 255, 255) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(1, 1, 1, 1) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(9, 255, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(10, 0, 0, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(11, 0, 0, 1) == EgressVerdict.allow;
+
+  // 100.64.0.0/10 CGNAT boundaries
+  #assert eg_admit_ipv4(100, 63, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(100, 64, 0, 0) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(100, 127, 255, 255) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(100, 128, 0, 0) == EgressVerdict.allow;
+
+  // 127.0.0.0/8 loopback
+  #assert eg_admit_ipv4(126, 255, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(127, 0, 0, 1) == EgressVerdict.loopback_ip;
+  #assert eg_admit_ipv4(127, 255, 255, 254) == EgressVerdict.loopback_ip;
+  #assert eg_admit_ipv4(128, 0, 0, 1) == EgressVerdict.allow;
+
+  // 169.254.0.0/16 link-local / cloud metadata
+  #assert eg_admit_ipv4(169, 253, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(169, 254, 169, 254) == EgressVerdict.link_local_ip;
+  #assert eg_admit_ipv4(169, 255, 0, 1) == EgressVerdict.allow;
+
+  // 172.16.0.0/12 boundaries
+  #assert eg_admit_ipv4(172, 15, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(172, 16, 0, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(172, 31, 255, 254) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(172, 32, 0, 1) == EgressVerdict.allow;
+
+  // 192.168.0.0/16 boundaries
+  #assert eg_admit_ipv4(192, 167, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(192, 168, 1, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(192, 169, 0, 1) == EgressVerdict.allow;
+
+  // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
+  #assert eg_admit_ipv4(223, 255, 255, 255) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(224, 0, 0, 1) == EgressVerdict.multicast_or_reserved_ip;
+  #assert eg_admit_ipv4(240, 0, 0, 1) == EgressVerdict.multicast_or_reserved_ip;
+  #assert eg_admit_ipv4(255, 255, 255, 255) == EgressVerdict.multicast_or_reserved_ip;
+
+  // Public addresses admitted
+  #assert eg_admit_ipv4(1, 0, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(8, 8, 8, 8) == EgressVerdict.allow;
+  #assert eg_admit_ipv4(140, 82, 114, 4) == EgressVerdict.allow;
+}
+
+#test "post-DNS IPv6 SSRF blocking including IPv4-mapped addresses" {
+  // Invalid 16-bit word bounds
+  #assert eg_admit_ipv6(-1, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(65536, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, -1, 0, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 65536, 0, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, -1, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 65536, 0, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, -1, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 65536, 0, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, -1, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 65536, 0, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, -1, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 65536, 0, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, -1, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 65536, 1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 0, -1) == EgressVerdict.invalid_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 0, 65536) == EgressVerdict.invalid_ip;
+
+  // :: unspecified and ::1 loopback
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 0, 0) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.loopback_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 0, 2) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0, 1, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 1, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 1, 0, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 1, 0, 0, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 1, 0, 0, 0, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 1, 0, 0, 0, 0, 0, 0) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(1, 0, 0, 0, 0, 0, 0, 0) == EgressVerdict.allow;
+
+  // IPv4-mapped ::ffff:a.b.c.d
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001) == EgressVerdict.loopback_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe) == EgressVerdict.link_local_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x0101) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0x0101, 0x0101) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xfffe, 0x7f00, 0x0001) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 1, 0xffff, 0x7f00, 0x0001) == EgressVerdict.allow;
+
+  // fc00::/7 ULA boundaries
+  #assert eg_admit_ipv6(0xfbff, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0xfc00, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv6(0xfdff, 0xffff, 0, 0, 0, 0, 0, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv6(0xfe00, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.allow;
+
+  // fe80::/10 link-local boundaries
+  #assert eg_admit_ipv6(0xfe7f, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0xfe80, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.link_local_ip;
+  #assert eg_admit_ipv6(0xfebf, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.link_local_ip;
+  #assert eg_admit_ipv6(0xfec0, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.allow;
+
+  // ff00::/8 multicast boundaries
+  #assert eg_admit_ipv6(0xfeff, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.allow;
+  #assert eg_admit_ipv6(0xff00, 0, 0, 0, 0, 0, 0, 1) == EgressVerdict.multicast_or_reserved_ip;
+  #assert eg_admit_ipv6(0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff) == EgressVerdict.multicast_or_reserved_ip;
+
+  // 16-byte raw wrapper
+  short_b: [15] u8;
+  #assert eg_admit_ipv6_bytes(short_b[..]) == EgressVerdict.invalid_ip;
+  v6_lo: [16] u8;
+  v6_lo[15] = 1;
+  #assert eg_admit_ipv6_bytes(v6_lo[..]) == EgressVerdict.loopback_ip;
+  v6_map: [16] u8;
+  v6_map[10] = 0xff; v6_map[11] = 0xff; v6_map[12] = 169; v6_map[13] = 254; v6_map[14] = 169; v6_map[15] = 254;
+  #assert eg_admit_ipv6_bytes(v6_map[..]) == EgressVerdict.link_local_ip;
+  v6_pub: [16] u8;
+  v6_pub[0] = 0x26; v6_pub[1] = 0x06; v6_pub[2] = 0xff; v6_pub[3] = 0xff;
+  v6_pub[4] = 0xff; v6_pub[5] = 0xff; v6_pub[6] = 0xff; v6_pub[7] = 0xff;
+  v6_pub[8] = 0xff; v6_pub[9] = 0xff; v6_pub[10] = 0x00; v6_pub[11] = 0x03;
+  v6_pub[12] = 0x00; v6_pub[13] = 0x04; v6_pub[14] = 0xff; v6_pub[15] = 0xff;
+  #assert eg_admit_ipv6_bytes(v6_pub[..]) == EgressVerdict.allow;
+  v6_ula: [16] u8;
+  v6_ula[0] = 0xfd; v6_ula[1] = 0x12;
+  #assert eg_admit_ipv6_bytes(v6_ula[..]) == EgressVerdict.private_ip;
+  // Exercise every byte index of eg_admit_ipv6_bytes
+  v6_nz: [16] u8;
+  v6_nz[0] = 0; v6_nz[1] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz[..]) == EgressVerdict.allow;
+  v6_nz2: [16] u8;
+  v6_nz2[2] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz2[..]) == EgressVerdict.allow;
+  v6_nz3: [16] u8;
+  v6_nz3[3] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz3[..]) == EgressVerdict.allow;
+  v6_nz4: [16] u8;
+  v6_nz4[4] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz4[..]) == EgressVerdict.allow;
+  v6_nz5: [16] u8;
+  v6_nz5[5] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz5[..]) == EgressVerdict.allow;
+  v6_nz6: [16] u8;
+  v6_nz6[6] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz6[..]) == EgressVerdict.allow;
+  v6_nz7: [16] u8;
+  v6_nz7[7] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz7[..]) == EgressVerdict.allow;
+  v6_nz8: [16] u8;
+  v6_nz8[8] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz8[..]) == EgressVerdict.allow;
+  v6_nz9: [16] u8;
+  v6_nz9[9] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz9[..]) == EgressVerdict.allow;
+  v6_nz10: [16] u8;
+  v6_nz10[10] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz10[..]) == EgressVerdict.allow;
+  v6_nz11: [16] u8;
+  v6_nz11[11] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz11[..]) == EgressVerdict.allow;
+  v6_nz12: [16] u8;
+  v6_nz12[12] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz12[..]) == EgressVerdict.allow;
+  v6_nz13: [16] u8;
+  v6_nz13[13] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz13[..]) == EgressVerdict.allow;
+  v6_nz14: [16] u8;
+  v6_nz14[14] = 1;
+  #assert eg_admit_ipv6_bytes(v6_nz14[..]) == EgressVerdict.allow;
+}
+
+#test "workspace secret masking blocks secrets, nested secrets, and path traversal" {
+  // Root secret files and directories
+  #assert eg_path_masked(".env");
+  #assert eg_path_masked(".ENV");
+  #assert eg_path_masked(".env.local");
+  #assert eg_path_masked(".env.production");
+  #assert eg_path_masked(".npmrc");
+  #assert eg_path_masked(".aws");
+  #assert eg_path_masked(".aws/credentials");
+  #assert eg_path_masked(".netrc");
+  #assert eg_path_masked(".ssh");
+  #assert eg_path_masked(".ssh/config");
+  #assert eg_path_masked("server.pem");
+  #assert eg_path_masked("TLS.PEM");
+  #assert eg_path_masked("private.key");
+  #assert eg_path_masked("id_rsa");
+  #assert eg_path_masked("ID_ED25519");
+
+  // Nested secret files
+  #assert eg_path_masked("apps/web/.env");
+  #assert eg_path_masked("services/api/.env.staging");
+  #assert eg_path_masked("deploy/.aws/config");
+  #assert eg_path_masked("home/.ssh/authorized_keys");
+  #assert eg_path_masked("certs/prod/ca.pem");
+  #assert eg_path_masked("certs/prod/tls.key");
+  #assert eg_path_masked("keys/id_rsa");
+  #assert eg_path_masked("keys/id_ed25519");
+  #assert eg_path_masked("sub/.npmrc");
+  #assert eg_path_masked("sub/.netrc");
+
+  // Traversal, absolute, NUL, backslash, empty, overlong
+  #assert eg_path_masked("");
+  #assert eg_path_masked("/etc/passwd");
+  #assert eg_path_masked("\\etc\\passwd");
+  #assert eg_path_masked("\0abc");
+  #assert eg_path_masked(".env.");
+  #assert eg_path_masked(".pem");
+  #assert eg_path_masked(".key");
+  #assert eg_path_masked("..");
+  #assert eg_path_masked("../secret");
+  #assert eg_path_masked("src/../../etc/shadow");
+  #assert eg_path_masked("src\\file.txt");
+  #assert eg_path_masked("src\0file.txt");
+
+  ok_max: [EG_MAX_PATH_LEN] u8;
+  for i: 0..<EG_MAX_PATH_LEN { ok_max[i] = 'a'; }
+  #assert !eg_path_masked(cast(string) ok_max[..]);
+  too_long: [EG_MAX_PATH_LEN + 1] u8;
+  for i: 0..<EG_MAX_PATH_LEN + 1 { too_long[i] = 'a'; }
+  #assert eg_path_masked(cast(string) too_long[..]);
+
+  // Normal source files allowed (not masked)
+  #assert !eg_path_masked("README.md");
+  #assert !eg_path_masked("src/main.coax");
+  #assert !eg_path_masked("src//main.coax");
+  #assert !eg_path_masked("docs/env.md");
+  #assert !eg_path_masked("src/environment.coax");
+  #assert !eg_path_masked("src/monkey.txt");
+  #assert !eg_path_masked("src/pem.txt");
+  #assert !eg_path_masked("src/id_rsa_notes.md");
+  #assert !eg_path_masked(".envrc");
+  #assert !eg_path_masked("a");
+  #assert !eg_path_masked("foo/bar/baz.c");
+
+  // Helper edge cases
+  #assert !eg_starts_with_ci(".en", ".env.");
+  #assert !eg_starts_with_ci("xenv.local", ".env.");
+  #assert !eg_ends_with_ci("a.p", ".pem");
+  #assert !eg_ends_with_ci("fooXpem", ".pem");
+  #assert !eg_starts_with_ci(".enx.a", ".env.");
+  #assert !eg_ends_with_ci("a.pxm", ".pem");
+}
+
+#forall "all RFC1918 10/8, loopback 127/8, and link-local 169.254/16 refuse" b: 0..<4, c: 0..<4 {
+  #assert eg_admit_ipv4(10, b * 64, c * 64, 1) == EgressVerdict.private_ip;
+  #assert eg_admit_ipv4(127, b * 64, c * 64, 1) == EgressVerdict.loopback_ip;
+  #assert eg_admit_ipv4(169, 254, b * 64, c * 64) == EgressVerdict.link_local_ip;
+  #assert eg_admit_ipv6(0, 0, 0, 0, 0, 0xffff, 0x7f00 + b, c * 256 + 1) == EgressVerdict.loopback_ip;
+}
+
+#test "policy constants and fail-closed default verdict" {
+  v: EgressVerdict;
+  #assert v == EgressVerdict.deny;
+  #assert EG_MAX_HOST_LEN == 253 && EG_MAX_PATH_LEN == 1024;
+}
