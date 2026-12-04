@@ -1,0 +1,476 @@
+// OpenAgents OS: Ring-0 UEFI M3 Qwen4 + BlockIO GGUF rehearsal (`bare/llm/m3_rehearsal.coax`).
+// 100% `--freestanding --no-float` clean (zero libc, zero float).
+//
+// Two-phase UEFI execution:
+//   Phase 1 (`oa_m3_blockio_ingest`, before ExitBootServices):
+//     Scans real `EFI_BLOCK_IO_PROTOCOL` block devices, verifies GPT header + partition CRC32,
+//     locates UTF-16LE `COAX-MODEL-DATA`, parses `OAMD0001` (or raw GGUF), and streams
+//     `.coaxgpu` + GGUF v3 bytes via 64-bit LBA `ReadBlocks` into static RAM buffers.
+//   Phase 2 (`oa_m3_rehearsal_run`, Ring-0 after ExitBootServices + GDT/IDT/SSE):
+//     Audits `.coaxgpu` (SHA-256 + `#authority` SASS), validates GGUF v3 metadata, runs
+//     `#authority` 3-tier residency planner, rehearses `gpu_ops` QMD v03_00 + `0xC7B5` DMA
+//     dispatch, proves 3-tier bit-exact Qwen4 parity (270+ tokens + Ch. 96 decay + MTP rollback),
+//     and emits `M3_QWEN4_REHEARSAL_PASS` on COM1.
+#load "qwen4_bare.coax";
+
+// ---- Narrow #foreign UEFI / COM1 shims (provided by m3_efi_entry.c) ----
+
+com1_putc :: (ch: u8) #foreign #effects(foreign);
+oa_efi_block_info :: (dev_idx: u32, out_sec_bytes: [] u32, out_last_lba: [] u64) -> u32 #foreign #effects(foreign, writes);
+oa_efi_block_read :: (dev_idx: u32, lba: u64, nbytes: u32, dst: [] u8) -> u32 #foreign #effects(foreign, writes);
+
+// ---- COM1 formatting helpers (freestanding, zero libc) ----
+
+m3_puts :: (s: string) #effects(foreign, reads, traps) {
+  for i: 0..<s.count { com1_putc(s[i]); }
+}
+
+m3_hex_nibble :: (n: u64) -> u8 #effects(traps) {
+  d := n & 0xF;
+  if d < 10 { return cast(u8)(48 + d); }
+  return cast(u8)(97 + (d - 10));
+}
+
+m3_put_hex :: (v: u64, digits: int) #effects(foreign, reads, traps) {
+  m3_puts("0x");
+  for i: 0..<digits {
+    shift := cast(u64)((digits - 1 - i) * 4);
+    com1_putc(m3_hex_nibble((v >> shift) & 0xF));
+  }
+}
+
+m3_put_dec :: (v: u64) #effects(foreign, reads, writes, traps) {
+  if v == 0 { com1_putc('0'); return; }
+  buf: [20] u8;
+  n := 0;
+  cur := v;
+  while cur > 0 {
+    buf[n] = cast(u8)(48 + (cur % 10));
+    n += 1;
+    cur = cur / 10;
+  }
+  for i: 0..<n { com1_putc(buf[n - 1 - i]); }
+}
+
+// ---- Phase 1: Real UEFI `EFI_BLOCK_IO_PROTOCOL` GPT + COAX-MODEL-DATA Ingestion ----
+
+// Read an arbitrary byte range `[part_byte_off .. +byte_len)` relative to `part_first_lba`
+// using sector-aligned `oa_efi_block_read` calls (64-bit LBA safe!).
+m3_read_part_bytes :: (
+  dev_idx: u32,
+  part_first_lba: u64,
+  sec_bytes: u32,
+  part_byte_off: u64,
+  byte_len: u64,
+  dst: [] u8,
+  sec_bounce: [] u8
+) -> bool #effects(foreign, reads, writes, traps) {
+  if sec_bytes < BLOCKIO_SECTOR_BYTES || sec_bytes > 4096 || sec_bounce.count < cast(int)sec_bytes {
+    return false;
+  }
+  if byte_len == 0 || byte_len > cast(u64)dst.count {
+    return false;
+  }
+  sec_u64 := cast(u64)sec_bytes;
+  done: u64 = 0;
+  while done < byte_len {
+    abs_off := part_byte_off + done;
+    lba := part_first_lba + (abs_off / sec_u64);
+    in_sec := cast(int)(abs_off % sec_u64);
+    if oa_efi_block_read(dev_idx, lba, sec_bytes, sec_bounce[0..<cast(int)sec_bytes]) == 0 {
+      return false;
+    }
+    avail := cast(int)sec_bytes - in_sec;
+    rem := cast(int)(byte_len - done);
+    take := ifx avail < rem then avail else rem;
+    for i: 0..<take {
+      dst[cast(int)done + i] = sec_bounce[in_sec + i];
+    }
+    done += cast(u64)take;
+  }
+  return true;
+}
+
+// Scan `0..<dev_count` UEFI BlockIO devices for GPT `COAX-MODEL-DATA` and stream `.coaxgpu` + GGUF into RAM.
+// out_meta8 = [dev_idx, first_lba, last_lba, part_bytes, coaxgpu_bytes, gguf_bytes, sector_bytes, ok]
+oa_m3_blockio_ingest :: (
+  dev_count: u32,
+  lba1_buf: [] u8,
+  entries_buf: [] u8,
+  hdr512_buf: [] u8,
+  sec_bounce: [] u8,
+  coaxgpu_buf: [] u8,
+  gguf_buf: [] u8,
+  oamd_scratch: [] OamdContainer,
+  out_meta8: [] u64
+) -> u32 #export_c #effects(all) {
+  if out_meta8.count < 8 || lba1_buf.count < 4096 || entries_buf.count < 16384
+  || hdr512_buf.count < 512 || sec_bounce.count < 4096 || oamd_scratch.count < 1 {
+    return 0;
+  }
+  for i: 0..<8 { out_meta8[i] = 0; }
+
+  for dev: 0..<cast(int)dev_count {
+    sb_out: [1] u32;
+    ll_out: [1] u64;
+    if oa_efi_block_info(cast(u32)dev, sb_out[..], ll_out[..]) == 0 {
+      continue;
+    }
+    sb := sb_out[0];
+    if sb < BLOCKIO_SECTOR_BYTES || sb > 4096 || ll_out[0] < 67 {
+      continue;
+    }
+    // Read LBA 1 (GPT header)
+    if oa_efi_block_read(cast(u32)dev, 1, sb, lba1_buf[0..<cast(int)sb]) == 0 {
+      continue;
+    }
+    hdr := gpt_parse_header(lba1_buf[0..<cast(int)sb], sb);
+    if !hdr.valid {
+      continue;
+    }
+    // Read GPT partition entry array (typically 128 * 128 = 16384 bytes starting at hdr.part_entry_lba)
+    arr_bytes := cast(u64)hdr.num_part_entries * cast(u64)hdr.part_entry_size;
+    if arr_bytes == 0 || arr_bytes > cast(u64)entries_buf.count {
+      continue;
+    }
+    sec_u64 := cast(u64)sb;
+    arr_read_bytes := bio_align_up_u64(arr_bytes, sec_u64);
+    if arr_read_bytes > cast(u64)entries_buf.count {
+      continue;
+    }
+    if oa_efi_block_read(cast(u32)dev, hdr.part_entry_lba, cast(u32)arr_read_bytes, entries_buf[0..<cast(int)arr_read_bytes]) == 0 {
+      continue;
+    }
+    pr := gpt_find_partition(hdr, entries_buf[0..<cast(int)arr_bytes], sb, "COAX-MODEL-DATA");
+    if !pr.valid {
+      continue;
+    }
+
+    // Found GPT `COAX-MODEL-DATA`! Read partition LBA 0 (512 bytes) to detect `OAMD0001` or raw GGUF.
+    if !m3_read_part_bytes(cast(u32)dev, pr.first_lba, sb, 0, 512, hdr512_buf[0..<512], sec_bounce) {
+      return 0;
+    }
+
+    cxg_len: u64 = 0;
+    gguf_len: u64 = 0;
+    if oamd_parse_container(hdr512_buf[0..<512], pr.byte_length, oamd_scratch) == BioStatus.ok && oamd_scratch[0].valid {
+      if oamd_scratch[0].coaxgpu_bytes > 0 {
+        if oamd_scratch[0].coaxgpu_bytes > cast(u64)coaxgpu_buf.count { return 0; }
+        if !m3_read_part_bytes(cast(u32)dev, pr.first_lba, sb, oamd_scratch[0].coaxgpu_offset, oamd_scratch[0].coaxgpu_bytes, coaxgpu_buf, sec_bounce) {
+          return 0;
+        }
+        cxg_len = oamd_scratch[0].coaxgpu_bytes;
+      }
+      g_len := oamd_scratch[0].shard_bytes[0];
+      if g_len > cast(u64)gguf_buf.count { return 0; }
+      if !m3_read_part_bytes(cast(u32)dev, pr.first_lba, sb, oamd_scratch[0].shard_offsets[0], g_len, gguf_buf, sec_bounce) {
+        return 0;
+      }
+      gguf_len = g_len;
+    } else if bio_rd32(hdr512_buf[0..<512], 0) == GGUF_MAGIC_U32 {
+      take := ifx pr.byte_length < cast(u64)gguf_buf.count then pr.byte_length else cast(u64)gguf_buf.count;
+      if !m3_read_part_bytes(cast(u32)dev, pr.first_lba, sb, 0, take, gguf_buf, sec_bounce) {
+        return 0;
+      }
+      gguf_len = take;
+    } else {
+      continue;
+    }
+
+    out_meta8[0] = cast(u64)dev;
+    out_meta8[1] = pr.first_lba;
+    out_meta8[2] = pr.last_lba;
+    out_meta8[3] = pr.byte_length;
+    out_meta8[4] = cxg_len;
+    out_meta8[5] = gguf_len;
+    out_meta8[6] = cast(u64)sb;
+    out_meta8[7] = 1;
+    return 1;
+  }
+  return 0;
+}
+
+// ---- Phase 2: Ring-0 Bare-Metal Qwen4 Verification & Parity Rehearsal ----
+
+oa_m3_rehearsal_run :: (
+  cr3: u64,
+  ia32_pat: u64,
+  pcie_funcs: u32,
+  meta8: [] const u64,
+  coaxgpu_buf: [] const u8,
+  gguf_buf: [] const u8,
+  sass_scratch: [] u8,
+  ktbl_scratch: [] Q4KernelTable,
+  meta_scratch: [] GgufQwen4Meta,
+  tensors_scratch: [] GgufTensorEntry,
+  eng_a: [] Q4EmuEngine,
+  eng_b: [] Q4EmuEngine,
+  eng_c: [] Q4EmuEngine,
+  snaps: [] Q4EmuState
+) -> u32 #export_c #effects(all) {
+  m3_puts("OPENAGENTS_OS_M3_QWEN4_REHEARSAL\r\n");
+  m3_puts("UEFI_RING0: cr3=");
+  m3_put_hex(cr3, 16);
+  m3_puts(" ia32_pat=");
+  m3_put_hex(ia32_pat, 16);
+  m3_puts(" pcie_funcs=");
+  m3_put_dec(cast(u64)pcie_funcs);
+  m3_puts("\r\n");
+
+  if meta8.count < 8 || meta8[7] != 1 {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=10 (COAX-MODEL-DATA GPT partition not found via BlockIO)\r\n");
+    return 10;
+  }
+  m3_puts("BLOCKIO_GPT: PASS dev=");
+  m3_put_dec(meta8[0]);
+  m3_puts(" part=COAX-MODEL-DATA lba=");
+  m3_put_dec(meta8[1]);
+  m3_puts("..");
+  m3_put_dec(meta8[2]);
+  m3_puts(" bytes=");
+  m3_put_dec(meta8[3]);
+  m3_puts(" sector=");
+  m3_put_dec(meta8[6]);
+  m3_puts("\r\n");
+
+  // 1. Verify BlockIO-loaded `.coaxgpu` v1 kernel pack (SHA-256 + #authority SASS audit for 30 Qwen4 kernels).
+  cxg_len := cast(int)meta8[4];
+  if cxg_len < 64 || cxg_len > coaxgpu_buf.count || ktbl_scratch.count < 1 || meta_scratch.count < 1 || tensors_scratch.count < 8 {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=20 (missing coaxgpu pack or scratch)\r\n");
+    return 20;
+  }
+  if !q4_bind_coaxgpu_pack(coaxgpu_buf[0..<cxg_len], sass_scratch, 0x2000000000, GpuArch.ada_sm89, ktbl_scratch)
+  || ktbl_scratch[0].bound_count != 30 {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=21 (coaxgpu verify/bind failed)\r\n");
+    return 21;
+  }
+  m3_puts("COAXGPU_PACK: PASS arch=0x89 kernels=");
+  m3_put_dec(cast(u64)ktbl_scratch[0].bound_count);
+  m3_puts(" bytes=");
+  m3_put_dec(cast(u64)cxg_len);
+  m3_puts(" sha256=OK sass_audit=OK\r\n");
+
+  // 2. Parse & admit BlockIO-loaded GGUF v3 Qwen4 metadata & tensor directory.
+  gguf_len := cast(int)meta8[5];
+  if gguf_len < 64 || gguf_len > gguf_buf.count {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=30 (missing gguf payload)\r\n");
+    return 30;
+  }
+  g_st := gguf_parse_qwen4_shard(gguf_buf[0..<gguf_len], cast(u64)gguf_len, meta8[1], 0, cast(u32)meta8[6], true, meta_scratch, tensors_scratch);
+  if g_st != BioStatus.ok || !meta_scratch[0].valid || gguf_validate_qwen4_meta(meta_scratch) != BioStatus.ok {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=31 (gguf validate failed)\r\n");
+    return 31;
+  }
+  m3_puts("GGUF_V3: PASS arch=qwen4exp layers=");
+  m3_put_dec(cast(u64)meta_scratch[0].n_layer_trunk);
+  m3_puts("+");
+  m3_put_dec(cast(u64)meta_scratch[0].n_layer_nextn);
+  m3_puts(" experts=");
+  m3_put_dec(cast(u64)meta_scratch[0].n_expert);
+  m3_puts(" tensors=");
+  m3_put_dec(meta_scratch[0].tensor_count);
+  m3_puts(" align=");
+  m3_put_dec(meta_scratch[0].alignment);
+  m3_puts("\r\n");
+
+  // 3. Run `#authority` 3-tier residency planner for 24 GB, 16 GB RTX 4080, and 16 GB + 16 GiB RAM (3-tier NVMe).
+  mspec := res_qwen4_35b_q4km_spec();
+  gib := 1073741824;
+  mib := 1048576;
+  p24 := res_plan(mspec, ResHostSpec.{
+    vram_total_bytes = 24 * gib, wpr2_gsp_reserve_bytes = 256 * mib,
+    scratch_vram_bytes = 512 * mib, staging_vram_bytes = 256 * mib, safety_vram_margin_bytes = 256 * mib,
+    ram_total_bytes = 64 * gib, ram_os_reserve_bytes = 4 * gib, nvme_capacity_bytes = 256 * gib,
+    desired_context = 65536, min_context = 8192,
+  });
+  p4080 := res_plan(mspec, ResHostSpec.{
+    vram_total_bytes = 17171480576, wpr2_gsp_reserve_bytes = 256 * mib,
+    scratch_vram_bytes = 512 * mib, staging_vram_bytes = 256 * mib, safety_vram_margin_bytes = 256 * mib,
+    ram_total_bytes = 125 * gib, ram_os_reserve_bytes = 8 * gib, nvme_capacity_bytes = 512 * gib,
+    desired_context = 32768, min_context = 8192,
+  });
+  p3tier := res_plan(mspec, ResHostSpec.{
+    vram_total_bytes = 17171480576, wpr2_gsp_reserve_bytes = 256 * mib,
+    scratch_vram_bytes = 512 * mib, staging_vram_bytes = 256 * mib, safety_vram_margin_bytes = 256 * mib,
+    ram_total_bytes = 16 * gib, ram_os_reserve_bytes = 2 * gib, nvme_capacity_bytes = 512 * gib,
+    desired_context = 32768, min_context = 8192,
+  });
+  if p24.status != ResStatus.ok || p24.mode != ResMode.full_vram
+  || p4080.status != ResStatus.ok || p4080.mode != ResMode.hybrid_vram_ram
+  || p3tier.status != ResStatus.ok || p3tier.mode != ResMode.tiered_vram_ram_nvme {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=40 (residency plan failed)\r\n");
+    return 40;
+  }
+  m3_puts("RESIDENCY_PLAN: PASS 24gb=full_vram(");
+  m3_put_dec(cast(u64)p24.vram_experts);
+  m3_puts("/");
+  m3_put_dec(cast(u64)p24.total_experts);
+  m3_puts(") 4080=hybrid(vram=");
+  m3_put_dec(cast(u64)p4080.vram_experts);
+  m3_puts(" ram=");
+  m3_put_dec(cast(u64)p4080.ram_experts);
+  m3_puts(" nvme=");
+  m3_put_dec(cast(u64)p4080.nvme_experts);
+  m3_puts(") 3tier=tiered(nvme=");
+  m3_put_dec(cast(u64)p3tier.nvme_experts);
+  m3_puts(")\r\n");
+
+  // 4. Bare-metal `gpu_ops` QMD v03_00 + `0xC7B5` DMA dispatch rehearsal on RTX 4080 (`10de:2704`, 0xC9C0/0x89).
+  tr := q4_rehearse_bare_gpu_dispatch(0x10DE, 0x2704, p4080, ktbl_scratch, true);
+  if !tr.ok || tr.compute_class != 0xC9C0 || tr.dma_copy_class != 0xC7B5 || tr.sass_version_dw51 != 0x89 || !tr.ple_async_dma_issued {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=50 (gpu_ops QMD/DMA dispatch failed)\r\n");
+    return 50;
+  }
+  m3_puts("GPU_DISPATCH: PASS class=");
+  m3_put_hex(cast(u64)tr.compute_class, 4);
+  m3_puts(" dma=");
+  m3_put_hex(cast(u64)tr.dma_copy_class, 4);
+  m3_puts(" dw51=");
+  m3_put_hex(cast(u64)tr.sass_version_dw51, 2);
+  m3_puts(" qmds=");
+  m3_put_dec(cast(u64)tr.qmd_count);
+  m3_puts(" ple_dma=OK moe_dmas=");
+  m3_put_dec(cast(u64)tr.moe_remap_dma_count);
+  m3_puts(" mtp_qmds=");
+  m3_put_dec(cast(u64)tr.mtp_qmd_count);
+  m3_puts("\r\n");
+
+  // 5. Run live 3-tier bit-exact Qwen4 parity (264 decode + 6 prefill + MTP rollback) in Ring-0 UEFI!
+  rep := q4_run_3tier_parity(eng_a, eng_b, eng_c, snaps, 264);
+  if !rep.ok || !rep.mtp_rollback_exact || rep.mode_a_misses != 0
+  || rep.mode_b_evictions == 0 || rep.mode_b_decays == 0 || rep.mode_c_nvme_reads == 0 {
+    m3_puts("M3_QWEN4_REHEARSAL_FAIL code=60 (3-tier parity failed)\r\n");
+    return 60;
+  }
+  m3_puts("PARITY_3TIER: PASS tokens=");
+  m3_put_dec(cast(u64)rep.tokens_verified);
+  m3_puts(" hash=");
+  m3_put_hex(rep.final_logits_hash, 16);
+  m3_puts(" a_miss=");
+  m3_put_dec(rep.mode_a_misses);
+  m3_puts(" b_miss=");
+  m3_put_dec(rep.mode_b_misses);
+  m3_puts(" b_evict=");
+  m3_put_dec(rep.mode_b_evictions);
+  m3_puts(" b_decay=");
+  m3_put_dec(rep.mode_b_decays);
+  m3_puts(" c_nvme=");
+  m3_put_dec(rep.mode_c_nvme_reads);
+  m3_puts(" mtp_rollback=EXACT\r\n");
+
+  m3_puts("M3_QWEN4_REHEARSAL_PASS\r\n");
+  return 0;
+}
+
+// ---- Host Tool C-ABI Export: Build GPT + OAMD0001 + .coaxgpu + GGUF Rehearsal Disk Payloads ----
+
+oa_m3_build_rehearsal_disk_parts :: (
+  total_sectors: u64,
+  part_first_lba: u64,
+  part_last_lba: u64,
+  lba1_out: [] u8,
+  entries_out: [] u8,
+  oamd_out: [] u8,
+  coaxgpu_out: [] u8,
+  gguf_out: [] u8,
+  out_lens4: [] u64
+) -> u32 #export_c #effects(all) {
+  if out_lens4.count < 4 { return 0; }
+  if !gpt_build_single_partition(lba1_out, entries_out, total_sectors, part_first_lba, part_last_lba, "COAX-MODEL-DATA") {
+    return 0;
+  }
+  cxg_len := q4_build_rehearsal_coaxgpu(SASS_ARCH_SM89, coaxgpu_out);
+  if cxg_len <= 0 { return 0; }
+  // Build GGUF header (simulated high_offset_gb=0 so payload is compact for QEMU rehearsal).
+  gguf_len := gguf_build_synthetic_qwen4(gguf_out, 0);
+  if gguf_len <= 0 { return 0; }
+  // Layout inside COAX-MODEL-DATA partition:
+  //   0..512:      OAMD0001 header
+  //   4096..:      .coaxgpu v1 pack (30 Qwen4 kernels, SM89, SHA-256 + SASS valid)
+  //   16384..:     Qwen4 GGUF v3 header + tensor directory + data
+  cxg_off: u64 = 4096;
+  gguf_off: u64 = 16384;
+  so := [1] u64.[gguf_off];
+  sl := [1] u64.[cast(u64)gguf_len];
+  if !oamd_write_container(oamd_out, cxg_off, cast(u64)cxg_len, so[..], sl[..]) {
+    return 0;
+  }
+  out_lens4[0] = cxg_off;
+  out_lens4[1] = cast(u64)cxg_len;
+  out_lens4[2] = gguf_off;
+  out_lens4[3] = cast(u64)gguf_len;
+  return 1;
+}
+
+// Host Tool C-ABI Export: Plan 3-tier residency from parsed real multi-GiB GGUF stats!
+// in10 = [n_layers, n_full_attn, n_experts, n_used, dense_bytes, routed_bytes, ple_bytes, kv_per_tok, recr_state, vram_bytes]
+// host4 = [ram_total, ram_reserve, nvme_cap, desired_ctx]
+// out10 = [status, mode, selected_ctx, total_exp, vram_exp, ram_exp, nvme_exp, vram_used, ram_used, nvme_used]
+oa_m3_plan_from_gguf_stats :: (in10: [] const u64, host4: [] const u64, out10: [] u64) -> u32 #export_c #effects(reads, writes, traps) {
+  if in10.count < 10 || host4.count < 4 || out10.count < 10 { return 0; }
+  n_layers := cast(int)in10[0];
+  n_experts := cast(int)in10[2];
+  total_exp := n_layers * n_experts;
+  exp_bytes := ifx total_exp > 0 && in10[5] >= cast(u64)total_exp then cast(int)(in10[5] / cast(u64)total_exp) else 1;
+  m := ResModelSpec.{
+    n_layers = n_layers,
+    n_full_attn_layers = cast(int)in10[1],
+    n_experts_per_layer = n_experts,
+    n_expert_used = cast(int)in10[3],
+    dense_vram_bytes = cast(int)in10[4],
+    expert_bytes = exp_bytes,
+    ple_host_bytes = cast(int)in10[6],
+    kv_bytes_per_tok_layer = cast(int)in10[7],
+    recurrent_state_bytes = cast(int)in10[8],
+  };
+  mib := 1048576;
+  h := ResHostSpec.{
+    vram_total_bytes = cast(int)in10[9],
+    wpr2_gsp_reserve_bytes = 256 * mib,
+    scratch_vram_bytes = 512 * mib,
+    staging_vram_bytes = 256 * mib,
+    safety_vram_margin_bytes = 256 * mib,
+    ram_total_bytes = cast(int)host4[0],
+    ram_os_reserve_bytes = cast(int)host4[1],
+    nvme_capacity_bytes = cast(int)host4[2],
+    desired_context = cast(int)host4[3],
+    min_context = 4096,
+  };
+  p := res_plan(m, h);
+  out10[0] = cast(u64)p.status;
+  out10[1] = cast(u64)p.mode;
+  out10[2] = cast(u64)p.selected_context;
+  out10[3] = cast(u64)p.total_experts;
+  out10[4] = cast(u64)p.vram_experts;
+  out10[5] = cast(u64)p.ram_experts;
+  out10[6] = cast(u64)p.nvme_experts;
+  out10[7] = cast(u64)p.vram_used_bytes;
+  out10[8] = cast(u64)p.ram_used_bytes;
+  out10[9] = cast(u64)p.nvme_used_bytes;
+  return ifx p.status == ResStatus.ok then cast(u32)1 else cast(u32)0;
+}
+
+#test "M3 rehearsal disk builder produces valid GPT, OAMD0001, 30-kernel SM89 .coaxgpu, and Qwen4 GGUF v3" {
+  lba1: [512] u8;
+  entries: [16384] u8;
+  oamd: [512] u8;
+  cxg: [8192] u8;
+  gguf: [4096] u8;
+  lens: [4] u64;
+  #assert oa_m3_build_rehearsal_disk_parts(8192, 64, 8000, lba1[..], entries[..], oamd[..], cxg[..], gguf[..], lens[..]) == 1;
+  hdr := gpt_parse_header(lba1[..], 512);
+  #assert hdr.valid;
+  pr := gpt_find_partition(hdr, entries[..], 512, "COAX-MODEL-DATA");
+  #assert pr.valid && pr.first_lba == 64 && pr.last_lba == 8000;
+  oc: [1] OamdContainer;
+  #assert oamd_parse_container(oamd[..], pr.byte_length, oc[..]) == BioStatus.ok;
+  #assert oc[0].valid && oc[0].coaxgpu_offset == 4096 && oc[0].shard_offsets[0] == 16384;
+  scratch: [16] u8;
+  kt: [1] Q4KernelTable;
+  #assert q4_bind_coaxgpu_pack(cxg[0..<cast(int)lens[1]], scratch[..], 0x2000000000, GpuArch.ada_sm89, kt[..]);
+  #assert kt[0].valid && kt[0].bound_count == 30;
+  ts: [8] GgufTensorEntry;
+  gm: [1] GgufQwen4Meta;
+  #assert gguf_parse_qwen4_shard(gguf[0..<cast(int)lens[3]], lens[3], pr.first_lba, 0, 512, true, gm[..], ts[..]) == BioStatus.ok;
+  #assert gm[0].valid && gguf_validate_qwen4_meta(gm[..]) == BioStatus.ok;
+}

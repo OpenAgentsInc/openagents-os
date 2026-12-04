@@ -1,0 +1,660 @@
+// OpenAgents OS: Model-agnostic freestanding LLM inference HAL contract (`core/hal/llm_ops.coax`).
+// Typed, zero-libc, `--no-float`-safe 8-operation contract shared by bare-metal UEFI (`bare/llm/`)
+// and host/OS chat, agent, and OpenAI SSE serving shells (`core/`):
+//   1. reset        — clear KV/recurrent/PLE/MTP state and rewind context cursor to 0
+//   2. encode       — tokenize UTF-8 input bytes into vocabulary token IDs
+//   3. decode_piece — map one vocabulary token ID into UTF-8 output bytes
+//   4. prefill      — process a prompt token slice and advance context cursor
+//   5. greedy_head  — select deterministic argmax token & exact logit bit-hash from current logits
+//   6. decode_step  — execute one decode step (or lossless MTP speculative step) at `ctx_pos`
+//   7. commit_last  — finalize pending token(s), update throughput telemetry, and advance `ctx_pos`
+//   8. get_info     — return honest `LlmModelInfo` snapshot (geometry, KV, 3-tier residency, tok/s)
+//
+// Zero-initialized state fails closed. All floats are represented as fixed-point (`toks_x10`) or
+// raw IEEE-754 `u32` bit patterns so freestanding `--no-float` kernels compile with zero libc/FP traps.
+
+LLM_HAL_VERSION :: 1;
+LLM_MODEL_NAME_MAX :: 64;
+LLM_ARCH_NAME_MAX :: 32;
+LLM_MAX_MTP_COMMIT :: 9;
+
+// The 8 canonical model-agnostic LLM HAL operations.
+LlmOp :: enum u8 {
+  reset = 0;
+  encode = 1;
+  decode_piece = 2;
+  prefill = 3;
+  greedy_head = 4;
+  decode_step = 5;
+  commit_last = 6;
+  get_info = 7;
+}
+
+// Structured error codes returned by LLM HAL operations (0 = OK).
+LlmErr :: enum u32 {
+  ok = 0;
+  not_initialized = 1;
+  invalid_arg = 2;
+  context_full = 3;
+  vocab_out_of_range = 4;
+  buffer_too_small = 5;
+  encode_failed = 6;
+  decode_failed = 7;
+  gpu_error = 8;
+  io_error = 9;
+  policy_refused = 10;
+  rollback_failed = 11;
+  no_pending_token = 12;
+}
+
+// Active 3-tier weight placement mode reported in `LlmModelInfo`.
+LlmResidencyMode :: enum u8 {
+  unconfigured = 0;
+  full_vram = 1;
+  hybrid_vram_ram = 2;
+  tiered_vram_ram_nvme = 3;
+}
+
+// Honest 3-tier VRAM (Tier 0) / Coherent RAM (Tier 1) / NVMe BlockIO (Tier 2) telemetry.
+LlmTierStats :: struct {
+  mode: LlmResidencyMode;
+  vram_budget_bytes: u64;
+  vram_used_bytes: u64;
+  ram_budget_bytes: u64;
+  ram_used_bytes: u64;
+  nvme_bytes: u64;
+  vram_resident_experts: u32;
+  ram_resident_experts: u32;
+  nvme_cold_experts: u32;
+  ple_ram_bytes: u64;
+  cache_hits: u64;
+  cache_misses: u64;
+  cache_evictions: u64;
+  cache_pass_through: u64;
+  dma_bytes_transferred: u64;
+  nvme_bytes_read: u64;
+}
+
+// Complete model, context, residency, and throughput descriptor returned by `get_info`.
+LlmModelInfo :: struct {
+  valid: bool;
+  model_name: [64] u8;
+  model_name_len: u32;
+  arch_name: [32] u8;
+  arch_name_len: u32;
+  vocab_size: u32;
+  context_length: u32;
+  layer_count: u32;
+  mtp_layer_count: u32;
+  active_experts: u32;
+  total_experts: u32;
+  eos_token_id: u32;
+  bos_token_id: u32;
+  kv_bytes: u64;
+  tier: LlmTierStats;
+  last_toks_x10: u32;
+  ctx_pos: u32;
+  total_generated: u64;
+  mtp_accepted_total: u64;
+  mtp_drafted_total: u64;
+}
+
+// Result of `prefill`, `greedy_head`, `decode_step`, or `commit_last`.
+LlmStepResult :: struct {
+  ok: bool;
+  err: LlmErr;
+  token_id: u32;
+  logit_bits: u32;
+  logits_hash: u64;
+  ctx_pos: u32;
+  committed_tokens: u32;
+  mtp_accepted: u32;
+  is_eos: bool;
+  elapsed_us: u64;
+  toks_x10: u32;
+}
+
+// Result of `encode` (UTF-8 -> token IDs).
+LlmEncodeResult :: struct {
+  ok: bool;
+  err: LlmErr;
+  token_count: u32;
+}
+
+// Result of `decode_piece` (token ID -> UTF-8 bytes).
+LlmPieceResult :: struct {
+  ok: bool;
+  err: LlmErr;
+  byte_count: u32;
+}
+
+// Generic fail-closed session state shared across backends to enforce HAL transitions.
+LlmSessionState :: struct {
+  initialized: bool;
+  info: LlmModelInfo;
+  has_logits: bool;
+  has_pending: bool;
+  pending_count: u32;
+  pending_tokens: [9] u32;
+  pending_mtp_accepted: u32;
+  pending_mtp_drafted: u32;
+  pending_logit_bits: u32;
+  pending_logits_hash: u64;
+  pending_elapsed_us: u64;
+  step_seq: u64;
+}
+
+// ---- Result constructors & name helpers ----
+
+llm_step_ok :: (
+  token_id: u32,
+  logit_bits: u32,
+  logits_hash: u64,
+  ctx_pos: u32,
+  committed: u32,
+  mtp_accepted: u32,
+  is_eos: bool,
+  elapsed_us: u64,
+  toks_x10: u32
+) -> LlmStepResult #effects(computes) {
+  return LlmStepResult.{
+    ok = true,
+    err = LlmErr.ok,
+    token_id = token_id,
+    logit_bits = logit_bits,
+    logits_hash = logits_hash,
+    ctx_pos = ctx_pos,
+    committed_tokens = committed,
+    mtp_accepted = mtp_accepted,
+    is_eos = is_eos,
+    elapsed_us = elapsed_us,
+    toks_x10 = toks_x10,
+  };
+}
+
+llm_step_err :: (err: LlmErr) -> LlmStepResult #effects(computes) {
+  return LlmStepResult.{ ok = false, err = err };
+}
+
+llm_encode_ok :: (count: u32) -> LlmEncodeResult #effects(computes) {
+  return LlmEncodeResult.{ ok = true, err = LlmErr.ok, token_count = count };
+}
+
+llm_encode_err :: (err: LlmErr) -> LlmEncodeResult #effects(computes) {
+  return LlmEncodeResult.{ ok = false, err = err, token_count = 0 };
+}
+
+llm_piece_ok :: (count: u32) -> LlmPieceResult #effects(computes) {
+  return LlmPieceResult.{ ok = true, err = LlmErr.ok, byte_count = count };
+}
+
+llm_piece_err :: (err: LlmErr) -> LlmPieceResult #effects(computes) {
+  return LlmPieceResult.{ ok = false, err = err, byte_count = 0 };
+}
+
+llm_op_name :: (op: LlmOp) -> string #effects(computes) {
+  if op == LlmOp.reset { return "reset"; }
+  if op == LlmOp.encode { return "encode"; }
+  if op == LlmOp.decode_piece { return "decode_piece"; }
+  if op == LlmOp.prefill { return "prefill"; }
+  if op == LlmOp.greedy_head { return "greedy_head"; }
+  if op == LlmOp.decode_step { return "decode_step"; }
+  if op == LlmOp.commit_last { return "commit_last"; }
+  return "get_info";
+}
+
+llm_err_name :: (err: LlmErr) -> string #effects(computes) {
+  if err == LlmErr.ok { return "ok"; }
+  if err == LlmErr.not_initialized { return "not_initialized"; }
+  if err == LlmErr.invalid_arg { return "invalid_arg"; }
+  if err == LlmErr.context_full { return "context_full"; }
+  if err == LlmErr.vocab_out_of_range { return "vocab_out_of_range"; }
+  if err == LlmErr.buffer_too_small { return "buffer_too_small"; }
+  if err == LlmErr.encode_failed { return "encode_failed"; }
+  if err == LlmErr.decode_failed { return "decode_failed"; }
+  if err == LlmErr.gpu_error { return "gpu_error"; }
+  if err == LlmErr.io_error { return "io_error"; }
+  if err == LlmErr.policy_refused { return "policy_refused"; }
+  if err == LlmErr.rollback_failed { return "rollback_failed"; }
+  return "no_pending_token";
+}
+
+llm_residency_mode_name :: (m: LlmResidencyMode) -> string #effects(computes) {
+  if m == LlmResidencyMode.full_vram { return "full_vram"; }
+  if m == LlmResidencyMode.hybrid_vram_ram { return "hybrid_vram_ram"; }
+  if m == LlmResidencyMode.tiered_vram_ram_nvme { return "tiered_vram_ram_nvme"; }
+  return "unconfigured";
+}
+
+// Compute throughput in tenths of tokens/second (`tok/s * 10`), rounded down.
+// Returns 0 when `tokens == 0` or `elapsed_us == 0`; saturates at `0xFFFFFFFF`.
+llm_compute_toks_x10 :: (tokens: u32, elapsed_us: u64) -> u32 #effects(traps) {
+  if tokens == 0 || elapsed_us == 0 {
+    return 0;
+  }
+  num := cast(u64)tokens * cast(u64)10000000;
+  val := num / elapsed_us;
+  if val > cast(u64)0xFFFFFFFF {
+    return 0xFFFFFFFF;
+  }
+  return cast(u32)val;
+}
+
+llm_set_model_name :: (info: LlmModelInfo, name: string) -> LlmModelInfo #effects(reads, writes, traps) {
+  out := info;
+  for i: 0..<LLM_MODEL_NAME_MAX {
+    out.model_name[i] = 0;
+  }
+  n := ifx name.count < LLM_MODEL_NAME_MAX then name.count else LLM_MODEL_NAME_MAX;
+  for i: 0..<n {
+    out.model_name[i] = name[i];
+  }
+  out.model_name_len = cast(u32)n;
+  return out;
+}
+
+llm_set_arch_name :: (info: LlmModelInfo, arch: string) -> LlmModelInfo #effects(reads, writes, traps) {
+  out := info;
+  for i: 0..<LLM_ARCH_NAME_MAX {
+    out.arch_name[i] = 0;
+  }
+  n := ifx arch.count < LLM_ARCH_NAME_MAX then arch.count else LLM_ARCH_NAME_MAX;
+  for i: 0..<n {
+    out.arch_name[i] = arch[i];
+  }
+  out.arch_name_len = cast(u32)n;
+  return out;
+}
+
+llm_info_valid :: (info: LlmModelInfo) -> bool #effects(computes) {
+  if !info.valid { return false; }
+  if info.vocab_size == 0 || info.context_length == 0 || info.layer_count == 0 { return false; }
+  if info.active_experts > info.total_experts { return false; }
+  if info.eos_token_id >= info.vocab_size || info.bos_token_id >= info.vocab_size { return false; }
+  if info.ctx_pos > info.context_length { return false; }
+  if info.tier.mode == LlmResidencyMode.unconfigured { return false; }
+  return true;
+}
+
+llm_session_ready :: (st: LlmSessionState) -> bool #effects(computes) {
+  return st.initialized && llm_info_valid(st.info);
+}
+
+// ---- Deterministic HAL state transition helpers ----
+
+LlmSessionOut :: struct {
+  state: LlmSessionState;
+  res: LlmStepResult;
+}
+
+// Initialize a session from a validated `LlmModelInfo`; fails closed on invalid info.
+llm_session_init :: (info: LlmModelInfo) -> LlmSessionOut #effects(computes) {
+  st: LlmSessionState;
+  if !llm_info_valid(info) {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.invalid_arg) };
+  }
+  st.initialized = true;
+  st.info = info;
+  st.info.ctx_pos = 0;
+  st.info.last_toks_x10 = 0;
+  return LlmSessionOut.{
+    state = st,
+    res = llm_step_ok(0, 0, 0, 0, 0, 0, false, 0, 0),
+  };
+}
+
+// HAL Op 1 (`reset`): clear KV/pending state and rewind `ctx_pos` to 0.
+llm_state_reset :: (st_in: LlmSessionState) -> LlmSessionOut #effects(writes, traps) {
+  st := st_in;
+  if !llm_session_ready(st) {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.not_initialized) };
+  }
+  st.info.ctx_pos = 0;
+  st.info.last_toks_x10 = 0;
+  st.has_logits = false;
+  st.has_pending = false;
+  st.pending_count = 0;
+  st.pending_mtp_accepted = 0;
+  st.pending_mtp_drafted = 0;
+  st.pending_logit_bits = 0;
+  st.pending_logits_hash = 0;
+  st.pending_elapsed_us = 0;
+  for i: 0..<LLM_MAX_MTP_COMMIT {
+    st.pending_tokens[i] = 0;
+  }
+  return LlmSessionOut.{
+    state = st,
+    res = llm_step_ok(0, 0, 0, 0, 0, 0, false, 0, 0),
+  };
+}
+
+// HAL Op 4 (`prefill`): validate prompt tokens and advance `ctx_pos` atomically.
+llm_state_prefill :: (
+  st_in: LlmSessionState,
+  tokens: [] const u32,
+  last_logit_bits: u32,
+  logits_hash: u64,
+  elapsed_us: u64
+) -> LlmSessionOut #effects(reads, traps) {
+  st := st_in;
+  if !llm_session_ready(st) {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.not_initialized) };
+  }
+  if tokens.count < 1 {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.invalid_arg) };
+  }
+  if cast(u64)st.info.ctx_pos + cast(u64)tokens.count > cast(u64)st.info.context_length {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.context_full) };
+  }
+  for i: 0..<tokens.count {
+    if tokens[i] >= st.info.vocab_size {
+      return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.vocab_out_of_range) };
+    }
+  }
+  st.info.ctx_pos += cast(u32)tokens.count;
+  st.has_logits = true;
+  st.has_pending = false;
+  st.pending_count = 0;
+  st.pending_logit_bits = last_logit_bits;
+  st.pending_logits_hash = logits_hash;
+  st.step_seq += 1;
+  toks_x10 := llm_compute_toks_x10(cast(u32)tokens.count, elapsed_us);
+  st.info.last_toks_x10 = toks_x10;
+  last_tok := tokens[tokens.count - 1];
+  return LlmSessionOut.{
+    state = st,
+    res = llm_step_ok(
+      last_tok,
+      last_logit_bits,
+      logits_hash,
+      st.info.ctx_pos,
+      cast(u32)tokens.count,
+      0,
+      last_tok == st.info.eos_token_id,
+      elapsed_us,
+      toks_x10
+    ),
+  };
+}
+
+// HAL Op 5 (`greedy_head`): validate greedy argmax token against current logits without mutating `ctx_pos`.
+llm_state_greedy_head :: (
+  st: LlmSessionState,
+  argmax_token: u32,
+  logit_bits: u32,
+  logits_hash: u64
+) -> LlmStepResult #effects(computes) {
+  if !llm_session_ready(st) {
+    return llm_step_err(LlmErr.not_initialized);
+  }
+  if !st.has_logits {
+    return llm_step_err(LlmErr.decode_failed);
+  }
+  if argmax_token >= st.info.vocab_size {
+    return llm_step_err(LlmErr.vocab_out_of_range);
+  }
+  return llm_step_ok(
+    argmax_token,
+    logit_bits,
+    logits_hash,
+    st.info.ctx_pos,
+    0,
+    0,
+    argmax_token == st.info.eos_token_id,
+    0,
+    st.info.last_toks_x10
+  );
+}
+
+// HAL Op 6 (`decode_step`): stage 1..9 produced token(s) (1 for standard decode, 1+a for MTP).
+// Does not advance `ctx_pos` until `commit_last` is invoked.
+llm_state_decode_step :: (
+  st_in: LlmSessionState,
+  produced: [] const u32,
+  mtp_accepted: u32,
+  mtp_drafted: u32,
+  logit_bits: u32,
+  logits_hash: u64,
+  elapsed_us: u64
+) -> LlmSessionOut #effects(reads, writes, traps) {
+  st := st_in;
+  if !llm_session_ready(st) {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.not_initialized) };
+  }
+  if produced.count < 1 || produced.count > LLM_MAX_MTP_COMMIT {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.invalid_arg) };
+  }
+  if mtp_accepted > mtp_drafted || cast(u32)produced.count != mtp_accepted + 1 {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.invalid_arg) };
+  }
+  if cast(u64)st.info.ctx_pos + cast(u64)produced.count > cast(u64)st.info.context_length {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.context_full) };
+  }
+  for i: 0..<produced.count {
+    if produced[i] >= st.info.vocab_size {
+      return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.vocab_out_of_range) };
+    }
+    st.pending_tokens[i] = produced[i];
+  }
+  st.has_logits = true;
+  st.has_pending = true;
+  st.pending_count = cast(u32)produced.count;
+  st.pending_mtp_accepted = mtp_accepted;
+  st.pending_mtp_drafted = mtp_drafted;
+  st.pending_logit_bits = logit_bits;
+  st.pending_logits_hash = logits_hash;
+  st.pending_elapsed_us = elapsed_us;
+  toks_x10 := llm_compute_toks_x10(cast(u32)produced.count, elapsed_us);
+  last_tok := produced[produced.count - 1];
+  return LlmSessionOut.{
+    state = st,
+    res = llm_step_ok(
+      last_tok,
+      logit_bits,
+      logits_hash,
+      st.info.ctx_pos,
+      0,
+      mtp_accepted,
+      last_tok == st.info.eos_token_id,
+      elapsed_us,
+      toks_x10
+    ),
+  };
+}
+
+// HAL Op 7 (`commit_last`): commit staged decode token(s) into `ctx_pos` & telemetry counters.
+llm_state_commit_last :: (st_in: LlmSessionState) -> LlmSessionOut #effects(traps) {
+  st := st_in;
+  if !llm_session_ready(st) {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.not_initialized) };
+  }
+  if !st.has_pending || st.pending_count == 0 || st.pending_count > LLM_MAX_MTP_COMMIT {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.no_pending_token) };
+  }
+  if cast(u64)st.info.ctx_pos + cast(u64)st.pending_count > cast(u64)st.info.context_length {
+    return LlmSessionOut.{ state = st, res = llm_step_err(LlmErr.context_full) };
+  }
+  n := st.pending_count;
+  last_tok := st.pending_tokens[cast(int)n - 1];
+  toks_x10 := llm_compute_toks_x10(n, st.pending_elapsed_us);
+  st.info.ctx_pos += n;
+  st.info.total_generated += cast(u64)n;
+  st.info.mtp_accepted_total += cast(u64)st.pending_mtp_accepted;
+  st.info.mtp_drafted_total += cast(u64)st.pending_mtp_drafted;
+  st.info.last_toks_x10 = toks_x10;
+  st.has_pending = false;
+  st.pending_count = 0;
+  st.step_seq += 1;
+  return LlmSessionOut.{
+    state = st,
+    res = llm_step_ok(
+      last_tok,
+      st.pending_logit_bits,
+      st.pending_logits_hash,
+      st.info.ctx_pos,
+      n,
+      st.pending_mtp_accepted,
+      last_tok == st.info.eos_token_id,
+      st.pending_elapsed_us,
+      toks_x10
+    ),
+  };
+}
+
+// HAL Op 8 (`get_info`): return honest snapshot of model & residency state (zero-initialized if unready).
+llm_state_get_info :: (st: LlmSessionState) -> LlmModelInfo #effects(computes) {
+  empty: LlmModelInfo;
+  if !llm_session_ready(st) {
+    return empty;
+  }
+  return st.info;
+}
+
+llm_add_wrap64 :: (a: u64, b: u64) -> u64 #effects(traps) {
+  lo := (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF);
+  hi := ((a >> 32) + (b >> 32) + (lo >> 32)) & 0xFFFFFFFF;
+  return (lo & 0xFFFFFFFF) | (hi << 32);
+}
+
+llm_rotl64 :: (x: u64, r: u64) -> u64 #effects(traps) {
+  return (x << r) | (x >> (64 - r));
+}
+
+// Deterministic ARX 64-bit hash over `u32` logit bit-patterns for bit-exact parity checks.
+// Uses explicit 32-bit half-word wrapping addition so overflow never traps in checked modes.
+llm_hash_u32_slice :: (vals: [] const u32) -> u64 #effects(reads, traps) {
+  v0: u64 = 0x736f6d6570736575;
+  v1: u64 = 0x646f72616e646f6d;
+  for i: 0..<vals.count {
+    w := (cast(u64)vals[i]) | (cast(u64)(i + 1) << 32);
+    v0 = v0 ^ w;
+    v0 = llm_add_wrap64(v0, v1);
+    v1 = llm_rotl64(v1, 13) ^ v0;
+    v0 = llm_rotl64(v0, 32);
+    v1 = llm_add_wrap64(v1, w);
+    v0 = llm_rotl64(v0, 17) ^ v1;
+  }
+  v0 = v0 ^ cast(u64)vals.count;
+  v0 = llm_add_wrap64(v0, v1);
+  v1 = llm_rotl64(v1, 21) ^ v0;
+  return v0 ^ llm_rotl64(v1, 32);
+}
+
+// ---- Unit Tests ----
+
+#test "LLM HAL defaults fail closed and all 8 ops transition deterministically" {
+  // Zero-initialized session and info fail closed.
+  st0: LlmSessionState;
+  #assert !st0.initialized && !llm_session_ready(st0);
+  #assert !llm_state_get_info(st0).valid;
+  #assert !llm_state_reset(st0).res.ok && llm_state_reset(st0).res.err == LlmErr.not_initialized;
+  #assert !llm_state_commit_last(st0).res.ok && llm_state_commit_last(st0).res.err == LlmErr.not_initialized;
+  #assert !llm_state_greedy_head(st0, 0, 0, 0).ok;
+
+  // Invalid info fails initialization.
+  bad_info: LlmModelInfo;
+  bad_info.valid = true;
+  #assert !llm_session_init(bad_info).res.ok && llm_session_init(bad_info).res.err == LlmErr.invalid_arg;
+
+  // Build valid Qwen4-35B-A3B model info.
+  info := LlmModelInfo.{
+    valid = true,
+    vocab_size = 248320,
+    context_length = 8192,
+    layer_count = 40,
+    mtp_layer_count = 1,
+    active_experts = 8,
+    total_experts = 256,
+    eos_token_id = 248044,
+    bos_token_id = 151643,
+    kv_bytes = 275873792,
+    tier = LlmTierStats.{
+      mode = LlmResidencyMode.hybrid_vram_ram,
+      vram_budget_bytes = 16 * 1024 * 1024 * 1024,
+      vram_used_bytes = 14 * 1024 * 1024 * 1024,
+      ram_budget_bytes = 120 * 1024 * 1024 * 1024,
+      ram_used_bytes = 22 * 1024 * 1024 * 1024,
+      vram_resident_experts = 6400,
+      ram_resident_experts = 3840,
+      nvme_cold_experts = 0,
+      ple_ram_bytes = 14080315392,
+    },
+  };
+  info = llm_set_model_name(info, "Qwen4-35B-A3B-Q4_K_M");
+  info = llm_set_arch_name(info, "qwen4exp");
+  #assert cast(string) info.model_name[0..<cast(int)info.model_name_len] == "Qwen4-35B-A3B-Q4_K_M";
+  #assert cast(string) info.arch_name[0..<cast(int)info.arch_name_len] == "qwen4exp";
+
+  init := llm_session_init(info);
+  #assert init.res.ok && llm_session_ready(init.state) && init.state.info.ctx_pos == 0;
+
+  // Greedy head fails before prefill (no logits yet).
+  #assert llm_state_greedy_head(init.state, 42, 0x3F800000, 1).err == LlmErr.decode_failed;
+
+  // Prefill 3 tokens (2500 us -> 1200.0 tok/s -> toks_x10 = 12000).
+  prompt := [3] u32.[151643, 9707, 11];
+  pf := llm_state_prefill(init.state, prompt[..], 0x40A00000, 0xABCDEF01, 2500);
+  #assert pf.res.ok && pf.res.ctx_pos == 3 && pf.res.committed_tokens == 3 && pf.res.toks_x10 == 12000;
+  #assert !pf.res.is_eos && pf.state.info.ctx_pos == 3;
+
+  // Out-of-vocab token in prefill refuses atomically without mutating ctx_pos.
+  bad_prompt := [2] u32.[10, 248320];
+  pf_bad := llm_state_prefill(pf.state, bad_prompt[..], 0, 0, 100);
+  #assert !pf_bad.res.ok && pf_bad.res.err == LlmErr.vocab_out_of_range && pf_bad.state.info.ctx_pos == 3;
+
+  // Greedy head succeeds and preserves ctx_pos.
+  gh := llm_state_greedy_head(pf.state, 1234, 0x41200000, 0x55AA);
+  #assert gh.ok && gh.token_id == 1234 && gh.ctx_pos == 3 && gh.committed_tokens == 0;
+  #assert llm_state_greedy_head(pf.state, 248320, 0, 0).err == LlmErr.vocab_out_of_range;
+
+  // Decode step (MTP accepted=2, drafted=3 -> 3 produced tokens) stages without advancing ctx_pos.
+  mtp_toks := [3] u32.[1234, 5678, 248044];
+  ds := llm_state_decode_step(pf.state, mtp_toks[..], 2, 3, 0x41400000, 0x998877, 100000);
+  #assert ds.res.ok && ds.res.ctx_pos == 3 && ds.res.is_eos && ds.res.toks_x10 == 300;
+  #assert ds.state.has_pending && ds.state.info.ctx_pos == 3;
+
+  // Commit advances ctx_pos from 3 -> 6 and updates MTP + generation totals.
+  cm := llm_state_commit_last(ds.state);
+  #assert cm.res.ok && cm.res.ctx_pos == 6 && cm.res.committed_tokens == 3 && cm.res.mtp_accepted == 2 && cm.res.is_eos;
+  #assert cm.state.info.ctx_pos == 6 && cm.state.info.total_generated == 3;
+  #assert cm.state.info.mtp_accepted_total == 2 && cm.state.info.mtp_drafted_total == 3;
+  #assert cm.state.info.last_toks_x10 == 300;
+
+  // Second commit with no pending token refuses cleanly.
+  #assert llm_state_commit_last(cm.state).res.err == LlmErr.no_pending_token;
+
+  // get_info returns updated snapshot.
+  snap := llm_state_get_info(cm.state);
+  #assert snap.valid && snap.ctx_pos == 6 && snap.total_generated == 3;
+
+  // Reset rewinds ctx_pos to 0 cleanly.
+  rs := llm_state_reset(cm.state);
+  #assert rs.res.ok && rs.state.info.ctx_pos == 0 && !rs.state.has_logits && !rs.state.has_pending;
+
+  // Context overflow refuses cleanly.
+  small := info;
+  small.context_length = 2;
+  sm_init := llm_session_init(small);
+  #assert llm_state_prefill(sm_init.state, prompt[..], 0, 0, 100).res.err == LlmErr.context_full;
+
+  // Deterministic logit slice hashing and enum string names.
+  a := [3] u32.[0x3F800000, 0x40000000, 0xBF800000];
+  b := [3] u32.[0x3F800000, 0x40000000, 0xBF800001];
+  #assert llm_hash_u32_slice(a[..]) == llm_hash_u32_slice(a[..]);
+  #assert llm_hash_u32_slice(a[..]) != llm_hash_u32_slice(b[..]);
+
+  #assert llm_op_name(LlmOp.reset) == "reset";
+  #assert llm_op_name(LlmOp.encode) == "encode";
+  #assert llm_op_name(LlmOp.decode_piece) == "decode_piece";
+  #assert llm_op_name(LlmOp.prefill) == "prefill";
+  #assert llm_op_name(LlmOp.greedy_head) == "greedy_head";
+  #assert llm_op_name(LlmOp.decode_step) == "decode_step";
+  #assert llm_op_name(LlmOp.commit_last) == "commit_last";
+  #assert llm_op_name(LlmOp.get_info) == "get_info";
+  #assert llm_err_name(LlmErr.ok) == "ok" && llm_err_name(LlmErr.rollback_failed) == "rollback_failed";
+  #assert llm_residency_mode_name(LlmResidencyMode.full_vram) == "full_vram";
+  #assert llm_residency_mode_name(LlmResidencyMode.hybrid_vram_ram) == "hybrid_vram_ram";
+  #assert llm_residency_mode_name(LlmResidencyMode.tiered_vram_ram_nvme) == "tiered_vram_ram_nvme";
+  #assert llm_encode_ok(4).token_count == 4 && llm_encode_err(LlmErr.encode_failed).err == LlmErr.encode_failed;
+  #assert llm_piece_ok(5).byte_count == 5 && llm_piece_err(LlmErr.decode_failed).err == LlmErr.decode_failed;
+}

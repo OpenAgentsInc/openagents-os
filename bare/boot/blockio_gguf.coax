@@ -1,0 +1,1737 @@
+// OpenAgents OS: Freestanding `>4 GiB` BlockIO GPT + GGUF v3 loader (`bare/boot/blockio_gguf.coax`).
+// Pure `--freestanding --no-float` Coax, zero libc, zero 32-bit byte/LBA truncation.
+//
+// Capabilities:
+//   1. IEEE 802.3 CRC32 (table-free bitwise polynomial 0xEDB88320, zero heap).
+//   2. UEFI GPT header & partition array verification (CRC32 + UTF-16LE `COAX-MODEL-DATA` match).
+//   3. Dual payload detection on `COAX-MODEL-DATA`:
+//        - Raw GGUF v3 starting at partition byte offset 0 ("GGUF"), OR
+//        - `OAMD0001` container header carrying a `.coaxgpu` v1 kernel pack + 1..16 GGUF shards.
+//   4. Full GGUF v3 header, KV metadata, and tensor directory parser over 64-bit offsets (`> 4 GiB` safe).
+//   5. Qwen4 (`qwen4exp`) architecture & split-shard admission matching `psionic/lib/qwen4/gguf-admit.coax`.
+//   6. 3-tier (Tier 0 VRAM / Tier 1 Coherent RAM / Tier 2 NVMe BlockIO) tensor classification & 64-bit LBA mapping.
+#load "../../core/policy/residency-policy.coax";
+
+// ---- Constants ----
+
+BLOCKIO_SECTOR_BYTES      :: 512;
+GPT_HEADER_MIN_BYTES      :: 92;
+GPT_ENTRY_MIN_BYTES       :: 128;
+GPT_NAME_OFFSET           :: 56;
+GPT_NAME_MAX_CHARS        :: 36;
+
+// Little-endian magic values
+GPT_SIGNATURE_U64         :: cast(u64)0x5452415020494645; // "EFI PART"
+GPT_REVISION_1_0          :: cast(u32)0x00010000;
+GGUF_MAGIC_U32            :: cast(u32)0x46554747;         // "GGUF"
+GGUF_VERSION_3            :: cast(u32)3;
+GGUF_DEFAULT_ALIGN        :: cast(u64)32;
+OAMD_MAGIC_U64            :: cast(u64)0x31303030444D414F; // "OAMD0001"
+OAMD_HEADER_BYTES         :: 512;
+
+// GGUF v3 metadata value type IDs
+GGUF_TYPE_UINT8           :: cast(u32)0;
+GGUF_TYPE_INT8            :: cast(u32)1;
+GGUF_TYPE_UINT16          :: cast(u32)2;
+GGUF_TYPE_INT16           :: cast(u32)3;
+GGUF_TYPE_UINT32          :: cast(u32)4;
+GGUF_TYPE_INT32           :: cast(u32)5;
+GGUF_TYPE_FLOAT32         :: cast(u32)6;
+GGUF_TYPE_BOOL            :: cast(u32)7;
+GGUF_TYPE_STRING          :: cast(u32)8;
+GGUF_TYPE_ARRAY           :: cast(u32)9;
+GGUF_TYPE_UINT64          :: cast(u32)10;
+GGUF_TYPE_INT64           :: cast(u32)11;
+GGUF_TYPE_FLOAT64         :: cast(u32)12;
+
+// GGML tensor type IDs (matches psionic/lib/qwen4/types.coax + IQ1/Q8 extensions)
+GGML_T_F32                :: cast(u32)0;
+GGML_T_F16                :: cast(u32)1;
+GGML_T_Q4_0               :: cast(u32)2;
+GGML_T_Q4_1               :: cast(u32)3;
+GGML_T_Q5_0               :: cast(u32)6;
+GGML_T_Q5_1               :: cast(u32)7;
+GGML_T_Q8_0               :: cast(u32)8;
+GGML_T_Q8_1               :: cast(u32)9;
+GGML_T_Q2_K               :: cast(u32)10;
+GGML_T_Q3_K               :: cast(u32)11;
+GGML_T_Q4_K               :: cast(u32)12;
+GGML_T_Q5_K               :: cast(u32)13;
+GGML_T_Q6_K               :: cast(u32)14;
+GGML_T_Q8_K               :: cast(u32)15;
+GGML_T_IQ2_XXS            :: cast(u32)16;
+GGML_T_IQ2_XS             :: cast(u32)17;
+GGML_T_IQ3_XXS            :: cast(u32)18;
+GGML_T_IQ1_S              :: cast(u32)19;
+GGML_T_IQ4_NL             :: cast(u32)20;
+GGML_T_IQ3_S              :: cast(u32)21;
+GGML_T_IQ2_S              :: cast(u32)22;
+GGML_T_IQ4_XS             :: cast(u32)23;
+GGML_T_IQ1_M              :: cast(u32)29;
+GGML_T_BF16               :: cast(u32)30;
+
+BIO_MAX_SHARDS            :: 16;
+BIO_MAX_LAYERS            :: 64;
+BIO_MAX_PLE_HEADS         :: 32;
+BIO_TENSOR_NAME_MAX       :: 96;
+BIO_INT32_MAX             :: cast(s64)2147483647;
+
+// ---- Status & Data Types ----
+
+BioStatus :: enum u8 {
+  ok = 0;
+  truncated = 1;
+  bad_gpt_magic = 2;
+  bad_gpt_crc = 3;
+  part_not_found = 4;
+  bad_gguf_magic = 5;
+  bad_gguf_version = 6;
+  bad_gguf_align = 7;
+  bad_gguf_kv = 8;
+  bad_arch = 9;
+  bad_shards = 10;
+  bad_qwen4_hparams = 11;
+  bad_tensor = 12;
+  bad_extent = 13;
+  bad_container = 14;
+}
+
+BioTensorRole :: enum u8 {
+  dense_vram = 0;
+  routed_moe = 1;
+  ple_host_only = 2;
+  mtp_nextn = 3;
+}
+
+GptHeaderInfo :: struct {
+  valid: bool;
+  status: BioStatus;
+  revision: u32;
+  header_size: u32;
+  my_lba: u64;
+  backup_lba: u64;
+  first_usable_lba: u64;
+  last_usable_lba: u64;
+  part_entry_lba: u64;
+  num_part_entries: u32;
+  part_entry_size: u32;
+  part_array_crc32: u32;
+}
+
+GptPartitionRange :: struct {
+  valid: bool;
+  status: BioStatus;
+  entry_index: u32;
+  first_lba: u64;
+  last_lba: u64;
+  sector_bytes: u32;
+  byte_offset: u64;
+  byte_length: u64;
+}
+
+// Bare-metal `COAX-MODEL-DATA` container header (512 bytes, at partition LBA 0).
+OamdContainer :: struct {
+  valid: bool;
+  status: BioStatus;
+  coaxgpu_offset: u64;
+  coaxgpu_bytes: u64;
+  shard_count: u32;
+  shard_offsets: [16] u64;
+  shard_bytes: [16] u64;
+}
+
+// Parsed Qwen4 GGUF v3 shard hyperparameters + byte inventory (100% integer, 64-bit safe).
+GgufQwen4Meta :: struct {
+  valid: bool;
+  status: BioStatus;
+  version: u32;
+  alignment: u64;
+  tensor_count: u64;
+  kv_count: u64;
+  data_offset: u64;
+  file_bytes: u64;
+
+  // Split-GGUF metadata (`00001-of-00002`, etc.)
+  split_no: u32;
+  split_count: u32;
+  split_tensors_count: u32;
+
+  // Architecture & core Qwen4 dimensions
+  arch_is_qwen4exp: bool;
+  arch_name: [32] u8;
+  arch_name_len: u32;
+  model_name: [64] u8;
+  model_name_len: u32;
+  file_type: u32;
+
+  n_layer_all: s64;
+  n_layer_nextn: s64;
+  n_layer_trunk: s64;
+  context_length: s64;
+  n_embd: s64;
+  n_vocab: s64;
+  n_head: s64;
+  n_head_kv: s64;
+  key_length: s64;
+  value_length: s64;
+  rope_dim: s64;
+  rope_sections: [4] s64;
+  rope_sections_len: u32;
+  n_expert: s64;
+  n_expert_used: s64;
+  n_ff_exp: s64;
+  n_ff_shexp: s64;
+  ssm_conv_kernel: s64;
+  ssm_state_size: s64;
+  ssm_group_count: s64;
+  ssm_dt_rank: s64;
+  ssm_inner_size: s64;
+  hc_count: s64;
+  hc_lowrank: s64;
+  indexer_head_count: s64;
+  indexer_key_length: s64;
+  indexer_top_k: s64;
+  full_attention_interval: s64;
+  has_recurrent_arr: bool;
+  recurrent_arr_len: u32;
+  is_recurrent: [64] bool;
+  has_compress_scalar: bool;
+  compress_scalar: s64;
+  compress_arr_len: u32;
+  compress_ratios: [64] s64;
+
+  // Layer-1 PLE hyperparameters
+  n_ple: s64;
+  ple_layer: s64;
+  ple_ngram_size: s64;
+  ple_heads_per_ngram: s64;
+  ple_conv_kernel: s64;
+  ple_head_dim: s64;
+  ple_eos_token_id: s64;
+  ple_image_token_id: s64;
+  ple_multipliers_len: u32;
+  ple_offsets_len: u32;
+  ple_vocabs_len: u32;
+  ple_head_offsets: [32] s64;
+  ple_head_vocab_sizes: [32] s64;
+  ple_rows: s64;
+
+  // Aggregated tensor byte totals across this shard
+  dense_tensor_count: u32;
+  moe_tensor_count: u32;
+  ple_tensor_count: u32;
+  mtp_tensor_count: u32;
+  dense_bytes: u64;
+  routed_moe_bytes: u64;
+  ple_bytes: u64;
+  mtp_bytes: u64;
+  max_tensor_end: u64;
+}
+
+// One parsed tensor entry with exact 64-bit disk LBA range and 3-tier placement tag.
+GgufTensorEntry :: struct {
+  valid: bool;
+  name: [96] u8;
+  name_len: u32;
+  n_dims: u32;
+  dims: [4] u64;
+  qtype: u32;
+  rel_offset: u64;
+  abs_file_offset: u64;
+  nbytes: u64;
+  role: BioTensorRole;
+  layer_idx: s32;
+  tier: ResTier;
+  start_lba: u64;
+  lba_byte_off: u32;
+  sector_count: u64;
+}
+
+// Multi-shard descriptor for split GGUFs (e.g. `00001-of-00002`, `00002-of-00002`).
+GgufSplitSummary :: struct {
+  valid: bool;
+  status: BioStatus;
+  shard_count: u32;
+  total_tensors: u64;
+  dense_bytes: u64;
+  routed_moe_bytes: u64;
+  ple_bytes: u64;
+  mtp_bytes: u64;
+  total_file_bytes: u64;
+}
+
+// ---- Little-Endian Codecs & IEEE CRC32 ----
+
+bio_rd16 :: (buf: [] const u8, off: int) -> u16 #effects(reads, traps) {
+  return cast(u16)buf[off] | (cast(u16)buf[off + 1] << 8);
+}
+
+bio_rd32 :: (buf: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  return cast(u32)buf[off]
+       | (cast(u32)buf[off + 1] << 8)
+       | (cast(u32)buf[off + 2] << 16)
+       | (cast(u32)buf[off + 3] << 24);
+}
+
+bio_rd64 :: (buf: [] const u8, off: int) -> u64 #effects(reads, traps) {
+  lo := cast(u64)bio_rd32(buf, off);
+  hi := cast(u64)bio_rd32(buf, off + 4);
+  return lo | (hi << 32);
+}
+
+bio_wr16 :: (buf: [] u8, off: int, v: u16) #effects(writes, traps) {
+  buf[off + 0] = cast(u8)(v & 0xFF);
+  buf[off + 1] = cast(u8)((v >> 8) & 0xFF);
+}
+
+bio_wr32 :: (buf: [] u8, off: int, v: u32) #effects(writes, traps) {
+  buf[off + 0] = cast(u8)(v & 0xFF);
+  buf[off + 1] = cast(u8)((v >> 8) & 0xFF);
+  buf[off + 2] = cast(u8)((v >> 16) & 0xFF);
+  buf[off + 3] = cast(u8)((v >> 24) & 0xFF);
+}
+
+bio_wr64 :: (buf: [] u8, off: int, v: u64) #effects(writes, traps) {
+  bio_wr32(buf, off, cast(u32)(v & 0xFFFFFFFF));
+  bio_wr32(buf, off + 4, cast(u32)((v >> 32) & 0xFFFFFFFF));
+}
+
+bio_align_up_u64 :: (v: u64, align: u64) -> u64 #effects(traps) {
+  if align <= 1 { return v; }
+  rem := v % align;
+  if rem == 0 { return v; }
+  return v + (align - rem);
+}
+
+// Standard reflected IEEE 802.3 CRC32 (GPT header + partition array checksum).
+bio_crc32_update :: (crc_in: u32, data: [] const u8) -> u32 #effects(reads, traps) {
+  crc := crc_in ^ 0xFFFFFFFF;
+  for i: 0..<data.count {
+    crc = crc ^ cast(u32)data[i];
+    for _b: 0..<8 {
+      if (crc & 1) != 0 {
+        crc = (crc >> 1) ^ 0xEDB88320;
+      } else {
+        crc = crc >> 1;
+      }
+    }
+  }
+  return crc ^ 0xFFFFFFFF;
+}
+
+bio_crc32 :: (data: [] const u8) -> u32 #effects(reads, traps) {
+  return bio_crc32_update(0, data);
+}
+
+// CRC32 of a GPT header slice treating HeaderCRC32 bytes [16..20) as zero.
+gpt_header_crc32 :: (hdr: [] const u8, header_size: int) -> u32 #effects(reads, writes, traps) {
+  zeros := [4] u8.[0, 0, 0, 0];
+  c := bio_crc32_update(0, hdr[0..<16]);
+  c = bio_crc32_update(c, zeros[..]);
+  c = bio_crc32_update(c, hdr[20..<header_size]);
+  return c;
+}
+
+// ---- GPT Header & UTF-16LE Partition Entry Discovery ----
+
+gpt_parse_header :: (lba1: [] const u8, sector_bytes: u32) -> GptHeaderInfo #effects(reads, writes, traps) {
+  if sector_bytes < BLOCKIO_SECTOR_BYTES || lba1.count < cast(int)sector_bytes {
+    return GptHeaderInfo.{ status = BioStatus.truncated };
+  }
+  sig := bio_rd64(lba1, 0);
+  if sig != GPT_SIGNATURE_U64 {
+    return GptHeaderInfo.{ status = BioStatus.bad_gpt_magic };
+  }
+  rev := bio_rd32(lba1, 8);
+  hsize := bio_rd32(lba1, 12);
+  if rev != GPT_REVISION_1_0 || hsize < GPT_HEADER_MIN_BYTES || hsize > sector_bytes {
+    return GptHeaderInfo.{ status = BioStatus.bad_gpt_magic };
+  }
+  stored_crc := bio_rd32(lba1, 16);
+  calc_crc := gpt_header_crc32(lba1, cast(int)hsize);
+  if stored_crc != calc_crc {
+    return GptHeaderInfo.{ status = BioStatus.bad_gpt_crc };
+  }
+  my_lba := bio_rd64(lba1, 24);
+  backup_lba := bio_rd64(lba1, 32);
+  first_usable := bio_rd64(lba1, 40);
+  last_usable := bio_rd64(lba1, 48);
+  part_lba := bio_rd64(lba1, 72);
+  num_parts := bio_rd32(lba1, 80);
+  part_size := bio_rd32(lba1, 84);
+  part_crc := bio_rd32(lba1, 88);
+
+  if my_lba != 1 || first_usable > last_usable || num_parts == 0 || num_parts > 1024 || part_size < GPT_ENTRY_MIN_BYTES || part_size > 1024 {
+    return GptHeaderInfo.{ status = BioStatus.bad_gpt_magic };
+  }
+
+  return GptHeaderInfo.{
+    valid = true,
+    status = BioStatus.ok,
+    revision = rev,
+    header_size = hsize,
+    my_lba = my_lba,
+    backup_lba = backup_lba,
+    first_usable_lba = first_usable,
+    last_usable_lba = last_usable,
+    part_entry_lba = part_lba,
+    num_part_entries = num_parts,
+    part_entry_size = part_size,
+    part_array_crc32 = part_crc,
+  };
+}
+
+// Match an ASCII label (e.g. "COAX-MODEL-DATA") against a GPT entry's UTF-16LE name field.
+gpt_entry_name_matches_ascii :: (entry: [] const u8, target: string) -> bool #effects(reads, traps) {
+  if entry.count < GPT_ENTRY_MIN_BYTES || target.count < 1 || target.count > GPT_NAME_MAX_CHARS {
+    return false;
+  }
+  for i: 0..<target.count {
+    ch := bio_rd16(entry, GPT_NAME_OFFSET + i * 2);
+    if ch != cast(u16)target[i] {
+      return false;
+    }
+  }
+  if target.count < GPT_NAME_MAX_CHARS {
+    term := bio_rd16(entry, GPT_NAME_OFFSET + target.count * 2);
+    if term != 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verify partition array CRC32 and find the partition whose UTF-16LE name equals `label`.
+gpt_find_partition :: (
+  hdr: GptHeaderInfo,
+  part_array: [] const u8,
+  sector_bytes: u32,
+  label: string
+) -> GptPartitionRange #effects(reads, traps) {
+  if !hdr.valid || sector_bytes < BLOCKIO_SECTOR_BYTES {
+    return GptPartitionRange.{ status = BioStatus.bad_gpt_magic };
+  }
+  arr_bytes := cast(int)hdr.num_part_entries * cast(int)hdr.part_entry_size;
+  if arr_bytes <= 0 || part_array.count < arr_bytes {
+    return GptPartitionRange.{ status = BioStatus.truncated };
+  }
+  if bio_crc32(part_array[0..<arr_bytes]) != hdr.part_array_crc32 {
+    return GptPartitionRange.{ status = BioStatus.bad_gpt_crc };
+  }
+
+  for i: 0..<cast(int)hdr.num_part_entries {
+    off := i * cast(int)hdr.part_entry_size;
+    ent := part_array[off..<off + cast(int)hdr.part_entry_size];
+    // Skip empty partition type GUID (16 zero bytes).
+    nz := false;
+    for b: 0..<16 {
+      if ent[b] != 0 { nz = true; break; }
+    }
+    if !nz { continue; }
+    if !gpt_entry_name_matches_ascii(ent, label) { continue; }
+
+    first_lba := bio_rd64(ent, 32);
+    last_lba := bio_rd64(ent, 40);
+    if first_lba < hdr.first_usable_lba || last_lba > hdr.last_usable_lba || last_lba < first_lba {
+      return GptPartitionRange.{ status = BioStatus.bad_extent };
+    }
+    sectors := last_lba - first_lba + 1;
+    sec_u64 := cast(u64)sector_bytes;
+    return GptPartitionRange.{
+      valid = true,
+      status = BioStatus.ok,
+      entry_index = cast(u32)i,
+      first_lba = first_lba,
+      last_lba = last_lba,
+      sector_bytes = sector_bytes,
+      byte_offset = first_lba * sec_u64,
+      byte_length = sectors * sec_u64,
+    };
+  }
+  return GptPartitionRange.{ status = BioStatus.part_not_found };
+}
+
+// Helper: build a valid GPT LBA1 header + 1-entry partition table labeled `label` (for rehearsal/tests).
+gpt_build_single_partition :: (
+  lba1_out: [] u8,
+  entries_out: [] u8,
+  total_sectors: u64,
+  part_first_lba: u64,
+  part_last_lba: u64,
+  label: string
+) -> bool #effects(reads, writes, traps) {
+  if lba1_out.count < 512 || entries_out.count < 128 * 128 || total_sectors < 68 {
+    return false;
+  }
+  if part_first_lba < 34 || part_last_lba < part_first_lba || part_last_lba >= total_sectors - 33 {
+    return false;
+  }
+  if label.count < 1 || label.count > GPT_NAME_MAX_CHARS {
+    return false;
+  }
+  for i: 0..<512 { lba1_out[i] = 0; }
+  for i: 0..<128 * 128 { entries_out[i] = 0; }
+
+  // Partition Entry 0: Linux/OpenAgents raw data type GUID + unique GUID + LBA range + UTF-16LE name.
+  type_guid := [16] u8.[
+    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+    0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+  ];
+  for b: 0..<16 {
+    entries_out[b] = type_guid[b];
+    entries_out[16 + b] = cast(u8)(0xA0 + b);
+  }
+  bio_wr64(entries_out, 32, part_first_lba);
+  bio_wr64(entries_out, 40, part_last_lba);
+  bio_wr64(entries_out, 48, 0);
+  for i: 0..<label.count {
+    bio_wr16(entries_out, GPT_NAME_OFFSET + i * 2, cast(u16)label[i]);
+  }
+  part_crc := bio_crc32(entries_out[0..<128 * 128]);
+
+  // GPT Header at LBA 1 (92 bytes).
+  bio_wr64(lba1_out, 0, GPT_SIGNATURE_U64);
+  bio_wr32(lba1_out, 8, GPT_REVISION_1_0);
+  bio_wr32(lba1_out, 12, GPT_HEADER_MIN_BYTES);
+  bio_wr32(lba1_out, 16, 0);
+  bio_wr32(lba1_out, 20, 0);
+  bio_wr64(lba1_out, 24, 1);
+  bio_wr64(lba1_out, 32, total_sectors - 1);
+  bio_wr64(lba1_out, 40, 34);
+  bio_wr64(lba1_out, 48, total_sectors - 34);
+  for b: 0..<16 { lba1_out[56 + b] = cast(u8)(0x50 + b); }
+  bio_wr64(lba1_out, 72, 2);
+  bio_wr32(lba1_out, 80, 128);
+  bio_wr32(lba1_out, 84, 128);
+  bio_wr32(lba1_out, 88, part_crc);
+
+  hdr_crc := gpt_header_crc32(lba1_out[0..<512], GPT_HEADER_MIN_BYTES);
+  bio_wr32(lba1_out, 16, hdr_crc);
+  return true;
+}
+
+// ---- `OAMD0001` Multi-Payload Container (Optional `.coaxgpu` + GGUF shards on COAX-MODEL-DATA) ----
+
+oamd_zero :: (out: [] OamdContainer) #effects(writes, traps) {
+  out[0].valid = false;
+  out[0].status = BioStatus.ok;
+  out[0].coaxgpu_offset = 0;
+  out[0].coaxgpu_bytes = 0;
+  out[0].shard_count = 0;
+  for i: 0..<BIO_MAX_SHARDS {
+    out[0].shard_offsets[i] = 0;
+    out[0].shard_bytes[i] = 0;
+  }
+}
+
+oamd_parse_container :: (hdr512: [] const u8, part_bytes: u64, out: [] OamdContainer) -> BioStatus #effects(reads, writes, traps) {
+  if out.count < 1 || hdr512.count < OAMD_HEADER_BYTES {
+    if out.count >= 1 { oamd_zero(out); out[0].status = BioStatus.truncated; }
+    return BioStatus.truncated;
+  }
+  oamd_zero(out);
+  if bio_rd64(hdr512, 0) != OAMD_MAGIC_U64 {
+    out[0].status = BioStatus.bad_container;
+    return BioStatus.bad_container;
+  }
+  ver := bio_rd32(hdr512, 8);
+  scount := bio_rd32(hdr512, 12);
+  cxg_off := bio_rd64(hdr512, 16);
+  cxg_len := bio_rd64(hdr512, 24);
+  if ver != 1 || scount < 1 || scount > BIO_MAX_SHARDS {
+    out[0].status = BioStatus.bad_container;
+    return BioStatus.bad_container;
+  }
+  if cxg_len > 0 {
+    if cxg_off < OAMD_HEADER_BYTES || cxg_off > part_bytes || cxg_len > part_bytes - cxg_off {
+      out[0].status = BioStatus.bad_extent;
+      return BioStatus.bad_extent;
+    }
+  }
+  for i: 0..<cast(int)scount {
+    base := 32 + i * 16;
+    soff := bio_rd64(hdr512, base);
+    slen := bio_rd64(hdr512, base + 8);
+    if soff < OAMD_HEADER_BYTES || slen < 24 || soff > part_bytes || slen > part_bytes - soff {
+      oamd_zero(out);
+      out[0].status = BioStatus.bad_extent;
+      return BioStatus.bad_extent;
+    }
+    out[0].shard_offsets[i] = soff;
+    out[0].shard_bytes[i] = slen;
+  }
+  out[0].valid = true;
+  out[0].status = BioStatus.ok;
+  out[0].coaxgpu_offset = cxg_off;
+  out[0].coaxgpu_bytes = cxg_len;
+  out[0].shard_count = scount;
+  return BioStatus.ok;
+}
+
+oamd_write_container :: (
+  out512: [] u8,
+  coaxgpu_offset: u64,
+  coaxgpu_bytes: u64,
+  shard_offsets: [] const u64,
+  shard_bytes: [] const u64
+) -> bool #effects(reads, writes, traps) {
+  if out512.count < OAMD_HEADER_BYTES || shard_offsets.count < 1 || shard_offsets.count > BIO_MAX_SHARDS || shard_bytes.count != shard_offsets.count {
+    return false;
+  }
+  for i: 0..<OAMD_HEADER_BYTES { out512[i] = 0; }
+  bio_wr64(out512, 0, OAMD_MAGIC_U64);
+  bio_wr32(out512, 8, 1);
+  bio_wr32(out512, 12, cast(u32)shard_offsets.count);
+  bio_wr64(out512, 16, coaxgpu_offset);
+  bio_wr64(out512, 24, coaxgpu_bytes);
+  for i: 0..<shard_offsets.count {
+    base := 32 + i * 16;
+    bio_wr64(out512, base, shard_offsets[i]);
+    bio_wr64(out512, base + 8, shard_bytes[i]);
+  }
+  return true;
+}
+
+// ---- GGML Quantization Block Traits (64-bit byte sizing, zero float) ----
+
+bio_ggml_block_elems :: (qtype: u32) -> u64 #effects(computes) {
+  if qtype == GGML_T_F32 || qtype == GGML_T_F16 || qtype == GGML_T_BF16 { return 1; }
+  if qtype == GGML_T_Q4_0 || qtype == GGML_T_Q4_1 || qtype == GGML_T_Q5_0
+  || qtype == GGML_T_Q5_1 || qtype == GGML_T_Q8_0 || qtype == GGML_T_Q8_1
+  || qtype == GGML_T_IQ4_NL {
+    return 32;
+  }
+  if qtype == GGML_T_Q2_K || qtype == GGML_T_Q3_K || qtype == GGML_T_Q4_K
+  || qtype == GGML_T_Q5_K || qtype == GGML_T_Q6_K || qtype == GGML_T_Q8_K
+  || qtype == GGML_T_IQ2_XXS || qtype == GGML_T_IQ2_XS || qtype == GGML_T_IQ3_XXS
+  || qtype == GGML_T_IQ1_S || qtype == GGML_T_IQ3_S || qtype == GGML_T_IQ2_S
+  || qtype == GGML_T_IQ4_XS || qtype == GGML_T_IQ1_M {
+    return 256;
+  }
+  return 0;
+}
+
+bio_ggml_block_bytes :: (qtype: u32) -> u64 #effects(computes) {
+  if qtype == GGML_T_F32 { return 4; }
+  if qtype == GGML_T_F16 || qtype == GGML_T_BF16 { return 2; }
+  if qtype == GGML_T_Q4_0 || qtype == GGML_T_IQ4_NL { return 18; }
+  if qtype == GGML_T_Q4_1 { return 20; }
+  if qtype == GGML_T_Q5_0 { return 22; }
+  if qtype == GGML_T_Q5_1 { return 24; }
+  if qtype == GGML_T_Q8_0 { return 34; }
+  if qtype == GGML_T_Q8_1 { return 36; }
+  if qtype == GGML_T_Q2_K { return 84; }
+  if qtype == GGML_T_Q3_K || qtype == GGML_T_IQ3_S { return 110; }
+  if qtype == GGML_T_Q4_K { return 144; }
+  if qtype == GGML_T_Q5_K { return 176; }
+  if qtype == GGML_T_Q6_K { return 210; }
+  if qtype == GGML_T_Q8_K { return 292; }
+  if qtype == GGML_T_IQ2_XXS { return 66; }
+  if qtype == GGML_T_IQ2_XS { return 74; }
+  if qtype == GGML_T_IQ3_XXS { return 98; }
+  if qtype == GGML_T_IQ1_S { return 50; }
+  if qtype == GGML_T_IQ2_S { return 82; }
+  if qtype == GGML_T_IQ4_XS { return 136; }
+  if qtype == GGML_T_IQ1_M { return 56; }
+  return 0;
+}
+
+// Compute exact 64-bit tensor byte length from GGUF dimensions `[d0, d1, d2, d3]` and `qtype`.
+bio_ggml_tensor_bytes :: (qtype: u32, n_dims: u32, dims: [4] u64) -> u64 #effects(traps) {
+  if n_dims < 1 || n_dims > 4 { return 0; }
+  be := bio_ggml_block_elems(qtype);
+  bb := bio_ggml_block_bytes(qtype);
+  if be == 0 || bb == 0 { return 0; }
+  d0 := dims[0];
+  if d0 == 0 || (d0 % be) != 0 { return 0; }
+  row_bytes := (d0 / be) * bb;
+  rows: u64 = 1;
+  for d: 1..<cast(int)n_dims {
+    if dims[d] == 0 { return 0; }
+    if rows > cast(u64)RES_MAX_BYTES / dims[d] { return 0; }
+    rows = rows * dims[d];
+  }
+  if row_bytes > cast(u64)RES_MAX_BYTES / rows { return 0; }
+  return row_bytes * rows;
+}
+
+// ---- Byte-slice String Matching & Role Classification Helpers ----
+
+bio_bytes_eq_str :: (buf: [] const u8, off: int, n: int, s: string) -> bool #effects(reads, traps) {
+  if n != s.count || off < 0 || off + n > buf.count { return false; }
+  for i: 0..<n {
+    if buf[off + i] != s[i] { return false; }
+  }
+  return true;
+}
+
+bio_bytes_has_substr :: (buf: [] const u8, off: int, n: int, sub: string) -> bool #effects(reads, traps) {
+  if sub.count == 0 || n < sub.count || off < 0 || off + n > buf.count { return false; }
+  limit := n - sub.count + 1;
+  for i: 0..<limit {
+    matched := true;
+    for j: 0..<sub.count {
+      if buf[off + i + j] != sub[j] {
+        matched = false;
+        break;
+      }
+    }
+    if matched { return true; }
+  }
+  return false;
+}
+
+// Extract layer index from `"blk.<N>...."` tensor names, or -1 if not a block tensor.
+bio_parse_blk_layer :: (buf: [] const u8, off: int, n: int) -> s32 #effects(reads, traps) {
+  if n < 6 || off < 0 || off + n > buf.count { return -1; }
+  if buf[off] != 'b' || buf[off + 1] != 'l' || buf[off + 2] != 'k' || buf[off + 3] != '.' {
+    return -1;
+  }
+  val: s32 = 0;
+  digits := 0;
+  i := 4;
+  while i < n {
+    c := buf[off + i];
+    if c == '.' {
+      if digits == 0 { return -1; }
+      return val;
+    }
+    if c < '0' || c > '9' || digits >= 4 { return -1; }
+    val = val * 10 + cast(s32)(c - '0');
+    digits += 1;
+    i += 1;
+  }
+  return -1;
+}
+
+// Classify a Qwen4 tensor name into its residency role (zero-VRAM PLE, routed MoE, MTP, or dense VRAM).
+bio_classify_tensor_role :: (buf: [] const u8, off: int, n: int, n_layer_trunk: s64) -> BioTensorRole #effects(reads, traps) {
+  if bio_bytes_eq_str(buf, off, n, "per_layer_token_embd.weight") {
+    return BioTensorRole.ple_host_only;
+  }
+  layer := bio_parse_blk_layer(buf, off, n);
+  if bio_bytes_has_substr(buf, off, n, ".nextn.") || (n_layer_trunk > 0 && layer >= cast(s32)n_layer_trunk) {
+    return BioTensorRole.mtp_nextn;
+  }
+  if bio_bytes_has_substr(buf, off, n, "_exps.") {
+    return BioTensorRole.routed_moe;
+  }
+  return BioTensorRole.dense_vram;
+}
+
+// ---- GGUF v3 Streaming Cursor (64-bit Offset Safe, Zero Float) ----
+
+BioCursor :: struct {
+  pos: int;
+  ok: bool;
+}
+
+bio_scalar_size :: (vt: u32) -> int #effects(computes) {
+  if vt == GGUF_TYPE_UINT8 || vt == GGUF_TYPE_INT8 || vt == GGUF_TYPE_BOOL { return 1; }
+  if vt == GGUF_TYPE_UINT16 || vt == GGUF_TYPE_INT16 { return 2; }
+  if vt == GGUF_TYPE_UINT32 || vt == GGUF_TYPE_INT32 || vt == GGUF_TYPE_FLOAT32 { return 4; }
+  if vt == GGUF_TYPE_UINT64 || vt == GGUF_TYPE_INT64 || vt == GGUF_TYPE_FLOAT64 { return 8; }
+  return 0;
+}
+
+bio_read_scalar_s64 :: (buf: [] const u8, c_in: BioCursor, vt: u32, out_val: [] s64) -> BioCursor #effects(reads, writes, traps) {
+  c := c_in;
+  if !c.ok || out_val.count < 1 { c.ok = false; return c; }
+  sz := bio_scalar_size(vt);
+  if sz == 0 || c.pos + sz > buf.count { c.ok = false; return c; }
+
+  v: s64 = 0;
+  if vt == GGUF_TYPE_UINT8 || vt == GGUF_TYPE_BOOL {
+    v = cast(s64)buf[c.pos];
+  } else if vt == GGUF_TYPE_INT8 {
+    raw := cast(s64)buf[c.pos];
+    v = ifx raw >= 128 then raw - 256 else raw;
+  } else if vt == GGUF_TYPE_UINT16 {
+    v = cast(s64)bio_rd16(buf, c.pos);
+  } else if vt == GGUF_TYPE_INT16 {
+    raw := cast(s64)bio_rd16(buf, c.pos);
+    v = ifx raw >= 32768 then raw - 65536 else raw;
+  } else if vt == GGUF_TYPE_UINT32 || vt == GGUF_TYPE_FLOAT32 {
+    v = cast(s64)bio_rd32(buf, c.pos);
+  } else if vt == GGUF_TYPE_INT32 {
+    raw := cast(s64)bio_rd32(buf, c.pos);
+    v = ifx raw >= 2147483648 then raw - 4294967296 else raw;
+  } else {
+    // UINT64 / INT64 / FLOAT64 raw bits
+    u := bio_rd64(buf, c.pos);
+    v = cast,trunc(s64)u;
+  }
+  out_val[0] = v;
+  c.pos += sz;
+  return c;
+}
+
+bio_skip_value :: (buf: [] const u8, c_in: BioCursor, vt: u32) -> BioCursor #effects(reads, traps) {
+  c := c_in;
+  if !c.ok { return c; }
+  if vt == GGUF_TYPE_STRING {
+    if c.pos + 8 > buf.count { c.ok = false; return c; }
+    slen := bio_rd64(buf, c.pos);
+    c.pos += 8;
+    if slen > cast(u64)(buf.count - c.pos) { c.ok = false; return c; }
+    c.pos += cast(int)slen;
+    return c;
+  }
+  if vt == GGUF_TYPE_ARRAY {
+    if c.pos + 12 > buf.count { c.ok = false; return c; }
+    at := bio_rd32(buf, c.pos);
+    al := bio_rd64(buf, c.pos + 4);
+    c.pos += 12;
+    if at == GGUF_TYPE_STRING {
+      for _i: 0..<cast(int)al {
+        if c.pos + 8 > buf.count { c.ok = false; return c; }
+        slen := bio_rd64(buf, c.pos);
+        c.pos += 8;
+        if slen > cast(u64)(buf.count - c.pos) { c.ok = false; return c; }
+        c.pos += cast(int)slen;
+      }
+      return c;
+    }
+    sz := bio_scalar_size(at);
+    if sz == 0 { c.ok = false; return c; }
+    if al > cast(u64)((buf.count - c.pos) / sz) { c.ok = false; return c; }
+    c.pos += cast(int)al * sz;
+    return c;
+  }
+  sz := bio_scalar_size(vt);
+  if sz == 0 || c.pos + sz > buf.count { c.ok = false; return c; }
+  c.pos += sz;
+  return c;
+}
+
+bio_read_s64_or_array :: (
+  buf: [] const u8,
+  c_in: BioCursor,
+  vt: u32,
+  first_out: [] s64,
+  arr_out: [] s64,
+  arr_len_out: [] u32
+) -> BioCursor #effects(reads, writes, traps) {
+  c := c_in;
+  if !c.ok { return c; }
+  if vt == GGUF_TYPE_ARRAY {
+    if c.pos + 12 > buf.count { c.ok = false; return c; }
+    at := bio_rd32(buf, c.pos);
+    al := bio_rd64(buf, c.pos + 4);
+    c.pos += 12;
+    if arr_len_out.count > 0 { arr_len_out[0] = cast(u32)al; }
+    val: [1] s64;
+    for i: 0..<cast(int)al {
+      c = bio_read_scalar_s64(buf, c, at, val[..]);
+      if !c.ok { return c; }
+      if i == 0 && first_out.count > 0 { first_out[0] = val[0]; }
+      if i < arr_out.count { arr_out[i] = val[0]; }
+    }
+    return c;
+  }
+  val: [1] s64;
+  c = bio_read_scalar_s64(buf, c, vt, val[..]);
+  if !c.ok { return c; }
+  if first_out.count > 0 { first_out[0] = val[0]; }
+  if arr_len_out.count > 0 { arr_len_out[0] = 1; }
+  for i: 0..<arr_out.count { arr_out[i] = val[0]; }
+  return c;
+}
+
+// ---- Full GGUF v3 Header + KV + Tensor Directory Parser (`>4 GiB` Safe) ----
+
+bio_zero_qwen4_meta :: (out: [] GgufQwen4Meta) #effects(writes, traps) {
+  out[0].valid = false;
+  out[0].status = BioStatus.ok;
+  out[0].version = 0;
+  out[0].alignment = GGUF_DEFAULT_ALIGN;
+  out[0].tensor_count = 0;
+  out[0].kv_count = 0;
+  out[0].data_offset = 0;
+  out[0].file_bytes = 0;
+  out[0].split_no = 0;
+  out[0].split_count = 0;
+  out[0].split_tensors_count = 0;
+  out[0].arch_is_qwen4exp = false;
+  out[0].arch_name_len = 0;
+  out[0].model_name_len = 0;
+  out[0].file_type = 0;
+  for i: 0..<32 { out[0].arch_name[i] = 0; }
+  for i: 0..<64 { out[0].model_name[i] = 0; }
+  out[0].n_layer_all = 0;
+  out[0].n_layer_nextn = 0;
+  out[0].n_layer_trunk = 0;
+  out[0].context_length = 0;
+  out[0].n_embd = 0;
+  out[0].n_vocab = 0;
+  out[0].n_head = 0;
+  out[0].n_head_kv = 0;
+  out[0].key_length = 0;
+  out[0].value_length = 0;
+  out[0].rope_dim = 0;
+  for i: 0..<4 { out[0].rope_sections[i] = 0; }
+  out[0].rope_sections_len = 0;
+  out[0].n_expert = 0;
+  out[0].n_expert_used = 0;
+  out[0].n_ff_exp = 0;
+  out[0].n_ff_shexp = 0;
+  out[0].ssm_conv_kernel = 0;
+  out[0].ssm_state_size = 0;
+  out[0].ssm_group_count = 0;
+  out[0].ssm_dt_rank = 0;
+  out[0].ssm_inner_size = 0;
+  out[0].hc_count = 0;
+  out[0].hc_lowrank = 0;
+  out[0].indexer_head_count = 0;
+  out[0].indexer_key_length = 0;
+  out[0].indexer_top_k = 0;
+  out[0].full_attention_interval = 0;
+  out[0].has_recurrent_arr = false;
+  out[0].recurrent_arr_len = 0;
+  out[0].has_compress_scalar = false;
+  out[0].compress_scalar = 0;
+  out[0].compress_arr_len = 0;
+  for i: 0..<BIO_MAX_LAYERS {
+    out[0].is_recurrent[i] = false;
+    out[0].compress_ratios[i] = 0;
+  }
+  out[0].n_ple = 0;
+  out[0].ple_layer = -1;
+  out[0].ple_ngram_size = 0;
+  out[0].ple_heads_per_ngram = 0;
+  out[0].ple_conv_kernel = 0;
+  out[0].ple_head_dim = 0;
+  out[0].ple_eos_token_id = 0;
+  out[0].ple_image_token_id = 0;
+  out[0].ple_multipliers_len = 0;
+  out[0].ple_offsets_len = 0;
+  out[0].ple_vocabs_len = 0;
+  for i: 0..<BIO_MAX_PLE_HEADS {
+    out[0].ple_head_offsets[i] = 0;
+    out[0].ple_head_vocab_sizes[i] = 0;
+  }
+  out[0].ple_rows = 0;
+  out[0].dense_tensor_count = 0;
+  out[0].moe_tensor_count = 0;
+  out[0].ple_tensor_count = 0;
+  out[0].mtp_tensor_count = 0;
+  out[0].dense_bytes = 0;
+  out[0].routed_moe_bytes = 0;
+  out[0].ple_bytes = 0;
+  out[0].mtp_bytes = 0;
+  out[0].max_tensor_end = 0;
+}
+
+// Parse a GGUF v3 header/KV/tensor-directory window (`hdr_buf`) IN-PLACE into `meta_out[0]`.
+gguf_parse_qwen4_shard :: (
+  hdr_buf: [] const u8,
+  total_file_bytes: u64,
+  part_first_lba: u64,
+  shard_offset_in_part: u64,
+  sector_bytes: u32,
+  header_only: bool,
+  meta_out: [] GgufQwen4Meta,
+  tensors_out: [] GgufTensorEntry
+) -> BioStatus #effects(reads, writes, traps) {
+  if meta_out.count < 1 { return BioStatus.truncated; }
+  bio_zero_qwen4_meta(meta_out);
+  meta_out[0].file_bytes = total_file_bytes;
+
+  if hdr_buf.count < 24 {
+    meta_out[0].status = BioStatus.truncated;
+    return BioStatus.truncated;
+  }
+  magic := bio_rd32(hdr_buf, 0);
+  if magic != GGUF_MAGIC_U32 {
+    meta_out[0].status = BioStatus.bad_gguf_magic;
+    return BioStatus.bad_gguf_magic;
+  }
+  ver := bio_rd32(hdr_buf, 4);
+  if ver != GGUF_VERSION_3 {
+    meta_out[0].status = BioStatus.bad_gguf_version;
+    return BioStatus.bad_gguf_version;
+  }
+  n_tensors := bio_rd64(hdr_buf, 8);
+  n_kv := bio_rd64(hdr_buf, 16);
+  if n_tensors == 0 || n_tensors > 1048576 || n_kv > 1048576 {
+    meta_out[0].status = BioStatus.bad_gguf_kv;
+    return BioStatus.bad_gguf_kv;
+  }
+  meta_out[0].version = ver;
+  meta_out[0].tensor_count = n_tensors;
+  meta_out[0].kv_count = n_kv;
+
+  cur := BioCursor.{ pos = 24, ok = true };
+  tmp_v: [1] s64;
+  tmp_arr64: [64] s64;
+  tmp_len: [1] u32;
+
+  for _i: 0..<cast(int)n_kv {
+    if cur.pos + 8 > hdr_buf.count { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    klen := bio_rd64(hdr_buf, cur.pos);
+    cur.pos += 8;
+    if klen > cast(u64)(hdr_buf.count - cur.pos) { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    koff := cur.pos;
+    cur.pos += cast(int)klen;
+    if cur.pos + 4 > hdr_buf.count { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    vt := bio_rd32(hdr_buf, cur.pos);
+    cur.pos += 4;
+    kl := cast(int)klen;
+
+    if bio_bytes_eq_str(hdr_buf, koff, kl, "general.alignment") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok || tmp_v[0] <= 0 { meta_out[0].status = BioStatus.bad_gguf_align; return BioStatus.bad_gguf_align; }
+      a := cast(u64)tmp_v[0];
+      if (a & (a - 1)) != 0 { meta_out[0].status = BioStatus.bad_gguf_align; return BioStatus.bad_gguf_align; }
+      meta_out[0].alignment = a;
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "general.architecture") {
+      if vt != GGUF_TYPE_STRING || cur.pos + 8 > hdr_buf.count { meta_out[0].status = BioStatus.bad_arch; return BioStatus.bad_arch; }
+      slen := bio_rd64(hdr_buf, cur.pos);
+      cur.pos += 8;
+      if slen > cast(u64)(hdr_buf.count - cur.pos) { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+      meta_out[0].arch_is_qwen4exp = bio_bytes_eq_str(hdr_buf, cur.pos, cast(int)slen, "qwen4exp");
+      cp := ifx cast(int)slen < 32 then cast(int)slen else 32;
+      for j: 0..<cp { meta_out[0].arch_name[j] = hdr_buf[cur.pos + j]; }
+      meta_out[0].arch_name_len = cast(u32)cp;
+      cur.pos += cast(int)slen;
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "general.name") {
+      if vt != GGUF_TYPE_STRING || cur.pos + 8 > hdr_buf.count { meta_out[0].status = BioStatus.bad_gguf_kv; return BioStatus.bad_gguf_kv; }
+      slen := bio_rd64(hdr_buf, cur.pos);
+      cur.pos += 8;
+      if slen > cast(u64)(hdr_buf.count - cur.pos) { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+      cp := ifx cast(int)slen < 64 then cast(int)slen else 64;
+      for j: 0..<cp { meta_out[0].model_name[j] = hdr_buf[cur.pos + j]; }
+      meta_out[0].model_name_len = cast(u32)cp;
+      cur.pos += cast(int)slen;
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "general.file_type") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok || tmp_v[0] < 0 { meta_out[0].status = BioStatus.bad_gguf_kv; return BioStatus.bad_gguf_kv; }
+      meta_out[0].file_type = cast(u32)tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "split.no") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok || tmp_v[0] < 0 { meta_out[0].status = BioStatus.bad_shards; return BioStatus.bad_shards; }
+      meta_out[0].split_no = cast(u32)tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "split.count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok || tmp_v[0] < 0 { meta_out[0].status = BioStatus.bad_shards; return BioStatus.bad_shards; }
+      meta_out[0].split_count = cast(u32)tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "split.tensors.count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok || tmp_v[0] < 0 { meta_out[0].status = BioStatus.bad_shards; return BioStatus.bad_shards; }
+      meta_out[0].split_tensors_count = cast(u32)tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "tokenizer.ggml.tokens") {
+      if vt == GGUF_TYPE_ARRAY && cur.pos + 12 <= hdr_buf.count {
+        al := bio_rd64(hdr_buf, cur.pos + 4);
+        meta_out[0].n_vocab = cast(s64)al;
+      }
+      cur = bio_skip_value(hdr_buf, cur, vt);
+      if !cur.ok { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.block_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_layer_all = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.nextn_predict_layers") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_layer_nextn = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.context_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].context_length = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.embedding_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_embd = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.vocab_size") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_vocab = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.head_count") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[..], tmp_arr64[0..<0], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_head = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.head_count_kv") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[..], tmp_arr64[0..<0], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_head_kv = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.key_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].key_length = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.value_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].value_length = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.rope.dimension_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].rope_dim = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.rope.dimension_sections") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], meta_out[0].rope_sections[..], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].rope_sections_len = tmp_len[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.expert_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_expert = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.expert_used_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_expert_used = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.expert_feed_forward_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_ff_exp = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.expert_shared_feed_forward_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_ff_shexp = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ssm.conv_kernel") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ssm_conv_kernel = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ssm.state_size") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ssm_state_size = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ssm.group_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ssm_group_count = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ssm.time_step_rank") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ssm_dt_rank = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ssm.inner_size") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ssm_inner_size = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.full_attention_interval") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].full_attention_interval = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.recurrent_layers") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], tmp_arr64[..], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].has_recurrent_arr = true;
+      meta_out[0].recurrent_arr_len = tmp_len[0];
+      lim := ifx cast(int)tmp_len[0] < BIO_MAX_LAYERS then cast(int)tmp_len[0] else BIO_MAX_LAYERS;
+      for j: 0..<lim { meta_out[0].is_recurrent[j] = tmp_arr64[j] != 0; }
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.hyper_connection.count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].hc_count = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.hyper_connection.low_rank") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].hc_lowrank = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.indexer.head_count") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].indexer_head_count = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.indexer.key_length") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].indexer_key_length = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.indexer.top_k") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].indexer_top_k = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.attention.compress_ratios") {
+      if vt == GGUF_TYPE_ARRAY {
+        cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], meta_out[0].compress_ratios[..], tmp_len[..]);
+        if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+        meta_out[0].compress_arr_len = tmp_len[0];
+      } else {
+        cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+        if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+        meta_out[0].has_compress_scalar = true;
+        meta_out[0].compress_scalar = tmp_v[0];
+      }
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.layers") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[..], tmp_arr64[..], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].n_ple = cast(s64)tmp_len[0];
+      if tmp_len[0] >= 1 { meta_out[0].ple_layer = tmp_arr64[0]; }
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.ngram_size") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_ngram_size = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.heads_per_ngram") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_heads_per_ngram = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.conv_kernel") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_conv_kernel = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.eos_token_id") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_eos_token_id = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.image_token_id") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_image_token_id = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.embedding_length_per_layer_input")
+           || bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.embedding_length_per_layer") {
+      cur = bio_read_scalar_s64(hdr_buf, cur, vt, tmp_v[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_head_dim = tmp_v[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.layer_multipliers") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], tmp_arr64[0..<4], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_multipliers_len = tmp_len[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.head_offsets") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], meta_out[0].ple_head_offsets[..], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_offsets_len = tmp_len[0];
+    } else if bio_bytes_eq_str(hdr_buf, koff, kl, "qwen4exp.ple.head_vocab_sizes") {
+      cur = bio_read_s64_or_array(hdr_buf, cur, vt, tmp_v[0..<0], meta_out[0].ple_head_vocab_sizes[..], tmp_len[..]);
+      if !cur.ok { meta_out[0].status = BioStatus.bad_qwen4_hparams; return BioStatus.bad_qwen4_hparams; }
+      meta_out[0].ple_vocabs_len = tmp_len[0];
+    } else {
+      cur = bio_skip_value(hdr_buf, cur, vt);
+      if !cur.ok { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    }
+  }
+
+  if meta_out[0].n_layer_all >= meta_out[0].n_layer_nextn && meta_out[0].n_layer_nextn >= 0 {
+    meta_out[0].n_layer_trunk = meta_out[0].n_layer_all - meta_out[0].n_layer_nextn;
+  }
+
+  dir_start := cur.pos;
+  scan := cur;
+  for _t: 0..<cast(int)n_tensors {
+    if scan.pos + 8 > hdr_buf.count { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    nlen := bio_rd64(hdr_buf, scan.pos);
+    scan.pos += 8;
+    if nlen == 0 || nlen > cast(u64)(hdr_buf.count - scan.pos) { meta_out[0].status = BioStatus.bad_tensor; return BioStatus.bad_tensor; }
+    scan.pos += cast(int)nlen;
+    if scan.pos + 4 > hdr_buf.count { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    ndims := bio_rd32(hdr_buf, scan.pos);
+    scan.pos += 4;
+    if ndims < 1 || ndims > 4 { meta_out[0].status = BioStatus.bad_tensor; return BioStatus.bad_tensor; }
+    need := cast(int)ndims * 8 + 12;
+    if scan.pos + need > hdr_buf.count { meta_out[0].status = BioStatus.truncated; return BioStatus.truncated; }
+    scan.pos += need;
+  }
+
+  data_offset := bio_align_up_u64(cast(u64)scan.pos, meta_out[0].alignment);
+  meta_out[0].data_offset = data_offset;
+  if !header_only && total_file_bytes < data_offset {
+    meta_out[0].status = BioStatus.bad_extent;
+    return BioStatus.bad_extent;
+  }
+
+  sec_u64 := cast(u64)(ifx sector_bytes >= BLOCKIO_SECTOR_BYTES then sector_bytes else BLOCKIO_SECTOR_BYTES);
+  cur.pos = dir_start;
+  for ti: 0..<cast(int)n_tensors {
+    nlen := bio_rd64(hdr_buf, cur.pos);
+    cur.pos += 8;
+    noff := cur.pos;
+    cur.pos += cast(int)nlen;
+    ndims := bio_rd32(hdr_buf, cur.pos);
+    cur.pos += 4;
+    dims: [4] u64;
+    for d: 0..<cast(int)ndims {
+      dims[d] = bio_rd64(hdr_buf, cur.pos);
+      cur.pos += 8;
+    }
+    qtype := bio_rd32(hdr_buf, cur.pos);
+    rel_off := bio_rd64(hdr_buf, cur.pos + 4);
+    cur.pos += 12;
+
+    nbytes := bio_ggml_tensor_bytes(qtype, ndims, dims);
+    if nbytes == 0 { meta_out[0].status = BioStatus.bad_tensor; return BioStatus.bad_tensor; }
+    if rel_off > cast(u64)RES_MAX_BYTES || data_offset > cast(u64)RES_MAX_BYTES - rel_off {
+      meta_out[0].status = BioStatus.bad_extent; return BioStatus.bad_extent;
+    }
+    abs_file_off := data_offset + rel_off;
+    if nbytes > cast(u64)RES_MAX_BYTES - abs_file_off {
+      meta_out[0].status = BioStatus.bad_extent; return BioStatus.bad_extent;
+    }
+    tend := abs_file_off + nbytes;
+    if !header_only && tend > total_file_bytes {
+      meta_out[0].status = BioStatus.bad_extent; return BioStatus.bad_extent;
+    }
+    if tend > meta_out[0].max_tensor_end {
+      meta_out[0].max_tensor_end = tend;
+    }
+
+    if bio_bytes_eq_str(hdr_buf, noff, cast(int)nlen, "token_embd.weight") && ndims >= 2 && meta_out[0].n_vocab == 0 {
+      meta_out[0].n_vocab = cast(s64)dims[1];
+    }
+    if bio_bytes_eq_str(hdr_buf, noff, cast(int)nlen, "per_layer_token_embd.weight") && ndims >= 2 {
+      meta_out[0].ple_rows = cast(s64)dims[1];
+    }
+
+    role := bio_classify_tensor_role(hdr_buf, noff, cast(int)nlen, meta_out[0].n_layer_trunk);
+    layer_idx := bio_parse_blk_layer(hdr_buf, noff, cast(int)nlen);
+    tier := ResTier.vram_t0;
+    if role == BioTensorRole.ple_host_only {
+      meta_out[0].ple_tensor_count += 1;
+      meta_out[0].ple_bytes += nbytes;
+      tier = ResTier.ram_t1;
+    } else if role == BioTensorRole.routed_moe {
+      meta_out[0].moe_tensor_count += 1;
+      meta_out[0].routed_moe_bytes += nbytes;
+      tier = ResTier.vram_t0;
+    } else if role == BioTensorRole.mtp_nextn {
+      meta_out[0].mtp_tensor_count += 1;
+      meta_out[0].mtp_bytes += nbytes;
+      tier = ResTier.vram_t0;
+    } else {
+      meta_out[0].dense_tensor_count += 1;
+      meta_out[0].dense_bytes += nbytes;
+      tier = ResTier.vram_t0;
+    }
+
+    if ti < tensors_out.count {
+      tensors_out[ti].valid = true;
+      cp := ifx cast(int)nlen < BIO_TENSOR_NAME_MAX then cast(int)nlen else BIO_TENSOR_NAME_MAX;
+      for j: 0..<BIO_TENSOR_NAME_MAX { tensors_out[ti].name[j] = 0; }
+      for j: 0..<cp { tensors_out[ti].name[j] = hdr_buf[noff + j]; }
+      tensors_out[ti].name_len = cast(u32)cp;
+      tensors_out[ti].n_dims = ndims;
+      for d: 0..<4 { tensors_out[ti].dims[d] = dims[d]; }
+      tensors_out[ti].qtype = qtype;
+      tensors_out[ti].rel_offset = rel_off;
+      tensors_out[ti].abs_file_offset = abs_file_off;
+      tensors_out[ti].nbytes = nbytes;
+      tensors_out[ti].role = role;
+      tensors_out[ti].layer_idx = layer_idx;
+      tensors_out[ti].tier = tier;
+
+      part_rel := shard_offset_in_part + abs_file_off;
+      lba_delta := part_rel / sec_u64;
+      byte_in_sec := cast(u32)(part_rel % sec_u64);
+      span := cast(u64)byte_in_sec + nbytes;
+      tensors_out[ti].start_lba = part_first_lba + lba_delta;
+      tensors_out[ti].lba_byte_off = byte_in_sec;
+      tensors_out[ti].sector_count = (span + sec_u64 - 1) / sec_u64;
+    }
+  }
+
+  meta_out[0].valid = true;
+  meta_out[0].status = BioStatus.ok;
+  return BioStatus.ok;
+}
+
+// Validate Qwen4 (`qwen4exp`) architecture invariants IN-PLACE via slice (zero struct copy!).
+// Secondary split GGUF shards (`split.no > 0`) only carry `split.*` KV metadata (no `general.architecture`);
+// those validate cleanly when `split_no > 0 && split_count > 1 && split_no < split_count && tensor_count > 0`.
+gguf_validate_qwen4_meta :: (ms: [] const GgufQwen4Meta) -> BioStatus #effects(reads, traps) {
+  if ms.count < 1 || !ms[0].valid || ms[0].version != GGUF_VERSION_3 { return BioStatus.bad_gguf_version; }
+  if !ms[0].arch_is_qwen4exp {
+    if ms[0].split_no > 0 && ms[0].split_count > 1 && ms[0].split_no < ms[0].split_count && ms[0].tensor_count > 0 {
+      return BioStatus.ok;
+    }
+    return BioStatus.bad_arch;
+  }
+  if ms[0].n_layer_nextn < 0 || ms[0].n_layer_nextn > 1 || ms[0].n_layer_all < 1 + ms[0].n_layer_nextn || ms[0].n_layer_all > BIO_MAX_LAYERS {
+    return BioStatus.bad_qwen4_hparams;
+  }
+  n_trunk := ms[0].n_layer_all - ms[0].n_layer_nextn;
+  if !ms[0].has_recurrent_arr {
+    if ms[0].full_attention_interval < 1 { return BioStatus.bad_qwen4_hparams; }
+  } else if cast(s64)ms[0].recurrent_arr_len < ms[0].n_layer_all {
+    return BioStatus.bad_qwen4_hparams;
+  }
+  if !ms[0].has_compress_scalar && ms[0].compress_arr_len > 0 && cast(s64)ms[0].compress_arr_len < ms[0].n_layer_all {
+    return BioStatus.bad_qwen4_hparams;
+  }
+
+  if ms[0].context_length < 1 || ms[0].n_embd < 1 || ms[0].n_vocab < 1 { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].n_head < 1 || ms[0].n_head_kv < 1 || (ms[0].n_head % ms[0].n_head_kv) != 0 || ms[0].key_length < 1 || ms[0].value_length != ms[0].key_length {
+    return BioStatus.bad_qwen4_hparams;
+  }
+  if ms[0].rope_dim < 2 || (ms[0].rope_dim % 2) != 0 || ms[0].rope_dim > ms[0].key_length { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].rope_sections_len >= 4 {
+    if ms[0].rope_sections[0] < 0 || ms[0].rope_sections[1] < 0 || ms[0].rope_sections[2] < 0 || ms[0].rope_sections[3] < 0 {
+      return BioStatus.bad_qwen4_hparams;
+    }
+    if 2 * (ms[0].rope_sections[0] + ms[0].rope_sections[1] + ms[0].rope_sections[2] + ms[0].rope_sections[3]) != ms[0].rope_dim {
+      return BioStatus.bad_qwen4_hparams;
+    }
+  }
+  if ms[0].ssm_conv_kernel < 1 || ms[0].ssm_state_size < 1 || ms[0].ssm_group_count < 1 || ms[0].ssm_dt_rank < 1
+  || ms[0].ssm_inner_size < 1 || (ms[0].ssm_dt_rank % ms[0].ssm_group_count) != 0 || ms[0].ssm_state_size * ms[0].ssm_dt_rank != ms[0].ssm_inner_size {
+    return BioStatus.bad_qwen4_hparams;
+  }
+  if ms[0].n_expert < 0 || ms[0].n_ff_exp < 1 || ms[0].n_ff_shexp < 0 { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].n_expert > 0 && (ms[0].n_expert_used < 1 || ms[0].n_expert_used > ms[0].n_expert) { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].hc_count <= 1 || ms[0].hc_count > 16 || ms[0].hc_lowrank < 1 { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].indexer_head_count < 1 || ms[0].indexer_key_length < 1 || ms[0].indexer_top_k < 1 { return BioStatus.bad_qwen4_hparams; }
+
+  kpool: s64 = 0;
+  for il: 0..<cast(int)ms[0].n_layer_all {
+    is_rec := ifx ms[0].has_recurrent_arr then ms[0].is_recurrent[il]
+              else (cast(s64)il < n_trunk && (((cast(s64)il + 1) % ms[0].full_attention_interval) != 0));
+    if cast(s64)il >= n_trunk && is_rec { return BioStatus.bad_qwen4_hparams; }
+    r := ifx ms[0].has_compress_scalar then (ifx is_rec then cast(s64)0 else ms[0].compress_scalar)
+         else ms[0].compress_ratios[il];
+    if r < 0 { return BioStatus.bad_qwen4_hparams; }
+    if r == 0 { continue; }
+    if is_rec || r == 1 || (ms[0].indexer_top_k % r) != 0 { return BioStatus.bad_qwen4_hparams; }
+    if kpool != 0 && r != kpool { return BioStatus.bad_qwen4_hparams; }
+    kpool = r;
+  }
+
+  if ms[0].n_ple < 0 || ms[0].n_ple > 1 { return BioStatus.bad_qwen4_hparams; }
+  if ms[0].n_ple == 1 {
+    pl := ms[0].ple_layer;
+    if pl < 0 || pl >= n_trunk { return BioStatus.bad_qwen4_hparams; }
+    pl_rec := ifx ms[0].has_recurrent_arr then ms[0].is_recurrent[cast(int)pl]
+              else (((pl + 1) % ms[0].full_attention_interval) != 0);
+    if !pl_rec { return BioStatus.bad_qwen4_hparams; }
+    if ms[0].ple_ngram_size < 2 || ms[0].ple_ngram_size > 4 || ms[0].ple_heads_per_ngram < 1 {
+      return BioStatus.bad_qwen4_hparams;
+    }
+    n_heads := (ms[0].ple_ngram_size - 1) * ms[0].ple_heads_per_ngram;
+    if n_heads > BIO_MAX_PLE_HEADS || ms[0].ple_conv_kernel < 1 || ms[0].ple_head_dim < 1 {
+      return BioStatus.bad_qwen4_hparams;
+    }
+    if cast(s64)ms[0].ple_offsets_len < n_heads || cast(s64)ms[0].ple_vocabs_len < n_heads {
+      return BioStatus.bad_qwen4_hparams;
+    }
+    min_rows: s64 = 0;
+    for h: 0..<cast(int)n_heads {
+      off := ms[0].ple_head_offsets[h];
+      voc := ms[0].ple_head_vocab_sizes[h];
+      if off < 0 || voc < 1 || off > BIO_INT32_MAX - voc { return BioStatus.bad_qwen4_hparams; }
+      if off + voc > min_rows { min_rows = off + voc; }
+    }
+    if ms[0].ple_rows > 0 && ms[0].ple_rows < min_rows { return BioStatus.bad_qwen4_hparams; }
+  }
+  return BioStatus.ok;
+}
+
+// Validate & merge 1..16 split GGUF shards (`00001-of-00002`, etc.) into a single residency inventory.
+gguf_merge_split_shards :: (shards: [] const GgufQwen4Meta) -> GgufSplitSummary #effects(reads, traps) {
+  if shards.count < 1 || shards.count > BIO_MAX_SHARDS {
+    return GgufSplitSummary.{ status = BioStatus.bad_shards };
+  }
+  sc := shards[0].split_count;
+  expected_total := shards[0].split_tensors_count;
+  if sc == 0 {
+    if shards.count != 1 || shards[0].split_no != 0 {
+      return GgufSplitSummary.{ status = BioStatus.bad_shards };
+    }
+  } else {
+    if cast(int)sc != shards.count {
+      return GgufSplitSummary.{ status = BioStatus.bad_shards };
+    }
+  }
+
+  sum := GgufSplitSummary.{ valid = true, status = BioStatus.ok, shard_count = cast(u32)shards.count };
+  if !shards[0].valid || !shards[0].arch_is_qwen4exp {
+    return GgufSplitSummary.{ status = BioStatus.bad_shards };
+  }
+  for i: 0..<shards.count {
+    if !shards[i].valid {
+      return GgufSplitSummary.{ status = BioStatus.bad_shards };
+    }
+    if sc > 0 && (shards[i].split_no != cast(u32)i || shards[i].split_count != sc) {
+      return GgufSplitSummary.{ status = BioStatus.bad_shards };
+    }
+    sum.total_tensors += shards[i].tensor_count;
+    sum.dense_bytes += shards[i].dense_bytes;
+    sum.routed_moe_bytes += shards[i].routed_moe_bytes;
+    sum.ple_bytes += shards[i].ple_bytes;
+    sum.mtp_bytes += shards[i].mtp_bytes;
+    sum.total_file_bytes += shards[i].file_bytes;
+  }
+  if expected_total > 0 && sum.total_tensors != cast(u64)expected_total {
+    return GgufSplitSummary.{ status = BioStatus.bad_shards };
+  }
+  return sum;
+}
+
+// Derive a `ResModelSpec` directly from parsed GGUF metadata + split summary (zero struct copy).
+gguf_to_residency_model_spec :: (primary: [] const GgufQwen4Meta, sum: GgufSplitSummary) -> ResModelSpec #effects(reads, traps) {
+  if primary.count < 1 { return ResModelSpec.{}; }
+  n_trunk := cast(int)primary[0].n_layer_trunk;
+  full_attn := 0;
+  recr := 0;
+  for i: 0..<n_trunk {
+    is_rec := ifx primary[0].has_recurrent_arr then primary[0].is_recurrent[i]
+              else (primary[0].full_attention_interval > 0 && (((i + 1) % cast(int)primary[0].full_attention_interval) != 0));
+    if is_rec { recr += 1; } else { full_attn += 1; }
+  }
+  total_exp := n_trunk * cast(int)primary[0].n_expert;
+  exp_bytes := ifx total_exp > 0 && sum.routed_moe_bytes >= cast(u64)total_exp
+               then cast(int)(sum.routed_moe_bytes / cast(u64)total_exp) else 1;
+  kv_per_tok := 2 * cast(int)primary[0].n_head_kv * cast(int)primary[0].key_length * 2
+              + 2 * cast(int)primary[0].indexer_key_length * 2;
+  ssm_conv_ch := cast(int)primary[0].ssm_state_size * (cast(int)primary[0].ssm_group_count * 2 + cast(int)primary[0].ssm_dt_rank);
+  ssm_per_layer := cast(int)primary[0].ssm_state_size * cast(int)primary[0].ssm_state_size * cast(int)primary[0].ssm_dt_rank * 4
+                 + (cast(int)primary[0].ssm_conv_kernel - 1) * ssm_conv_ch * 4;
+  ple_conv := ifx primary[0].n_ple == 1
+              then (cast(int)primary[0].ple_conv_kernel - 1) * cast(int)primary[0].ple_ngram_size * cast(int)(primary[0].hc_count * primary[0].n_embd) * 4
+              else 0;
+  dense_total := cast(int)(sum.dense_bytes + sum.mtp_bytes);
+  if dense_total < 1 { dense_total = 1; }
+
+  return ResModelSpec.{
+    n_layers = n_trunk,
+    n_full_attn_layers = full_attn,
+    n_experts_per_layer = cast(int)primary[0].n_expert,
+    n_expert_used = cast(int)primary[0].n_expert_used,
+    dense_vram_bytes = dense_total,
+    expert_bytes = exp_bytes,
+    ple_host_bytes = cast(int)sum.ple_bytes,
+    kv_bytes_per_tok_layer = kv_per_tok,
+    recurrent_state_bytes = recr * ssm_per_layer + ple_conv,
+  };
+}
+
+// ---- Minimal GGUF v3 Synthetic Builder (used by tests & QEMU BlockIO rehearsal) ----
+
+bio_emit_str :: (out: [] u8, pos: int, s: string) -> int #effects(reads, writes, traps) {
+  bio_wr64(out, pos, cast(u64)s.count);
+  for i: 0..<s.count { out[pos + 8 + i] = s[i]; }
+  return pos + 8 + s.count;
+}
+
+bio_emit_kv_u32 :: (out: [] u8, pos: int, key: string, val: u32) -> int #effects(reads, writes, traps) {
+  p := bio_emit_str(out, pos, key);
+  bio_wr32(out, p, GGUF_TYPE_UINT32);
+  bio_wr32(out, p + 4, val);
+  return p + 8;
+}
+
+bio_emit_kv_str :: (out: [] u8, pos: int, key: string, val: string) -> int #effects(reads, writes, traps) {
+  p := bio_emit_str(out, pos, key);
+  bio_wr32(out, p, GGUF_TYPE_STRING);
+  return bio_emit_str(out, p + 4, val);
+}
+
+bio_emit_kv_u32_arr :: (out: [] u8, pos: int, key: string, vals: [] const u32) -> int #effects(reads, writes, traps) {
+  p := bio_emit_str(out, pos, key);
+  bio_wr32(out, p, GGUF_TYPE_ARRAY);
+  bio_wr32(out, p + 4, GGUF_TYPE_UINT32);
+  bio_wr64(out, p + 8, cast(u64)vals.count);
+  p += 16;
+  for i: 0..<vals.count {
+    bio_wr32(out, p, vals[i]);
+    p += 4;
+  }
+  return p;
+}
+
+bio_emit_tensor_desc :: (
+  out: [] u8,
+  pos: int,
+  name: string,
+  n_dims: u32,
+  dims: [4] u64,
+  qtype: u32,
+  rel_off: u64
+) -> int #effects(reads, writes, traps) {
+  p := bio_emit_str(out, pos, name);
+  bio_wr32(out, p, n_dims);
+  p += 4;
+  for d: 0..<cast(int)n_dims {
+    bio_wr64(out, p, dims[d]);
+    p += 8;
+  }
+  bio_wr32(out, p, qtype);
+  bio_wr64(out, p + 4, rel_off);
+  return p + 12;
+}
+
+// Build a valid compact Qwen4 GGUF v3 header+directory (optionally with `>4 GiB` simulated rel_offsets)
+// into `out`, returning header_bytes (or -1 on error).
+gguf_build_synthetic_qwen4 :: (out: [] u8, high_offset_gb: u64) -> int #effects(reads, writes, traps) {
+  if out.count < 4096 { return -1; }
+  for i: 0..<4096 { out[i] = 0; }
+  // 4 tensors: token_embd.weight, blk.0.ffn_gate_exps.weight, per_layer_token_embd.weight, blk.4.nextn.eh_proj.weight
+  // 29 KV pairs covering full Qwen4 metadata
+  bio_wr32(out, 0, GGUF_MAGIC_U32);
+  bio_wr32(out, 4, GGUF_VERSION_3);
+  bio_wr64(out, 8, 4);
+  bio_wr64(out, 16, 29);
+
+  p := 24;
+  p = bio_emit_kv_str(out, p, "general.architecture", "qwen4exp");
+  p = bio_emit_kv_str(out, p, "general.name", "Qwen4-35B-A3B-Rehearsal");
+  p = bio_emit_kv_u32(out, p, "general.alignment", 64);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.block_count", 5); // 4 trunk + 1 MTP
+  p = bio_emit_kv_u32(out, p, "qwen4exp.nextn_predict_layers", 1);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.context_length", 8192);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.embedding_length", 256);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.vocab_size", 1024);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.head_count", 4);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.head_count_kv", 2);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.key_length", 64);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.value_length", 64);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.rope.dimension_count", 32);
+  rsec := [4] u32.[6, 5, 5, 0];
+  p = bio_emit_kv_u32_arr(out, p, "qwen4exp.rope.dimension_sections", rsec[..]);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.expert_count", 8);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.expert_used_count", 2);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.expert_feed_forward_length", 256);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.expert_shared_feed_forward_length", 256);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.ssm.conv_kernel", 4);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.ssm.state_size", 16);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.ssm.group_count", 4);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.ssm.time_step_rank", 8);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.ssm.inner_size", 128);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.full_attention_interval", 4);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.hyper_connection.count", 4);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.hyper_connection.low_rank", 64);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.indexer.head_count", 2);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.indexer.key_length", 32);
+  p = bio_emit_kv_u32(out, p, "qwen4exp.attention.indexer.top_k", 16);
+
+  high_base := high_offset_gb * cast(u64)1073741824;
+  // T0: token_embd.weight [256, 16] Q4_K = 144 * 16 = 2304 B
+  p = bio_emit_tensor_desc(out, p, "token_embd.weight", 2, [4] u64.[256, 16, 0, 0], GGML_T_Q4_K, 0);
+  // T1: blk.0.ffn_gate_exps.weight [256, 4, 8] Q4_K = 144 * 32 = 4608 B (at >4 GiB offset if high_offset_gb > 0!)
+  p = bio_emit_tensor_desc(out, p, "blk.0.ffn_gate_exps.weight", 3, [4] u64.[256, 4, 8, 0], GGML_T_Q4_K, high_base + 2304);
+  // T2: per_layer_token_embd.weight [32, 64] Q5_0 = 22 * 64 = 1408 B (at >8 GiB offset if high_offset_gb >= 5!)
+  p = bio_emit_tensor_desc(out, p, "per_layer_token_embd.weight", 2, [4] u64.[32, 64, 0, 0], GGML_T_Q5_0, high_base * 2 + 8192);
+  // T3: blk.4.nextn.eh_proj.weight [256, 4] Q4_K = 144 * 4 = 576 B
+  p = bio_emit_tensor_desc(out, p, "blk.4.nextn.eh_proj.weight", 2, [4] u64.[256, 4, 0, 0], GGML_T_Q4_K, high_base * 2 + 12288);
+
+  return cast(int)bio_align_up_u64(cast(u64)p, 64);
+}
+
+// ---- C-ABI Exports for Host / UEFI Ingestion ----
+
+oa_blockio_parse_gpt_find :: (
+  lba1: [] const u8,
+  part_array: [] const u8,
+  sector_bytes: u32,
+  out_lba_range: [] u64
+) -> u32 #export_c #effects(reads, writes, traps) {
+  if out_lba_range.count < 4 { return 0; }
+  hdr := gpt_parse_header(lba1, sector_bytes);
+  if !hdr.valid { return 0; }
+  pr := gpt_find_partition(hdr, part_array, sector_bytes, "COAX-MODEL-DATA");
+  if !pr.valid { return 0; }
+  out_lba_range[0] = pr.first_lba;
+  out_lba_range[1] = pr.last_lba;
+  out_lba_range[2] = pr.byte_offset;
+  out_lba_range[3] = pr.byte_length;
+  return 1;
+}
+
+// Inspect a GGUF shard header buffer (e.g. read from a real multi-GiB Qwen4 GGUF) and return summary stats:
+// out16 = [status, valid, version, tensor_count, kv_count, data_offset, n_layer_trunk, n_layer_nextn,
+//          n_embd, n_vocab, n_expert, n_expert_used, dense_bytes, routed_moe_bytes, ple_bytes, mtp_bytes]
+oa_blockio_inspect_gguf_shard :: (
+  hdr_buf: [] const u8,
+  total_file_bytes: u64,
+  header_only: u32,
+  meta_scratch: [] GgufQwen4Meta,
+  out16: [] u64
+) -> u32 #export_c #effects(reads, writes, traps) {
+  if out16.count < 16 || meta_scratch.count < 1 { return 0; }
+  empty_t: [1] GgufTensorEntry;
+  st := gguf_parse_qwen4_shard(hdr_buf, total_file_bytes, 0, 0, BLOCKIO_SECTOR_BYTES, header_only != 0, meta_scratch, empty_t[0..<0]);
+  v_st := ifx st == BioStatus.ok then gguf_validate_qwen4_meta(meta_scratch[0..<1]) else st;
+  out16[0] = cast(u64)v_st;
+  out16[1] = ifx meta_scratch[0].valid && v_st == BioStatus.ok then cast(u64)1 else cast(u64)0;
+  out16[2] = cast(u64)meta_scratch[0].version;
+  out16[3] = meta_scratch[0].tensor_count;
+  out16[4] = meta_scratch[0].kv_count;
+  out16[5] = meta_scratch[0].data_offset;
+  out16[6] = cast(u64)(ifx meta_scratch[0].n_layer_trunk > 0 then meta_scratch[0].n_layer_trunk else 0);
+  out16[7] = cast(u64)(ifx meta_scratch[0].n_layer_nextn > 0 then meta_scratch[0].n_layer_nextn else 0);
+  out16[8] = cast(u64)(ifx meta_scratch[0].n_embd > 0 then meta_scratch[0].n_embd else 0);
+  out16[9] = cast(u64)(ifx meta_scratch[0].n_vocab > 0 then meta_scratch[0].n_vocab else 0);
+  out16[10] = cast(u64)(ifx meta_scratch[0].n_expert > 0 then meta_scratch[0].n_expert else 0);
+  out16[11] = cast(u64)(ifx meta_scratch[0].n_expert_used > 0 then meta_scratch[0].n_expert_used else 0);
+  out16[12] = meta_scratch[0].dense_bytes;
+  out16[13] = meta_scratch[0].routed_moe_bytes;
+  out16[14] = meta_scratch[0].ple_bytes;
+  out16[15] = meta_scratch[0].mtp_bytes;
+  return ifx meta_scratch[0].valid then cast(u32)1 else cast(u32)0;
+}
+
+// ---- Unit Tests ----
+
+#test "IEEE CRC32, GPT COAX-MODEL-DATA discovery, and >4 GiB 64-bit LBA mapping" {
+  v := [9] u8.['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  #assert bio_crc32(v[..]) == 0xCBF43926;
+
+  lba1: [512] u8;
+  entries: [16384] u8;
+  total_sec: u64 = 134217728; // 64 GiB
+  #assert gpt_build_single_partition(lba1[..], entries[..], total_sec, 2048, total_sec - 64, "COAX-MODEL-DATA");
+
+  hdr := gpt_parse_header(lba1[..], 512);
+  #assert hdr.valid && hdr.status == BioStatus.ok && hdr.my_lba == 1 && hdr.part_entry_lba == 2;
+  pr := gpt_find_partition(hdr, entries[..], 512, "COAX-MODEL-DATA");
+  #assert pr.valid && pr.first_lba == 2048 && pr.last_lba == total_sec - 64;
+  #assert pr.byte_offset == 2048 * 512;
+  #assert pr.byte_length == (total_sec - 64 - 2048 + 1) * 512;
+  #assert pr.byte_length > cast(u64)60 * 1073741824;
+
+  #assert gpt_find_partition(hdr, entries[..], 512, "WRONG-PART").status == BioStatus.part_not_found;
+
+  lba1[40] ^= 1;
+  #assert gpt_parse_header(lba1[..], 512).status == BioStatus.bad_gpt_crc;
+  lba1[40] ^= 1;
+
+  entries[56] ^= 1;
+  #assert gpt_find_partition(hdr, entries[..], 512, "COAX-MODEL-DATA").status == BioStatus.bad_gpt_crc;
+  entries[56] ^= 1;
+
+  c_hdr: [512] u8;
+  so := [2] u64.[4096, cast(u64)14 * 1073741824];
+  sl := [2] u64.[cast(u64)13 * 1073741824, cast(u64)11 * 1073741824];
+  #assert oamd_write_container(c_hdr[..], 512, 2048, so[..], sl[..]);
+  oc: [1] OamdContainer;
+  #assert oamd_parse_container(c_hdr[..], pr.byte_length, oc[..]) == BioStatus.ok;
+  #assert oc[0].valid && oc[0].coaxgpu_offset == 512 && oc[0].coaxgpu_bytes == 2048 && oc[0].shard_count == 2;
+  #assert oc[0].shard_offsets[1] == cast(u64)14 * 1073741824 && oc[0].shard_bytes[1] == cast(u64)11 * 1073741824;
+}
+
+#test "GGUF v3 >4 GiB tensor offsets, Qwen4 admission, split shards, and residency derivation" {
+  gguf_hdr: [4096] u8;
+  hdr_len := gguf_build_synthetic_qwen4(gguf_hdr[..], 5);
+  #assert hdr_len > 256 && hdr_len <= 4096;
+
+  sim_file_bytes: u64 = cast(u64)12 * 1073741824; // 12 GiB file!
+  tensors: [8] GgufTensorEntry;
+  m: [1] GgufQwen4Meta;
+  #assert gguf_parse_qwen4_shard(gguf_hdr[0..<hdr_len], sim_file_bytes, 2048, 4096, 512, false, m[..], tensors[..]) == BioStatus.ok;
+  #assert m[0].valid && m[0].arch_is_qwen4exp && m[0].version == 3;
+  #assert m[0].alignment == 64 && m[0].tensor_count == 4 && m[0].n_layer_trunk == 4 && m[0].n_layer_nextn == 1;
+  #assert gguf_validate_qwen4_meta(m[..]) == BioStatus.ok;
+
+  five_gib: u64 = cast(u64)5 * 1073741824;
+  ten_gib: u64 = cast(u64)10 * 1073741824;
+  #assert tensors[0].valid && tensors[0].role == BioTensorRole.dense_vram && tensors[0].nbytes == 2304;
+  #assert tensors[1].valid && tensors[1].role == BioTensorRole.routed_moe && tensors[1].rel_offset == five_gib + 2304;
+  #assert tensors[1].abs_file_offset == m[0].data_offset + five_gib + 2304;
+  #assert tensors[1].start_lba == 2048 + (4096 + tensors[1].abs_file_offset) / 512;
+  #assert tensors[2].valid && tensors[2].role == BioTensorRole.ple_host_only && tensors[2].tier == ResTier.ram_t1;
+  #assert tensors[2].rel_offset == ten_gib + 8192 && tensors[2].nbytes == 1408;
+  #assert tensors[3].valid && tensors[3].role == BioTensorRole.mtp_nextn && tensors[3].layer_idx == 4;
+
+  m_bad: [1] GgufQwen4Meta;
+  #assert gguf_parse_qwen4_shard(gguf_hdr[0..<hdr_len], cast(u64)1073741824, 0, 0, 512, false, m_bad[..], tensors[..]) == BioStatus.bad_extent;
+  #assert gguf_parse_qwen4_shard(gguf_hdr[0..<hdr_len], cast(u64)1073741824, 0, 0, 512, true, m_bad[..], tensors[..]) == BioStatus.ok;
+
+  pair: [2] GgufQwen4Meta;
+  pair[0] = m[0];
+  pair[0].split_no = 0; pair[0].split_count = 2; pair[0].split_tensors_count = 5; pair[0].ple_bytes = 0;
+  pair[1] = m[0];
+  pair[1].arch_is_qwen4exp = false; // Real secondary split GGUFs only carry `split.*` KV keys!
+  pair[1].split_no = 1; pair[1].split_count = 2; pair[1].split_tensors_count = 5; pair[1].tensor_count = 1;
+  pair[1].dense_bytes = 0; pair[1].routed_moe_bytes = 0; pair[1].mtp_bytes = 0; pair[1].ple_bytes = 14080315392;
+  #assert gguf_validate_qwen4_meta(pair[1..<2]) == BioStatus.ok;
+  merged := gguf_merge_split_shards(pair[..]);
+  #assert merged.valid && merged.shard_count == 2 && merged.total_tensors == 5 && merged.ple_bytes == 14080315392;
+
+  bad_pair := [2] GgufQwen4Meta.[pair[1], pair[0]];
+  #assert gguf_merge_split_shards(bad_pair[..]).status == BioStatus.bad_shards;
+
+  rm := gguf_to_residency_model_spec(pair[0..<1], merged);
+  #assert rm.n_layers == 4 && rm.n_full_attn_layers == 1 && rm.n_experts_per_layer == 8 && rm.n_expert_used == 2;
+  #assert rm.ple_host_bytes == 14080315392;
+}
