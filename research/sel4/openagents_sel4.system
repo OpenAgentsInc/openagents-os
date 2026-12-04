@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OpenAgents OS — M7 seL4 Microkit System Description File (SDF).
+  Defines three strictly isolated seL4 Protection Domains (PDs) with zero Linux in TCB:
+    1. oa_signer    (priority 100, passive): holds secp256k1 & HMAC keys strictly in private VSpace;
+                                             maps ONLY virtio_signer_ipc (zero guest mapping).
+    2. oa_virtio    (priority  95, passive): bounded pure-Coax VirtIO 1.2 split-virtqueue mediator;
+                                             bridges guest_virtio_ring <-> virtio_signer_ipc.
+    3. guest_client (priority  90, active) : untrusted guest/agent domain; maps ONLY guest_virtio_ring;
+                                             holds ZERO capabilities to oa_signer or signer memory.
+-->
+<system>
+    <!-- Shared ONLY between guest_client and oa_virtio (never mapped into oa_signer). -->
+    <memory_region name="guest_virtio_ring" size="0x10_000" />
+
+    <!-- Shared ONLY between oa_virtio and oa_signer (never mapped into guest_client). -->
+    <memory_region name="virtio_signer_ipc" size="0x4_000" />
+
+    <!-- PD 1: Native freestanding Coax oa-signer (highest priority passive server). -->
+    <protection_domain name="oa_signer" priority="100" passive="true" stack_size="0x40_000">
+        <program_image path="oa_signer.elf" />
+        <map mr="virtio_signer_ipc" vaddr="0x4_000_000" perms="rw" setvar_vaddr="signer_ipc_buf" />
+    </protection_domain>
+
+    <!-- PD 2: Native freestanding Coax VirtIO 1.2 split-virtqueue device mediator (passive server). -->
+    <protection_domain name="oa_virtio" priority="95" passive="true" stack_size="0x40_000">
+        <program_image path="oa_virtio.elf" />
+        <map mr="guest_virtio_ring" vaddr="0x4_000_000" perms="rw" setvar_vaddr="guest_ring_buf" />
+        <map mr="virtio_signer_ipc" vaddr="0x4_100_000" perms="rw" setvar_vaddr="signer_ipc_buf" />
+    </protection_domain>
+
+    <!-- PD 3: Isolated untrusted guest/agent client PD. Zero direct channel or mapping to oa_signer. -->
+    <protection_domain name="guest_client" priority="90" stack_size="0x20_000">
+        <program_image path="guest_client.elf" />
+        <map mr="guest_virtio_ring" vaddr="0x4_000_000" perms="rw" setvar_vaddr="guest_ring_buf" />
+    </protection_domain>
+
+    <!-- Channel 0: guest_client -> oa_virtio synchronous Protected Procedure Call (PPC). -->
+    <channel>
+        <end pd="guest_client" id="0" pp="true" />
+        <end pd="oa_virtio" id="0" />
+    </channel>
+
+    <!-- Channel 1: oa_virtio -> oa_signer synchronous Protected Procedure Call (PPC). -->
+    <channel>
+        <end pd="oa_virtio" id="1" pp="true" />
+        <end pd="oa_signer" id="0" />
+    </channel>
+</system>

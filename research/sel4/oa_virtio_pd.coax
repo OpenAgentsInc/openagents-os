@@ -1,0 +1,252 @@
+// OpenAgents OS — M7 seL4 Freestanding Coax VirtIO PD (`research/sel4/oa_virtio_pd.coax`).
+// Compiled with: ./coax/bin/coax c research/sel4/oa_virtio_pd.coax --freestanding --no-float
+//
+// Wraps the Wave 2 pure-Coax bounded VirtIO 1.2 split-virtqueue device model
+// (`linux/vmm/oa-virtio-console.coax`) strictly under `#effects(reads, writes, traps)` —
+// zero foreign calls, zero unsafe pointers, zero heap, zero libc.
+// Mediates RPC frames between `guest_client` (via shared `guest_virtio_ring`) and `oa_signer`
+// without ever sharing signer key memory with the guest protection domain.
+
+#load "../../linux/vmm/oa-virtio-console.coax";
+
+// Shared-ring byte offsets (must match research/sel4/oa_rpc_abi.h)
+OA_RING_QSIZE :: 8;
+OA_RING_TOTAL_BYTES :: 0x2200;
+OA_RING_TX_AVAIL_IDX :: 0x0000;
+OA_RING_TX_USED_IDX :: 0x0004;
+OA_RING_RX_AVAIL_IDX :: 0x0008;
+OA_RING_RX_USED_IDX :: 0x000C;
+OA_RING_TX_DESC_OFF :: 0x0010;
+OA_RING_TX_AVAIL_OFF :: 0x0090;
+OA_RING_TX_USED_OFF :: 0x00A0;
+OA_RING_RX_DESC_OFF :: 0x00E0;
+OA_RING_RX_AVAIL_OFF :: 0x0160;
+OA_RING_RX_USED_OFF :: 0x0170;
+OA_RING_GUEST_RAM_OFF :: 0x0200;
+OA_RING_GUEST_RAM_BYTES :: 8192;
+
+// Persistent PD tracker bytes stored in oa_virtio's private .bss (64 bytes):
+//   [0..3]   tx_last_avail (u32 LE)
+//   [4..7]   tx_used_idx   (u32 LE)
+//   [8..11]  rx_last_avail (u32 LE)
+//   [12..15] rx_used_idx   (u32 LE)
+//   [16..19] tx_frames     (u32 LE)
+//   [20..23] rx_frames     (u32 LE)
+//   [24..27] dropped       (u32 LE)
+//   [28]     initialized   (u8)
+OA_VSTATE_BYTES :: 64;
+
+vr_get_u16 :: (b: [] u8, off: int) -> int #effects(reads, traps) {
+  return cast(int) b[off] + cast(int) b[off + 1] * 256;
+}
+
+vr_get_u32 :: (b: [] u8, off: int) -> int #effects(reads, traps) {
+  return cast(int) b[off]
+       + cast(int) b[off + 1] * 256
+       + cast(int) b[off + 2] * 65536
+       + cast(int) b[off + 3] * 16777216;
+}
+
+vr_put_u32 :: (b: [] u8, off: int, v: int) #effects(writes, traps) {
+  u := cast,trunc(u32) v;
+  b[off] = cast,trunc(u8) (u & 0xFF);
+  b[off + 1] = cast,trunc(u8) ((u >> 8) & 0xFF);
+  b[off + 2] = cast,trunc(u8) ((u >> 16) & 0xFF);
+  b[off + 3] = cast,trunc(u8) ((u >> 24) & 0xFF);
+}
+
+err_to_u32 :: (e: VirtqErr) -> u32 #effects(computes) {
+  if e == VirtqErr.ok { return 0; }
+  if e == VirtqErr.invalid_queue_size { return 1; }
+  if e == VirtqErr.empty { return 2; }
+  if e == VirtqErr.desc_oob { return 3; }
+  if e == VirtqErr.chain_cycle_or_too_long { return 4; }
+  if e == VirtqErr.guest_addr_oob { return 5; }
+  if e == VirtqErr.frame_too_large { return 6; }
+  if e == VirtqErr.not_writable { return 7; }
+  if e == VirtqErr.not_readable { return 8; }
+  if e == VirtqErr.indirect_unsupported { return 9; }
+  return 10;
+}
+
+oa_virtio_init :: (vstate: [] u8) -> u32 #export_c #effects(reads, writes, traps) {
+  if vstate.count < OA_VSTATE_BYTES {
+    return 1;
+  }
+  for i: 0..<OA_VSTATE_BYTES { vstate[i] = 0; }
+  con: [1] VirtioConsole;
+  rc := vcon_init(con[..], OA_RING_QSIZE);
+  if rc != VirtqErr.ok {
+    return err_to_u32(rc);
+  }
+  vstate[28] = 1;
+  return 0;
+}
+
+// Pop and validate one guest -> host TX frame from `ring` using `oa-virtio-console.coax`.
+// Returns `(err_code << 16) | (frame_bytes & 0xFFFF)`:
+//   - Upper 16 bits == 0 (`VirtqErr.ok`) on valid frame; bytes copied to `tx_out[0..<frame_bytes]`.
+//   - Upper 16 bits != 0 on malicious/corrupt ring (cycle, OOB desc, OOB guest addr, indirect, bad R/W).
+oa_virtio_pop_tx :: (
+  vstate: [] u8,
+  ring: [] u8,
+  tx_out: [] u8
+) -> u32 #export_c #effects(reads, writes, traps) {
+  if vstate.count < OA_VSTATE_BYTES || vstate[28] != 1 {
+    return (1 << 16);
+  }
+  if ring.count < OA_RING_TOTAL_BYTES || tx_out.count < VIRTQ_MAX_FRAME_BYTES {
+    return (5 << 16);
+  }
+
+  con: [1] VirtioConsole;
+  _ = vcon_init(con[..], OA_RING_QSIZE);
+  con[0].txq.last_avail_idx = vr_get_u32(vstate, 0);
+  con[0].txq.used_idx = vr_get_u32(vstate, 4);
+  con[0].tx_frames = vr_get_u32(vstate, 16);
+  con[0].dropped_invalid = vr_get_u32(vstate, 24);
+
+  // Hydrate TX descriptors & avail ring from untrusted guest shared memory via virtq_parse_desc_le.
+  con[0].txq.avail_idx = vr_get_u32(ring, OA_RING_TX_AVAIL_IDX);
+  for i: 0..<OA_RING_QSIZE {
+    con[0].txq.desc[i] = virtq_parse_desc_le(ring, OA_RING_TX_DESC_OFF + i * 16);
+    con[0].txq.avail_ring[i] = vr_get_u16(ring, OA_RING_TX_AVAIL_OFF + i * 2);
+  }
+
+  guest_mem := ring[OA_RING_GUEST_RAM_OFF..<OA_RING_GUEST_RAM_OFF + OA_RING_GUEST_RAM_BYTES];
+  res := vcon_handle_tx(con[..], guest_mem);
+
+  // Persist updated consumer indices & stats in oa_virtio's private state.
+  vr_put_u32(vstate, 0, con[0].txq.last_avail_idx);
+  vr_put_u32(vstate, 4, con[0].txq.used_idx);
+  vr_put_u32(vstate, 16, con[0].tx_frames);
+  vr_put_u32(vstate, 24, con[0].dropped_invalid);
+
+  if res.err != VirtqErr.ok {
+    return err_to_u32(res.err) << 16;
+  }
+
+  // Publish consumed descriptor to TX used ring visible to guest.
+  used_slot := (con[0].txq.used_idx - 1 + OA_RING_QSIZE) % OA_RING_QSIZE;
+  ue := con[0].txq.used_ring[used_slot];
+  vr_put_u32(ring, OA_RING_TX_USED_OFF + used_slot * 8, ue.id);
+  vr_put_u32(ring, OA_RING_TX_USED_OFF + used_slot * 8 + 4, ue.len);
+  vr_put_u32(ring, OA_RING_TX_USED_IDX, con[0].txq.used_idx);
+
+  for i: 0..<res.bytes {
+    tx_out[i] = res.data[i];
+  }
+  return cast(u32) res.bytes;
+}
+
+// Scatter validated reply `payload[0..<payload_len]` into guest RX writable descriptor chain
+// via `vcon_send_rx` from `oa-virtio-console.coax`.
+// Returns `(err_code << 16) | (bytes_written & 0xFFFF)`.
+oa_virtio_deliver_rx :: (
+  vstate: [] u8,
+  ring: [] u8,
+  payload: [] u8,
+  payload_len: u32
+) -> u32 #export_c #effects(reads, writes, traps) {
+  if vstate.count < OA_VSTATE_BYTES || vstate[28] != 1 {
+    return (1 << 16);
+  }
+  plen := cast(int) payload_len;
+  if ring.count < OA_RING_TOTAL_BYTES || plen < 0 || plen > payload.count || plen > VIRTQ_MAX_FRAME_BYTES {
+    return (6 << 16);
+  }
+
+  con: [1] VirtioConsole;
+  _ = vcon_init(con[..], OA_RING_QSIZE);
+  con[0].rxq.last_avail_idx = vr_get_u32(vstate, 8);
+  con[0].rxq.used_idx = vr_get_u32(vstate, 12);
+  con[0].rx_frames = vr_get_u32(vstate, 20);
+  con[0].dropped_invalid = vr_get_u32(vstate, 24);
+
+  // Hydrate RX descriptors & avail ring from guest shared memory via virtq_parse_desc_le.
+  con[0].rxq.avail_idx = vr_get_u32(ring, OA_RING_RX_AVAIL_IDX);
+  for i: 0..<OA_RING_QSIZE {
+    con[0].rxq.desc[i] = virtq_parse_desc_le(ring, OA_RING_RX_DESC_OFF + i * 16);
+    con[0].rxq.avail_ring[i] = vr_get_u16(ring, OA_RING_RX_AVAIL_OFF + i * 2);
+  }
+
+  guest_mem := ring[OA_RING_GUEST_RAM_OFF..<OA_RING_GUEST_RAM_OFF + OA_RING_GUEST_RAM_BYTES];
+  res := vcon_send_rx(con[..], guest_mem, payload[0..<plen]);
+
+  vr_put_u32(vstate, 8, con[0].rxq.last_avail_idx);
+  vr_put_u32(vstate, 12, con[0].rxq.used_idx);
+  vr_put_u32(vstate, 20, con[0].rx_frames);
+  vr_put_u32(vstate, 24, con[0].dropped_invalid);
+
+  if res.err != VirtqErr.ok {
+    return err_to_u32(res.err) << 16;
+  }
+
+  used_slot := (con[0].rxq.used_idx - 1 + OA_RING_QSIZE) % OA_RING_QSIZE;
+  ue := con[0].rxq.used_ring[used_slot];
+  vr_put_u32(ring, OA_RING_RX_USED_OFF + used_slot * 8, ue.id);
+  vr_put_u32(ring, OA_RING_RX_USED_OFF + used_slot * 8 + 4, ue.len);
+  vr_put_u32(ring, OA_RING_RX_USED_IDX, con[0].rxq.used_idx);
+
+  return cast(u32) res.bytes;
+}
+
+oa_virtio_dropped_count :: (vstate: [] u8) -> u32 #export_c #effects(reads, traps) {
+  if vstate.count < OA_VSTATE_BYTES { return 0; }
+  return cast(u32) vr_get_u32(vstate, 24);
+}
+
+// ---- Unit checks verified by `coax test` ----
+
+write_desc_le :: (ring: [] u8, base: int, idx: int, addr: int, dlen: int, flags: int, next: int) #effects(writes, traps) {
+  off := base + idx * 16;
+  vr_put_u32(ring, off, addr);
+  vr_put_u32(ring, off + 4, 0);
+  vr_put_u32(ring, off + 8, dlen);
+  ring[off + 12] = cast,trunc(u8) (flags & 0xFF);
+  ring[off + 13] = cast,trunc(u8) ((flags >> 8) & 0xFF);
+  ring[off + 14] = cast,trunc(u8) (next & 0xFF);
+  ring[off + 15] = cast,trunc(u8) ((next >> 8) & 0xFF);
+}
+
+#test "seL4 virtio PD wrapper performs scatter-gather TX/RX and drops malicious rings" {
+  vstate: [OA_VSTATE_BYTES] u8;
+  ring: [OA_RING_TOTAL_BYTES] u8;
+  tx_out: [VIRTQ_MAX_FRAME_BYTES] u8;
+  #assert oa_virtio_init(vstate[..]) == 0;
+
+  // 2-descriptor TX scatter-gather: "sel4-" + "rpc!"
+  msg := "sel4-rpc!";
+  for i: 0..<5 { ring[OA_RING_GUEST_RAM_OFF + 32 + i] = msg[i]; }
+  for i: 0..<4 { ring[OA_RING_GUEST_RAM_OFF + 96 + i] = msg[5 + i]; }
+  write_desc_le(ring[..], OA_RING_TX_DESC_OFF, 0, 32, 5, VIRTQ_DESC_F_NEXT, 1);
+  write_desc_le(ring[..], OA_RING_TX_DESC_OFF, 1, 96, 4, 0, 0);
+  ring[OA_RING_TX_AVAIL_OFF] = 0;
+  vr_put_u32(ring[..], OA_RING_TX_AVAIL_IDX, 1);
+
+  rc := oa_virtio_pop_tx(vstate[..], ring[..], tx_out[..]);
+  #assert (rc >> 16) == 0 && (rc & 0xFFFF) == 9;
+  #assert cast(string) tx_out[0..<9] == "sel4-rpc!";
+  #assert vr_get_u32(ring[..], OA_RING_TX_USED_IDX) == 1;
+
+  // 2-descriptor RX scatter-gather reply: "signed!"
+  write_desc_le(ring[..], OA_RING_RX_DESC_OFF, 2, 256, 3, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 3);
+  write_desc_le(ring[..], OA_RING_RX_DESC_OFF, 3, 512, 8, VIRTQ_DESC_F_WRITE, 0);
+  ring[OA_RING_RX_AVAIL_OFF] = 2;
+  vr_put_u32(ring[..], OA_RING_RX_AVAIL_IDX, 1);
+
+  rep: [7] u8;
+  rs := "signed!";
+  for i: 0..<7 { rep[i] = rs[i]; }
+  rrc := oa_virtio_deliver_rx(vstate[..], ring[..], rep[..], 7);
+  #assert (rrc >> 16) == 0 && (rrc & 0xFFFF) == 7;
+  #assert cast(string) ring[OA_RING_GUEST_RAM_OFF + 256 ..< OA_RING_GUEST_RAM_OFF + 259] == "sig";
+  #assert cast(string) ring[OA_RING_GUEST_RAM_OFF + 512 ..< OA_RING_GUEST_RAM_OFF + 516] == "ned!";
+
+  // Malicious self-loop descriptor cycle rejected with VirtqErr.chain_cycle_or_too_long (4)
+  write_desc_le(ring[..], OA_RING_TX_DESC_OFF, 4, 0, 16, VIRTQ_DESC_F_NEXT, 4);
+  ring[OA_RING_TX_AVAIL_OFF + 2] = 4;
+  vr_put_u32(ring[..], OA_RING_TX_AVAIL_IDX, 2);
+  bad_rc := oa_virtio_pop_tx(vstate[..], ring[..], tx_out[..]);
+  #assert (bad_rc >> 16) == 4 && oa_virtio_dropped_count(vstate[..]) == 1;
+}
