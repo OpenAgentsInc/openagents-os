@@ -70,9 +70,9 @@ On workstations with **both an integrated GPU (e.g., Intel UHD 770) and a discre
 
 Check these four hardware realities before dual-booting or cutting over any workstation:
 
-1. **16 GB vs 24 GB VRAM Model Tiering:**
-   - **24 GB VRAM (RTX 3090 / 4090):** Fits `Qwen4-35B-A3B Q4_K_M` (~20.5 GB) with large FP16 KV cache directly in VRAM.
-   - **16 GB VRAM (RTX 4080 / 4080 Super):** `Q4_K_M` (~20.5 GB) exceeds VRAM. Use either `Qwen4-35B-A3B IQ2_XXS`/`IQ2_XS` (~11–13 GB) with **zero-VRAM host-pinned PLE in system RAM** (supported by `psionic/lib/qwen4/kernels-cuda.coax`), or a 9B–14B `Q4_K_M` model (~6–10 GB) with 32K–64K FP16 KV cache.
+1. **16 GB vs 24 GB VRAM — Full Normal Qwen4 via 3-Tier Expert Streaming:**
+   - **24 GB VRAM (RTX 3090 / 4090):** Full `Qwen4-35B-A3B Q4_K_M` (~20.5 GB) stays 100% resident in VRAM alongside FP16 KV cache.
+   - **16 GB VRAM + large RAM/NVMe (e.g., RTX 4080 + 125 GiB RAM + PCIe 4.0 NVMe):** Still runs **full normal `Qwen4-35B-A3B Q4_K_M`** (no forced downgrade to `IQ2` or smaller models) via Psionic's bit-preserving 3-tier placement (`ch096` decayed-heat VRAM hot-expert cache + `psionic/platform/qwen4-cuda.c` zero-VRAM host-pinned PLE + async `0xC7B5` PCIe DMA streaming of overflow experts from host RAM, scaling to NVMe via `expert-stream.coax` for >125 GB MoEs).
 2. **WiFi-Only Hosts Lose Remote Access in Bare-Metal Mode:**
    - Bare-metal Profile A does not implement WiFi/WPA3 or Tailscale. On WiFi-only boxes, only boot bare-metal on hardware when physically at the desk (or use VFIO inside QEMU/OVMF remotely).
    - For bare-metal LAN OpenAI/SSE serving, use a wired NIC (`virtio-net` in QEMU, Intel `e1000`/`e1000e`/`i210`, or Realtek `RTL8125` once its Ring-0 DMA ring shim lands).

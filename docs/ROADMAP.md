@@ -14,7 +14,7 @@ flowchart TD
     I4["#4 M1: oa-signer (TPM2 Nostr/wallet custody)"]
     I5["#5 M2: Coax GA10x/AD10x bare-metal GPU driver + R610 oracle"]
     I6["#6 M2: Offline .coaxgpu packer + #authority SASS verifier"]
-    I7["#7 M3: Bare-metal Psionic Qwen4 + BlockIO GGUF + VRAM auto-sizer"]
+    I7["#7 M3: Bare-metal full Qwen4 + 3-tier VRAM/RAM/NVMe expert streaming"]
     I8["#8 M3: Self-evolving #script VM + split-pane GOP WM + Ring-0 HTTP/SSE"]
     I9["#9 M4: KVM microVM workrooms + Flue durable settlement"]
     I10["#10 M5: Zero-copy oa-compositor (#lease, multi-card, virtio-gpu) + media daemons"]
@@ -68,7 +68,7 @@ flowchart TD
 
 | Order | Issue | Milestone | Cross-Repo Prereq | Track |
 |---:|---|---|---|---|
-| 8 | **#7** Bare-metal Psionic Qwen4 over `gpu_ops` + `>4 GiB` BlockIO GGUF + 16 GB/24 GB VRAM auto-sizer | M3 | #5, #6 | Bare |
+| 8 | **#7** Bare-metal full `Qwen4-35B-A3B` (`Q4_K_M`) over `gpu_ops` + 3-tier VRAM/RAM/NVMe expert streaming (`ch096`/`ch191`) + `>4 GiB` BlockIO GGUF | M3 | #5, #6 | Bare |
 | 9 | **#8** Self-evolving live OS loop: freestanding `#script` VM + split-pane GOP WM/HUD + Ring-0 HTTP/SSE | M3 | #1, #7 | Bare / Shared |
 | 10 | **#10** Revived zero-copy `oa-compositor` (`#lease` Vulkan/DMABUF, per-head multi-card rotation, `virtio-gpu`, `desk-control-v2`) + media daemons | M5 | `OpenAgentsInc/coax` (`#lease`), #2, #9 | Linux / Display |
 | 11 | **#11** Immutable A/B NixOS appliance (`image.repart` + TPM2 LUKS `/home` + `systemd-sysupdate` rollback) | M5 | #3, #10 | Linux / Nix |

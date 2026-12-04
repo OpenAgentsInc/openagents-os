@@ -82,14 +82,17 @@ Instead of hand-assembling tens of thousands of lines of raw SASS, **all compute
 
 ---
 
-## 5. VRAM Auto-Sizing & Cooperative Execution Loop
+## 5. Full Qwen4-35B-A3B via 3-Tier VRAM / RAM / NVMe Expert Streaming & Cooperative Loop
 
-### 5.1 Auto-VRAM Policy (16 GB vs 24 GB GPUs)
+### 5.1 Full-Quality 3-Tier Residency (No Forced Quant Downgrade on 16 GB GPUs)
 
-At startup, `llm_ops.init` queries actual usable VRAM (`m1_usable_fb` minus WPR2/GSP/channel overhead) and configures Qwen4 automatically:
+Rather than forcing 16 GB GPUs (like RTX 4080) down to lossy `IQ2` or smaller models, `llm_ops.init` runs **full normal `Qwen4-35B-A3B` (`Q4_K_M`, ~20.5 GB, or larger MoEs)** on any `>= 16 GB` GPU by reusing Psionic's exact bit-preserving tiering architecture (`psionic/lib/expert-stream.coax` Ch. 191, `ch096` decayed-heat cache, `ch100`/`ch101` `#authority` tier planner, and `psionic/platform/qwen4-cuda.c`'s hybrid MoE + zero-VRAM PLE pipeline):
 
-- **24 GB class (RTX 3090 / 4090):** `Qwen4-35B-A3B Q4_K_M` (~20.5 GB) in VRAM + auto-scaled FP16 KV cache (`64K → 32K → 16K → 8K → 4K`).
-- **16 GB class (RTX 4080):** `Qwen4-35B-A3B IQ2_XXS`/`IQ2_XS` (~11–13 GB) in VRAM + **zero-VRAM host-pinned PLE** in coherent system RAM (`psionic/lib/qwen4/ple.coax`), OR 9B–14B `Q4_K_M` (~6–10 GB) with 32K–64K FP16 KV cache.
+1. **Tier 0 — GPU VRAM (always resident):** 100% of dense/attention/Gated DeltaNet/router/shared-expert weights + FP16 KV cache (auto-scaled `64K → 32K → 16K → 8K`) + a **hot-expert VRAM cache** holding the highest-heat routed experts (~60–70% of all Qwen4 `Q4_K_M` experts on a 16 GB card; 100% resident on 24 GB cards).
+2. **Tier 1 — Coherent Pinned System RAM (PCIe DMA via `0xC7B5`):** Zero-VRAM Layer-1 (`blk.1`) PLE table + overflow/cold routed MoE experts kept in host RAM (coherent GMMU aperture 2), streaming only the active top-K routed experts per token into GPU staging buffers (`d_exp_remap_ids`) asynchronously on the `0xC7B5` DMA Copy channel overlapped with compute on `0xC7C0`/`0xC9C0`.
+3. **Tier 2 — NVMe / BlockIO Streaming (for checkpoints exceeding RAM, e.g., 100B–500B+ MoEs):** Cold experts beyond host RAM stream on-demand from raw GPT `COAX-MODEL-DATA` via `EFI_BLOCK_IO_PROTOCOL` / bare-metal NVMe queue (or Linux `io_uring`/direct I/O on Profile B), governed by `expert-stream.coax`'s decayed-frequency heat policy (`1,024 heat/use`, `9/10` decay per 256 tokens, `4 * incoming > 5 * coldest + 4,096` admission hysteresis, next-layer prefetch).
+
+**Bit-exactness invariant (Psionic Ch. 96):** Tier placement changes *where* an expert's bytes live, never its route weight or arithmetic — tiered 16 GB execution must produce bit-identical tokens to full-VRAM 24 GB execution.
 
 ### 5.2 Cooperative Main Loop (Zero UI Freeze During Generation)
 
