@@ -1,0 +1,517 @@
+// OpenAgents OS: Host configuration admission policy (#authority).
+// Validates typed host specifications before rendering canonical
+// `openagents.os.host.v1` JSON or generating NixOS capability grants:
+//   - Profile (`build_host = 0`, `workstation = 1`)
+//   - RFC-1123 lowercase hostname (1..63 ASCII `[a-z0-9-]`, no leading/trailing `-`)
+//   - Primary normal user (1..32 ASCII `[a-z][a-z0-9_-]*`, never `root`)
+//   - Monitor rotation (`0`, `90`, `180`, `270`), screen count (`0..8` build_host,
+//     `1..8` workstation), positive geometry, and unique non-empty monitor names
+//   - Security defaults: `wheel_needs_password == true`, `git_safe_wildcard == false`,
+//     loopback-only control port (`1024..65535`) never exposed in allowed TCP ports,
+//     and duplicate TCP port rejection
+//   - Power & resource bounds: CPU RAPL watts (`35..250`), `max_perf_pct` (`50..100`),
+//     GPU serving share (`50..100`), disk floor (`>= 40 GiB`), VM RAM/CPU budgets (`>= 1`),
+//     max concurrent VMs (`1..64`), bounded `TasksMax`/`MemoryMax`, and boot counting tries.
+#authority;
+
+HOST_PROFILE_BUILD_HOST :: 0;
+HOST_PROFILE_WORKSTATION :: 1;
+
+HOST_HOSTNAME_MAX :: 63;
+HOST_USER_MAX :: 32;
+
+HOST_MAX_SCREENS :: 8;
+HOST_MAX_PORTS :: 32;
+
+HOST_TCP_PORT_MIN :: 1;
+HOST_CONTROL_PORT_MIN :: 1024;
+HOST_PORT_MAX :: 65535;
+
+HOST_CPU_WATTS_MIN :: 35;
+HOST_CPU_WATTS_MAX :: 250;
+HOST_MAX_PERF_MIN :: 50;
+HOST_MAX_PERF_MAX :: 100;
+HOST_GPU_SERVING_MIN :: 50;
+HOST_GPU_SERVING_MAX :: 100;
+
+HOST_DISK_FLOOR_MIN_GB :: 40;
+HOST_MIN_VM_RAM_GB :: 1;
+HOST_MIN_VM_CPUS :: 1;
+HOST_MAX_VMS_LIMIT :: 64;
+HOST_MIN_TASKS_MAX :: 256;
+HOST_MIN_MEMORY_MAX_GB :: 2;
+
+HOST_BOOT_TRIES_MIN :: 1;
+HOST_BOOT_TRIES_MAX :: 10;
+
+HostVerdict :: enum u8 {
+  admit = 0;
+  invalid_profile = 1;
+  invalid_hostname = 2;
+  invalid_user = 3;
+  invalid_screen_count = 4;
+  invalid_screen_name = 5;
+  duplicate_screen_name = 6;
+  invalid_screen_rotation = 7;
+  invalid_screen_geometry = 8;
+  insecure_wheel_nopass = 9;
+  insecure_git_wildcard = 10;
+  invalid_control_port = 11;
+  control_port_exposed = 12;
+  invalid_tcp_port = 13;
+  duplicate_tcp_port = 14;
+  invalid_cpu_watts = 15;
+  invalid_max_perf_pct = 16;
+  invalid_gpu_serving_pct = 17;
+  invalid_disk_floor = 18;
+  invalid_vm_budget = 19;
+  invalid_resource_limits = 20;
+  invalid_boot_tries = 21;
+}
+
+HpScreen :: struct {
+  name: string;
+  width: int;
+  height: int;
+  refresh_hz: int;
+  rotation: int;
+}
+
+HpPower :: struct {
+  cpu_rapl_watts: int;
+  cpu_max_perf_pct: int;
+  gpu_serving_pct: int;
+}
+
+HpIsolation :: struct {
+  disk_floor_gb: int;
+  vm_ram_gb: int;
+  vm_cpus: int;
+  max_vms: int;
+  tasks_max: int;
+  memory_max_gb: int;
+  vsock_rpc_port: int;
+  vsock_egress_port: int;
+}
+
+HpSecurity :: struct {
+  wheel_needs_password: bool;
+  git_safe_wildcard: bool;
+  control_port: int;
+}
+
+HpUpdates :: struct {
+  boot_tries: int;
+}
+
+hp_profile_valid :: (profile: int) -> bool #effects(computes) {
+  return profile == HOST_PROFILE_BUILD_HOST || profile == HOST_PROFILE_WORKSTATION;
+}
+
+hp_hostname_valid :: (name: string) -> bool #effects(reads, traps) {
+  if name.count < 1 || name.count > HOST_HOSTNAME_MAX { return false; }
+  if name[0] == '-' || name[name.count - 1] == '-' { return false; }
+  for i: 0..<name.count {
+    c := name[i];
+    is_lower := c >= 'a' && c <= 'z';
+    is_digit := c >= '0' && c <= '9';
+    if !is_lower && !is_digit && c != '-' { return false; }
+  }
+  return true;
+}
+
+hp_user_valid :: (user: string) -> bool #effects(reads, traps) {
+  if user.count < 1 || user.count > HOST_USER_MAX { return false; }
+  if user == "root" { return false; }
+  first := user[0];
+  if first < 'a' || first > 'z' { return false; }
+  for i: 1..<user.count {
+    c := user[i];
+    is_lower := c >= 'a' && c <= 'z';
+    is_digit := c >= '0' && c <= '9';
+    if !is_lower && !is_digit && c != '-' && c != '_' { return false; }
+  }
+  return true;
+}
+
+hp_rotation_valid :: (deg: int) -> bool #effects(computes) {
+  return deg == 0 || deg == 90 || deg == 180 || deg == 270;
+}
+
+hp_screen_count_valid :: (profile: int, count: int) -> bool #effects(computes) {
+  if !hp_profile_valid(profile) { return false; }
+  min_screens := ifx profile == HOST_PROFILE_WORKSTATION then 1 else 0;
+  return count >= min_screens && count <= HOST_MAX_SCREENS;
+}
+
+hp_control_port_valid :: (port: int) -> bool #effects(computes) {
+  return port >= HOST_CONTROL_PORT_MIN && port <= HOST_PORT_MAX;
+}
+
+hp_validate_screens :: (profile: int, screens: [] const HpScreen) -> HostVerdict #effects(reads, traps) {
+  if !hp_screen_count_valid(profile, screens.count) {
+    return HostVerdict.invalid_screen_count;
+  }
+  for i: 0..<screens.count {
+    s := screens[i];
+    if s.name.count < 1 { return HostVerdict.invalid_screen_name; }
+    if !hp_rotation_valid(s.rotation) { return HostVerdict.invalid_screen_rotation; }
+    if s.width <= 0 || s.height <= 0 || s.refresh_hz <= 0 {
+      return HostVerdict.invalid_screen_geometry;
+    }
+    for j: i + 1..<screens.count {
+      if s.name == screens[j].name { return HostVerdict.duplicate_screen_name; }
+    }
+  }
+  return HostVerdict.admit;
+}
+
+hp_validate_security :: (security: HpSecurity, allowed_tcp_ports: [] const int) -> HostVerdict #effects(reads, traps) {
+  if !security.wheel_needs_password { return HostVerdict.insecure_wheel_nopass; }
+  if security.git_safe_wildcard { return HostVerdict.insecure_git_wildcard; }
+  if !hp_control_port_valid(security.control_port) { return HostVerdict.invalid_control_port; }
+  if allowed_tcp_ports.count > HOST_MAX_PORTS { return HostVerdict.invalid_tcp_port; }
+  for i: 0..<allowed_tcp_ports.count {
+    p := allowed_tcp_ports[i];
+    if p < HOST_TCP_PORT_MIN || p > HOST_PORT_MAX { return HostVerdict.invalid_tcp_port; }
+    if p == security.control_port { return HostVerdict.control_port_exposed; }
+    for j: i + 1..<allowed_tcp_ports.count {
+      if p == allowed_tcp_ports[j] { return HostVerdict.duplicate_tcp_port; }
+    }
+  }
+  return HostVerdict.admit;
+}
+
+hp_validate_power :: (power: HpPower) -> HostVerdict #effects(computes) {
+  if power.cpu_rapl_watts < HOST_CPU_WATTS_MIN || power.cpu_rapl_watts > HOST_CPU_WATTS_MAX {
+    return HostVerdict.invalid_cpu_watts;
+  }
+  if power.cpu_max_perf_pct < HOST_MAX_PERF_MIN || power.cpu_max_perf_pct > HOST_MAX_PERF_MAX {
+    return HostVerdict.invalid_max_perf_pct;
+  }
+  if power.gpu_serving_pct < HOST_GPU_SERVING_MIN || power.gpu_serving_pct > HOST_GPU_SERVING_MAX {
+    return HostVerdict.invalid_gpu_serving_pct;
+  }
+  return HostVerdict.admit;
+}
+
+hp_validate_isolation :: (iso: HpIsolation) -> HostVerdict #effects(computes) {
+  if iso.disk_floor_gb < HOST_DISK_FLOOR_MIN_GB { return HostVerdict.invalid_disk_floor; }
+  if iso.vm_ram_gb < HOST_MIN_VM_RAM_GB || iso.vm_cpus < HOST_MIN_VM_CPUS {
+    return HostVerdict.invalid_vm_budget;
+  }
+  if iso.max_vms < 1 || iso.max_vms > HOST_MAX_VMS_LIMIT {
+    return HostVerdict.invalid_vm_budget;
+  }
+  if iso.tasks_max < HOST_MIN_TASKS_MAX || iso.memory_max_gb < HOST_MIN_MEMORY_MAX_GB {
+    return HostVerdict.invalid_resource_limits;
+  }
+  if !hp_control_port_valid(iso.vsock_rpc_port) || !hp_control_port_valid(iso.vsock_egress_port) {
+    return HostVerdict.invalid_resource_limits;
+  }
+  if iso.vsock_rpc_port == iso.vsock_egress_port {
+    return HostVerdict.invalid_resource_limits;
+  }
+  return HostVerdict.admit;
+}
+
+hp_validate_updates :: (updates: HpUpdates) -> HostVerdict #effects(computes) {
+  if updates.boot_tries < HOST_BOOT_TRIES_MIN || updates.boot_tries > HOST_BOOT_TRIES_MAX {
+    return HostVerdict.invalid_boot_tries;
+  }
+  return HostVerdict.admit;
+}
+
+hp_validate_host :: (
+  profile: int,
+  hostname: string,
+  primary_user: string,
+  screens: [] const HpScreen,
+  power: HpPower,
+  iso: HpIsolation,
+  security: HpSecurity,
+  allowed_tcp_ports: [] const int,
+  updates: HpUpdates
+) -> HostVerdict #effects(reads, traps) {
+  if !hp_profile_valid(profile) { return HostVerdict.invalid_profile; }
+  if !hp_hostname_valid(hostname) { return HostVerdict.invalid_hostname; }
+  if !hp_user_valid(primary_user) { return HostVerdict.invalid_user; }
+  sv := hp_validate_screens(profile, screens);
+  if sv != HostVerdict.admit { return sv; }
+  secv := hp_validate_security(security, allowed_tcp_ports);
+  if secv != HostVerdict.admit { return secv; }
+  pv := hp_validate_power(power);
+  if pv != HostVerdict.admit { return pv; }
+  iv := hp_validate_isolation(iso);
+  if iv != HostVerdict.admit { return iv; }
+  return hp_validate_updates(updates);
+}
+
+#test "profile validation accepts build_host and workstation only" {
+  #assert hp_profile_valid(HOST_PROFILE_BUILD_HOST);
+  #assert hp_profile_valid(HOST_PROFILE_WORKSTATION);
+  #assert !hp_profile_valid(-1);
+  #assert !hp_profile_valid(2);
+  #assert HOST_PROFILE_BUILD_HOST == 0 && HOST_PROFILE_WORKSTATION == 1;
+}
+
+#test "hostname validation enforces length, charset, and hyphen rules" {
+  #assert hp_hostname_valid("a");
+  #assert hp_hostname_valid("z");
+  #assert hp_hostname_valid("0");
+  #assert hp_hostname_valid("9");
+  #assert hp_hostname_valid("example-workstation-01");
+  #assert hp_hostname_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 63
+  #assert !hp_hostname_valid("");
+  #assert !hp_hostname_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 64
+  #assert !hp_hostname_valid("-abc");
+  #assert !hp_hostname_valid("abc-");
+  #assert !hp_hostname_valid("-");
+  #assert !hp_hostname_valid("Abc");
+  #assert !hp_hostname_valid("ab`c"); // 'a' - 1
+  #assert !hp_hostname_valid("ab{c"); // 'z' + 1
+  #assert !hp_hostname_valid("ab/c"); // '0' - 1
+  #assert !hp_hostname_valid("ab:c"); // '9' + 1
+  #assert !hp_hostname_valid("ab_c");
+  #assert !hp_hostname_valid("ab.c");
+}
+
+#test "user validation enforces normal non-root POSIX names" {
+  #assert hp_user_valid("a");
+  #assert hp_user_valid("z");
+  #assert hp_user_valid("pilot");
+  #assert hp_user_valid("pilot_09-az");
+  #assert hp_user_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 32
+  #assert !hp_user_valid("");
+  #assert !hp_user_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 33
+  #assert !hp_user_valid("root");
+  #assert !hp_user_valid("0pilot");
+  #assert !hp_user_valid("`pilot"); // 'a' - 1
+  #assert !hp_user_valid("{pilot"); // 'z' + 1
+  #assert !hp_user_valid("p`ilot");
+  #assert !hp_user_valid("p{ilot");
+  #assert !hp_user_valid("p/ilot");
+  #assert !hp_user_valid("p:ilot");
+  #assert !hp_user_valid("p.ilot");
+  #assert !hp_user_valid("Pilot");
+}
+
+#test "rotation and screen count bounds" {
+  #assert hp_rotation_valid(0);
+  #assert hp_rotation_valid(90);
+  #assert hp_rotation_valid(180);
+  #assert hp_rotation_valid(270);
+  #assert !hp_rotation_valid(-90);
+  #assert !hp_rotation_valid(45);
+  #assert !hp_rotation_valid(360);
+
+  #assert hp_screen_count_valid(HOST_PROFILE_BUILD_HOST, 0);
+  #assert hp_screen_count_valid(HOST_PROFILE_BUILD_HOST, 1);
+  #assert hp_screen_count_valid(HOST_PROFILE_BUILD_HOST, 8);
+  #assert !hp_screen_count_valid(HOST_PROFILE_BUILD_HOST, -1);
+  #assert !hp_screen_count_valid(HOST_PROFILE_BUILD_HOST, 9);
+
+  #assert !hp_screen_count_valid(HOST_PROFILE_WORKSTATION, 0);
+  #assert hp_screen_count_valid(HOST_PROFILE_WORKSTATION, 1);
+  #assert hp_screen_count_valid(HOST_PROFILE_WORKSTATION, 8);
+  #assert !hp_screen_count_valid(HOST_PROFILE_WORKSTATION, 9);
+  #assert !hp_screen_count_valid(2, 1);
+}
+
+#test "screen validation rejects bad geometry, rotation, empty name, and duplicates" {
+  empty_buf: [1] HpScreen;
+  empty := empty_buf[0..<0];
+  #assert hp_validate_screens(HOST_PROFILE_BUILD_HOST, empty) == HostVerdict.admit;
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, empty) == HostVerdict.invalid_screen_count;
+
+  good := [2] HpScreen.[
+    HpScreen.{ name = "DP-1", width = 3840, height = 2160, refresh_hz = 120, rotation = 0 },
+    HpScreen.{ name = "HDMI-A-1", width = 2560, height = 1440, refresh_hz = 60, rotation = 90 }
+  ];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, good[..]) == HostVerdict.admit;
+
+  minimal := [1] HpScreen.[HpScreen.{ name = "a", width = 1, height = 1, refresh_hz = 1, rotation = 0 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, minimal[..]) == HostVerdict.admit;
+
+  dup := [2] HpScreen.[
+    HpScreen.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 0 },
+    HpScreen.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 180 }
+  ];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, dup[..]) == HostVerdict.duplicate_screen_name;
+
+  dup3 := [3] HpScreen.[
+    HpScreen.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 0 },
+    HpScreen.{ name = "DP-2", width = 1920, height = 1080, refresh_hz = 60, rotation = 90 },
+    HpScreen.{ name = "DP-2", width = 1920, height = 1080, refresh_hz = 60, rotation = 270 }
+  ];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, dup3[..]) == HostVerdict.duplicate_screen_name;
+
+  bad_name := [1] HpScreen.[HpScreen.{ name = "", width = 1920, height = 1080, refresh_hz = 60, rotation = 0 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, bad_name[..]) == HostVerdict.invalid_screen_name;
+
+  bad_rot := [1] HpScreen.[HpScreen.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 45 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, bad_rot[..]) == HostVerdict.invalid_screen_rotation;
+
+  bad_w := [1] HpScreen.[HpScreen.{ name = "DP-1", width = 0, height = 1080, refresh_hz = 60, rotation = 0 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, bad_w[..]) == HostVerdict.invalid_screen_geometry;
+
+  bad_h := [1] HpScreen.[HpScreen.{ name = "DP-1", width = 1920, height = 0, refresh_hz = 60, rotation = 0 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, bad_h[..]) == HostVerdict.invalid_screen_geometry;
+
+  bad_hz := [1] HpScreen.[HpScreen.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 0, rotation = 0 }];
+  #assert hp_validate_screens(HOST_PROFILE_WORKSTATION, bad_hz[..]) == HostVerdict.invalid_screen_geometry;
+}
+
+#test "security validation enforces sudo password, git safety, loopback port, and unique TCP ports" {
+  ok_sec := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 18420 };
+  ok_ports := [2] int.[1, 65535];
+  #assert hp_validate_security(ok_sec, ok_ports[..]) == HostVerdict.admit;
+
+  edge_low := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 1024 };
+  edge_high := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 65535 };
+  none_buf: [1] int;
+  none := none_buf[0..<0];
+  #assert hp_validate_security(edge_low, none) == HostVerdict.admit;
+  #assert hp_validate_security(edge_high, none) == HostVerdict.admit;
+
+  bad_wheel := HpSecurity.{ wheel_needs_password = false, git_safe_wildcard = false, control_port = 18420 };
+  #assert hp_validate_security(bad_wheel, none) == HostVerdict.insecure_wheel_nopass;
+
+  bad_git := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = true, control_port = 18420 };
+  #assert hp_validate_security(bad_git, none) == HostVerdict.insecure_git_wildcard;
+
+  low_ctrl := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 1023 };
+  high_ctrl := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 65536 };
+  #assert hp_validate_security(low_ctrl, none) == HostVerdict.invalid_control_port;
+  #assert hp_validate_security(high_ctrl, none) == HostVerdict.invalid_control_port;
+
+  exposed := [2] int.[22, 18420];
+  #assert hp_validate_security(ok_sec, exposed[..]) == HostVerdict.control_port_exposed;
+
+  bad_p0 := [1] int.[0];
+  bad_pmax := [1] int.[65536];
+  #assert hp_validate_security(ok_sec, bad_p0[..]) == HostVerdict.invalid_tcp_port;
+  #assert hp_validate_security(ok_sec, bad_pmax[..]) == HostVerdict.invalid_tcp_port;
+
+  dup_ports := [3] int.[22, 443, 443];
+  #assert hp_validate_security(ok_sec, dup_ports[..]) == HostVerdict.duplicate_tcp_port;
+
+  max_ports: [32] int;
+  for i: 0..<32 { max_ports[i] = 2000 + i; }
+  #assert hp_validate_security(ok_sec, max_ports[..]) == HostVerdict.admit;
+
+  too_many: [33] int;
+  for i: 0..<33 { too_many[i] = 2000 + i; }
+  #assert hp_validate_security(ok_sec, too_many[..]) == HostVerdict.invalid_tcp_port;
+}
+
+#test "power, isolation, and update bounds" {
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 35, cpu_max_perf_pct = 50, gpu_serving_pct = 50 }) == HostVerdict.admit;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 250, cpu_max_perf_pct = 100, gpu_serving_pct = 100 }) == HostVerdict.admit;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 34, cpu_max_perf_pct = 88, gpu_serving_pct = 70 }) == HostVerdict.invalid_cpu_watts;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 251, cpu_max_perf_pct = 88, gpu_serving_pct = 70 }) == HostVerdict.invalid_cpu_watts;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 125, cpu_max_perf_pct = 49, gpu_serving_pct = 70 }) == HostVerdict.invalid_max_perf_pct;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 125, cpu_max_perf_pct = 101, gpu_serving_pct = 70 }) == HostVerdict.invalid_max_perf_pct;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 125, cpu_max_perf_pct = 88, gpu_serving_pct = 49 }) == HostVerdict.invalid_gpu_serving_pct;
+  #assert hp_validate_power(HpPower.{ cpu_rapl_watts = 125, cpu_max_perf_pct = 88, gpu_serving_pct = 101 }) == HostVerdict.invalid_gpu_serving_pct;
+
+  iso_ok := HpIsolation.{
+    disk_floor_gb = 40, vm_ram_gb = 1, vm_cpus = 1, max_vms = 1,
+    tasks_max = 256, memory_max_gb = 2, vsock_rpc_port = 1024, vsock_egress_port = 65535
+  };
+  #assert hp_validate_isolation(iso_ok) == HostVerdict.admit;
+
+  iso_max := HpIsolation.{
+    disk_floor_gb = 100, vm_ram_gb = 8, vm_cpus = 4, max_vms = 64,
+    tasks_max = 4096, memory_max_gb = 64, vsock_rpc_port = 10420, vsock_egress_port = 10421
+  };
+  #assert hp_validate_isolation(iso_max) == HostVerdict.admit;
+
+  bad_iso := iso_ok; bad_iso.disk_floor_gb = 39;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_disk_floor;
+  bad_iso = iso_ok; bad_iso.vm_ram_gb = 0;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_vm_budget;
+  bad_iso = iso_ok; bad_iso.vm_cpus = 0;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_vm_budget;
+  bad_iso = iso_ok; bad_iso.max_vms = 0;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_vm_budget;
+  bad_iso = iso_ok; bad_iso.max_vms = 65;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_vm_budget;
+  bad_iso = iso_ok; bad_iso.tasks_max = 255;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_resource_limits;
+  bad_iso = iso_ok; bad_iso.memory_max_gb = 1;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_resource_limits;
+  bad_iso = iso_ok; bad_iso.vsock_rpc_port = 1023;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_resource_limits;
+  bad_iso = iso_ok; bad_iso.vsock_egress_port = 65536;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_resource_limits;
+  bad_iso = iso_ok; bad_iso.vsock_egress_port = bad_iso.vsock_rpc_port;
+  #assert hp_validate_isolation(bad_iso) == HostVerdict.invalid_resource_limits;
+
+  #assert hp_validate_updates(HpUpdates.{ boot_tries = 1 }) == HostVerdict.admit;
+  #assert hp_validate_updates(HpUpdates.{ boot_tries = 10 }) == HostVerdict.admit;
+  #assert hp_validate_updates(HpUpdates.{ boot_tries = 0 }) == HostVerdict.invalid_boot_tries;
+  #assert hp_validate_updates(HpUpdates.{ boot_tries = 11 }) == HostVerdict.invalid_boot_tries;
+}
+
+#test "top-level host validation wires every sub-policy" {
+  screens := [1] HpScreen.[HpScreen.{ name = "DP-1", width = 3840, height = 2160, refresh_hz = 120, rotation = 0 }];
+  power := HpPower.{ cpu_rapl_watts = 125, cpu_max_perf_pct = 88, gpu_serving_pct = 70 };
+  iso := HpIsolation.{
+    disk_floor_gb = 40, vm_ram_gb = 4, vm_cpus = 2, max_vms = 8,
+    tasks_max = 4096, memory_max_gb = 32, vsock_rpc_port = 10420, vsock_egress_port = 10421
+  };
+  sec := HpSecurity.{ wheel_needs_password = true, git_safe_wildcard = false, control_port = 18420 };
+  ports := [1] int.[22];
+  upd := HpUpdates.{ boot_tries = 3 };
+
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", screens[..], power, iso, sec, ports[..], upd) == HostVerdict.admit;
+  #assert hp_validate_host(9, "example-workstation", "pilot", screens[..], power, iso, sec, ports[..], upd) == HostVerdict.invalid_profile;
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "-bad", "pilot", screens[..], power, iso, sec, ports[..], upd) == HostVerdict.invalid_hostname;
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "root", screens[..], power, iso, sec, ports[..], upd) == HostVerdict.invalid_user;
+
+  empty_buf: [1] HpScreen;
+  empty := empty_buf[0..<0];
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", empty, power, iso, sec, ports[..], upd) == HostVerdict.invalid_screen_count;
+  #assert hp_validate_host(HOST_PROFILE_BUILD_HOST, "example-build-host", "pilot", empty, power, iso, sec, ports[..], upd) == HostVerdict.admit;
+
+  bad_sec := sec; bad_sec.wheel_needs_password = false;
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", screens[..], power, iso, bad_sec, ports[..], upd) == HostVerdict.insecure_wheel_nopass;
+
+  bad_pow := power; bad_pow.cpu_rapl_watts = 300;
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", screens[..], bad_pow, iso, sec, ports[..], upd) == HostVerdict.invalid_cpu_watts;
+
+  bad_iso := iso; bad_iso.disk_floor_gb = 10;
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", screens[..], power, bad_iso, sec, ports[..], upd) == HostVerdict.invalid_disk_floor;
+
+  bad_upd := HpUpdates.{ boot_tries = 0 };
+  #assert hp_validate_host(HOST_PROFILE_WORKSTATION, "example-workstation", "pilot", screens[..], power, iso, sec, ports[..], bad_upd) == HostVerdict.invalid_boot_tries;
+}
+
+#forall "screen count admission matches profile invariant" profile: 0..<3, count: -1..<10 {
+  ok := hp_screen_count_valid(profile, count);
+  if profile == HOST_PROFILE_BUILD_HOST {
+    #assert ok == (count >= 0 && count <= HOST_MAX_SCREENS);
+  } else if profile == HOST_PROFILE_WORKSTATION {
+    #assert ok == (count >= 1 && count <= HOST_MAX_SCREENS);
+  } else {
+    #assert !ok;
+  }
+}
+
+#forall "rotation only admits multiples of 90 in 0..270" step: -1..<6 {
+  deg := step * 90;
+  #assert hp_rotation_valid(deg) == (deg == 0 || deg == 90 || deg == 180 || deg == 270);
+}
+
+#test "policy constants are pinned" {
+  #assert HOST_HOSTNAME_MAX == 63 && HOST_USER_MAX == 32;
+  #assert HOST_MAX_SCREENS == 8 && HOST_MAX_PORTS == 32;
+  #assert HOST_TCP_PORT_MIN == 1 && HOST_CONTROL_PORT_MIN == 1024 && HOST_PORT_MAX == 65535;
+  #assert HOST_CPU_WATTS_MIN == 35 && HOST_CPU_WATTS_MAX == 250;
+  #assert HOST_MAX_PERF_MIN == 50 && HOST_MAX_PERF_MAX == 100;
+  #assert HOST_GPU_SERVING_MIN == 50 && HOST_GPU_SERVING_MAX == 100;
+  #assert HOST_DISK_FLOOR_MIN_GB == 40 && HOST_MIN_VM_RAM_GB == 1 && HOST_MIN_VM_CPUS == 1;
+  #assert HOST_MAX_VMS_LIMIT == 64 && HOST_MIN_TASKS_MAX == 256 && HOST_MIN_MEMORY_MAX_GB == 2;
+  #assert HOST_BOOT_TRIES_MIN == 1 && HOST_BOOT_TRIES_MAX == 10;
+}

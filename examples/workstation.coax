@@ -1,0 +1,78 @@
+// Public example: Dual-boot OpenAgents OS Linux workstation (`openagents.os.host.v1`).
+// Demonstrates dual displays (landscape primary + 90-degree rotated side monitor)
+// and NixOS `specialisation.openagents-os` zero-repartition dual-boot mode.
+// Run: `./coax/bin/coax run examples/workstation.coax`
+// Verify: `./coax/bin/coax run examples/workstation.coax | python3 -m json.tool`
+#load "@os/host/host.coax";
+
+example_workstation :: () -> HostSpec {
+  spec := HostSpec.{
+    hostname = "example-workstation",
+    profile = HOST_PROFILE_WORKSTATION,
+    primary_user = "pilot",
+    state_version = "26.05",
+    screen_count = 2,
+    power = PowerSpec.{
+      cpu_rapl_watts = 125,
+      cpu_max_perf_pct = 88,
+      gpu_serving_pct = 70,
+      pylon_enabled = false,
+      pylon_idle_s = 600,
+      pylon_rest_s = 300
+    },
+    isolation = IsolationSpec.{
+      disk_floor_gb = 40,
+      vm_ram_gb = 4,
+      vm_cpus = 2,
+      max_vms = 8,
+      tasks_max = 4096,
+      memory_max_gb = 32,
+      vsock_rpc_port = 10420,
+      vsock_egress_port = 10421
+    },
+    security = SecuritySpec.{
+      wheel_needs_password = true,
+      git_safe_wildcard = false,
+      control_port = 18420,
+      unprivileged_userns_clone = false,
+      dmesg_console_off = true,
+      allowed_tcp_port_count = 1
+    },
+    updates = UpdateSpec.{
+      channel = "stable",
+      boot_tries = 3,
+      auto_reboot = false,
+      dual_boot_specialisation = true
+    }
+  };
+  spec.screens[0] = ScreenSpec.{
+    name = "DP-1",
+    width = 3840,
+    height = 2160,
+    refresh_hz = 120,
+    rotation = 0,
+    x = 0,
+    y = 0,
+    primary = true
+  };
+  spec.screens[1] = ScreenSpec.{
+    name = "HDMI-A-1",
+    width = 2560,
+    height = 1440,
+    refresh_hz = 60,
+    rotation = 90,
+    x = 3840,
+    y = 0,
+    primary = false
+  };
+  spec.security.allowed_tcp_ports[0] = 22;
+  return spec;
+}
+
+#test "example workstation passes #authority admission" {
+  #assert host_validate(example_workstation()) == HostVerdict.admit;
+}
+
+main :: () {
+  host_emit_json(example_workstation());
+}

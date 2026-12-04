@@ -1,0 +1,451 @@
+// OpenAgents OS: Typed host configuration compiler (`openagents.os.host.v1`).
+// Defines strongly typed host structs, runs `#authority` admission checks in
+// `core/policy/host-policy.coax` (failing closed on any violation), and renders
+// canonical deterministic `openagents.os.host.v1` JSON for the frozen NixOS
+// adapter flake (`linux/nix/`).
+#import "Basic";
+#load "@os/policy/host-policy.coax";
+#load "@coax/json/json.coax";
+
+HOST_SCHEMA_V1 :: "openagents.os.host.v1";
+HOST_CONTROL_BIND_LOOPBACK :: "127.0.0.1";
+HOST_JSON_BUF_SIZE :: 16384;
+
+ScreenSpec :: struct {
+  name: string;
+  width: int;
+  height: int;
+  refresh_hz: int;
+  rotation: int;
+  x: int;
+  y: int;
+  primary: bool;
+}
+
+PowerSpec :: struct {
+  cpu_rapl_watts: int = 125;
+  cpu_max_perf_pct: int = 88;
+  gpu_serving_pct: int = 70;
+  pylon_enabled: bool = false;
+  pylon_idle_s: int = 600;
+  pylon_rest_s: int = 300;
+}
+
+IsolationSpec :: struct {
+  disk_floor_gb: int = 40;
+  vm_ram_gb: int = 4;
+  vm_cpus: int = 2;
+  max_vms: int = 8;
+  tasks_max: int = 4096;
+  memory_max_gb: int = 32;
+  vsock_rpc_port: int = 10420;
+  vsock_egress_port: int = 10421;
+}
+
+SecuritySpec :: struct {
+  wheel_needs_password: bool = true;
+  git_safe_wildcard: bool = false;
+  control_port: int = 18420;
+  unprivileged_userns_clone: bool = false;
+  dmesg_console_off: bool = true;
+  allowed_tcp_ports: [HOST_MAX_PORTS] int;
+  allowed_tcp_port_count: int;
+}
+
+UpdateSpec :: struct {
+  channel: string = "stable";
+  boot_tries: int = 3;
+  auto_reboot: bool = false;
+  dual_boot_specialisation: bool = false;
+}
+
+HostSpec :: struct {
+  hostname: string;
+  profile: int = HOST_PROFILE_BUILD_HOST;
+  primary_user: string = "pilot";
+  state_version: string = "26.05";
+  screens: [HOST_MAX_SCREENS] ScreenSpec;
+  screen_count: int;
+  power: PowerSpec;
+  isolation: IsolationSpec;
+  security: SecuritySpec;
+  updates: UpdateSpec;
+}
+
+HostRender :: struct {
+  ok: bool;
+  verdict: HostVerdict;
+  bytes: int;
+}
+
+host_profile_name :: (profile: int) -> string #effects(computes) {
+  if profile == HOST_PROFILE_BUILD_HOST { return "build-host"; }
+  if profile == HOST_PROFILE_WORKSTATION { return "workstation"; }
+  return "invalid";
+}
+
+host_verdict_name :: (v: HostVerdict) -> string #effects(computes) {
+  if v == HostVerdict.admit { return "admit"; }
+  if v == HostVerdict.invalid_profile { return "invalid_profile"; }
+  if v == HostVerdict.invalid_hostname { return "invalid_hostname"; }
+  if v == HostVerdict.invalid_user { return "invalid_user"; }
+  if v == HostVerdict.invalid_screen_count { return "invalid_screen_count"; }
+  if v == HostVerdict.invalid_screen_name { return "invalid_screen_name"; }
+  if v == HostVerdict.duplicate_screen_name { return "duplicate_screen_name"; }
+  if v == HostVerdict.invalid_screen_rotation { return "invalid_screen_rotation"; }
+  if v == HostVerdict.invalid_screen_geometry { return "invalid_screen_geometry"; }
+  if v == HostVerdict.insecure_wheel_nopass { return "insecure_wheel_nopass"; }
+  if v == HostVerdict.insecure_git_wildcard { return "insecure_git_wildcard"; }
+  if v == HostVerdict.invalid_control_port { return "invalid_control_port"; }
+  if v == HostVerdict.control_port_exposed { return "control_port_exposed"; }
+  if v == HostVerdict.invalid_tcp_port { return "invalid_tcp_port"; }
+  if v == HostVerdict.duplicate_tcp_port { return "duplicate_tcp_port"; }
+  if v == HostVerdict.invalid_cpu_watts { return "invalid_cpu_watts"; }
+  if v == HostVerdict.invalid_max_perf_pct { return "invalid_max_perf_pct"; }
+  if v == HostVerdict.invalid_gpu_serving_pct { return "invalid_gpu_serving_pct"; }
+  if v == HostVerdict.invalid_disk_floor { return "invalid_disk_floor"; }
+  if v == HostVerdict.invalid_vm_budget { return "invalid_vm_budget"; }
+  if v == HostVerdict.invalid_resource_limits { return "invalid_resource_limits"; }
+  return "invalid_boot_tries";
+}
+
+host_validate :: (spec: HostSpec) -> HostVerdict #effects(reads, writes, traps) {
+  if spec.screen_count < 0 || spec.screen_count > HOST_MAX_SCREENS {
+    return HostVerdict.invalid_screen_count;
+  }
+  if spec.security.allowed_tcp_port_count < 0 || spec.security.allowed_tcp_port_count > HOST_MAX_PORTS {
+    return HostVerdict.invalid_tcp_port;
+  }
+  hp_screens: [HOST_MAX_SCREENS] HpScreen;
+  for i: 0..<spec.screen_count {
+    s := spec.screens[i];
+    hp_screens[i] = HpScreen.{
+      name = s.name,
+      width = s.width,
+      height = s.height,
+      refresh_hz = s.refresh_hz,
+      rotation = s.rotation
+    };
+  }
+  hp_power := HpPower.{
+    cpu_rapl_watts = spec.power.cpu_rapl_watts,
+    cpu_max_perf_pct = spec.power.cpu_max_perf_pct,
+    gpu_serving_pct = spec.power.gpu_serving_pct
+  };
+  hp_iso := HpIsolation.{
+    disk_floor_gb = spec.isolation.disk_floor_gb,
+    vm_ram_gb = spec.isolation.vm_ram_gb,
+    vm_cpus = spec.isolation.vm_cpus,
+    max_vms = spec.isolation.max_vms,
+    tasks_max = spec.isolation.tasks_max,
+    memory_max_gb = spec.isolation.memory_max_gb,
+    vsock_rpc_port = spec.isolation.vsock_rpc_port,
+    vsock_egress_port = spec.isolation.vsock_egress_port
+  };
+  hp_sec := HpSecurity.{
+    wheel_needs_password = spec.security.wheel_needs_password,
+    git_safe_wildcard = spec.security.git_safe_wildcard,
+    control_port = spec.security.control_port
+  };
+  hp_upd := HpUpdates.{
+    boot_tries = spec.updates.boot_tries
+  };
+  return hp_validate_host(
+    spec.profile,
+    spec.hostname,
+    spec.primary_user,
+    hp_screens[0..<spec.screen_count],
+    hp_power,
+    hp_iso,
+    hp_sec,
+    spec.security.allowed_tcp_ports[0..<spec.security.allowed_tcp_port_count],
+    hp_upd
+  );
+}
+
+// Render canonical deterministic `openagents.os.host.v1` JSON into `buf`.
+// Refuses invalid specs or insufficient output buffers without emitting partial data.
+host_render_json :: (spec: HostSpec, buf: [] u8) -> HostRender #effects(all) {
+  v := host_validate(spec);
+  if v != HostVerdict.admit {
+    return HostRender.{ ok = false, verdict = v, bytes = 0 };
+  }
+  if spec.state_version.count < 1 || spec.updates.channel.count < 1 {
+    return HostRender.{ ok = false, verdict = HostVerdict.invalid_profile, bytes = 0 };
+  }
+
+  o: [1] Jo;
+  jo_start(o[..], buf);
+  jo_obj(o[..]);
+
+  jo_key(o[..], "schema"); jo_str(o[..], HOST_SCHEMA_V1);
+  jo_key(o[..], "hostname"); jo_str(o[..], spec.hostname);
+  jo_key(o[..], "profile"); jo_str(o[..], host_profile_name(spec.profile));
+  jo_key(o[..], "primary_user"); jo_str(o[..], spec.primary_user);
+  jo_key(o[..], "state_version"); jo_str(o[..], spec.state_version);
+
+  jo_key(o[..], "screens");
+  jo_arr(o[..]);
+  for i: 0..<spec.screen_count {
+    s := spec.screens[i];
+    jo_obj(o[..]);
+    jo_key(o[..], "name"); jo_str(o[..], s.name);
+    jo_key(o[..], "width"); jo_int(o[..], s.width);
+    jo_key(o[..], "height"); jo_int(o[..], s.height);
+    jo_key(o[..], "refresh_hz"); jo_int(o[..], s.refresh_hz);
+    jo_key(o[..], "rotation"); jo_int(o[..], s.rotation);
+    jo_key(o[..], "x"); jo_int(o[..], s.x);
+    jo_key(o[..], "y"); jo_int(o[..], s.y);
+    jo_key(o[..], "primary"); jo_bool(o[..], s.primary);
+    jo_end(o[..]);
+  }
+  jo_end(o[..]);
+
+  jo_key(o[..], "power");
+  jo_obj(o[..]);
+  jo_key(o[..], "cpu_rapl_watts"); jo_int(o[..], spec.power.cpu_rapl_watts);
+  jo_key(o[..], "cpu_max_perf_pct"); jo_int(o[..], spec.power.cpu_max_perf_pct);
+  jo_key(o[..], "gpu_serving_pct"); jo_int(o[..], spec.power.gpu_serving_pct);
+  jo_key(o[..], "pylon_enabled"); jo_bool(o[..], spec.power.pylon_enabled);
+  jo_key(o[..], "pylon_idle_s"); jo_int(o[..], spec.power.pylon_idle_s);
+  jo_key(o[..], "pylon_rest_s"); jo_int(o[..], spec.power.pylon_rest_s);
+  jo_end(o[..]);
+
+  jo_key(o[..], "isolation");
+  jo_obj(o[..]);
+  jo_key(o[..], "disk_floor_gb"); jo_int(o[..], spec.isolation.disk_floor_gb);
+  jo_key(o[..], "vm_ram_gb"); jo_int(o[..], spec.isolation.vm_ram_gb);
+  jo_key(o[..], "vm_cpus"); jo_int(o[..], spec.isolation.vm_cpus);
+  jo_key(o[..], "max_vms"); jo_int(o[..], spec.isolation.max_vms);
+  jo_key(o[..], "tasks_max"); jo_int(o[..], spec.isolation.tasks_max);
+  jo_key(o[..], "memory_max_gb"); jo_int(o[..], spec.isolation.memory_max_gb);
+  jo_key(o[..], "vsock_rpc_port"); jo_int(o[..], spec.isolation.vsock_rpc_port);
+  jo_key(o[..], "vsock_egress_port"); jo_int(o[..], spec.isolation.vsock_egress_port);
+  jo_end(o[..]);
+
+  jo_key(o[..], "security");
+  jo_obj(o[..]);
+  jo_key(o[..], "wheel_needs_password"); jo_bool(o[..], spec.security.wheel_needs_password);
+  jo_key(o[..], "git_safe_wildcard"); jo_bool(o[..], spec.security.git_safe_wildcard);
+  jo_key(o[..], "control_port"); jo_int(o[..], spec.security.control_port);
+  jo_key(o[..], "control_bind"); jo_str(o[..], HOST_CONTROL_BIND_LOOPBACK);
+  jo_key(o[..], "unprivileged_userns_clone"); jo_bool(o[..], spec.security.unprivileged_userns_clone);
+  jo_key(o[..], "dmesg_console_off"); jo_bool(o[..], spec.security.dmesg_console_off);
+  jo_key(o[..], "allowed_tcp_ports");
+  jo_arr(o[..]);
+  for i: 0..<spec.security.allowed_tcp_port_count {
+    jo_int(o[..], spec.security.allowed_tcp_ports[i]);
+  }
+  jo_end(o[..]);
+  jo_end(o[..]);
+
+  jo_key(o[..], "updates");
+  jo_obj(o[..]);
+  jo_key(o[..], "channel"); jo_str(o[..], spec.updates.channel);
+  jo_key(o[..], "boot_tries"); jo_int(o[..], spec.updates.boot_tries);
+  jo_key(o[..], "auto_reboot"); jo_bool(o[..], spec.updates.auto_reboot);
+  jo_key(o[..], "dual_boot_specialisation"); jo_bool(o[..], spec.updates.dual_boot_specialisation);
+  jo_end(o[..]);
+
+  jo_end(o[..]);
+
+  if o[0].bad {
+    return HostRender.{ ok = false, verdict = HostVerdict.admit, bytes = 0 };
+  }
+  return HostRender.{ ok = true, verdict = HostVerdict.admit, bytes = o[0].n };
+}
+
+// Validate `spec` against `#authority` policy (trapping/failing closed if invalid)
+// and emit canonical `openagents.os.host.v1` JSON to stdout.
+host_emit_json :: (spec: HostSpec) {
+  buf: [HOST_JSON_BUF_SIZE] u8;
+  r := host_render_json(spec, buf[..]);
+  #assert r.ok;
+  print("%\n", cast(string) buf[0..<r.bytes]);
+}
+
+#test "build-host spec renders valid openagents.os.host.v1 JSON" {
+  spec := HostSpec.{
+    hostname = "example-build-host",
+    profile = HOST_PROFILE_BUILD_HOST,
+    primary_user = "pilot",
+    state_version = "26.05",
+    screen_count = 0,
+    power = PowerSpec.{
+      cpu_rapl_watts = 125,
+      cpu_max_perf_pct = 88,
+      gpu_serving_pct = 70,
+      pylon_enabled = false,
+      pylon_idle_s = 600,
+      pylon_rest_s = 300
+    },
+    isolation = IsolationSpec.{
+      disk_floor_gb = 40,
+      vm_ram_gb = 4,
+      vm_cpus = 2,
+      max_vms = 16,
+      tasks_max = 8192,
+      memory_max_gb = 64,
+      vsock_rpc_port = 10420,
+      vsock_egress_port = 10421
+    },
+    security = SecuritySpec.{
+      wheel_needs_password = true,
+      git_safe_wildcard = false,
+      control_port = 18420,
+      unprivileged_userns_clone = false,
+      dmesg_console_off = true,
+      allowed_tcp_port_count = 1
+    },
+    updates = UpdateSpec.{
+      channel = "stable",
+      boot_tries = 3,
+      auto_reboot = false,
+      dual_boot_specialisation = false
+    }
+  };
+  spec.security.allowed_tcp_ports[0] = 22;
+
+  buf: [HOST_JSON_BUF_SIZE] u8;
+  r := host_render_json(spec, buf[..]);
+  #assert r.ok && r.verdict == HostVerdict.admit && r.bytes > 0;
+  text := cast(string) buf[0..<r.bytes];
+
+  nodes: [256] JvNode;
+  d: [1] Jv;
+  #assert jv_parse(d[..], text, nodes[..]);
+  v := d[0];
+  #assert jv_raw(v, jv_path(v, 0, "schema")) == HOST_SCHEMA_V1;
+  #assert jv_raw(v, jv_path(v, 0, "hostname")) == "example-build-host";
+  #assert jv_raw(v, jv_path(v, 0, "profile")) == "build-host";
+  #assert jv_raw(v, jv_path(v, 0, "primary_user")) == "pilot";
+  #assert jv_raw(v, jv_path(v, 0, "state_version")) == "26.05";
+  #assert jv_len(v, jv_path(v, 0, "screens")) == 0;
+  #assert jv_int(v, jv_path(v, 0, "power.cpu_rapl_watts"), -1) == 125;
+  #assert jv_int(v, jv_path(v, 0, "power.cpu_max_perf_pct"), -1) == 88;
+  #assert jv_int(v, jv_path(v, 0, "power.gpu_serving_pct"), -1) == 70;
+  #assert !jv_bool(v, jv_path(v, 0, "power.pylon_enabled"));
+  #assert jv_int(v, jv_path(v, 0, "isolation.disk_floor_gb"), -1) == 40;
+  #assert jv_int(v, jv_path(v, 0, "isolation.max_vms"), -1) == 16;
+  #assert jv_int(v, jv_path(v, 0, "isolation.tasks_max"), -1) == 8192;
+  #assert jv_int(v, jv_path(v, 0, "isolation.memory_max_gb"), -1) == 64;
+  #assert jv_bool(v, jv_path(v, 0, "security.wheel_needs_password"));
+  #assert !jv_bool(v, jv_path(v, 0, "security.git_safe_wildcard"));
+  #assert jv_int(v, jv_path(v, 0, "security.control_port"), -1) == 18420;
+  #assert jv_raw(v, jv_path(v, 0, "security.control_bind")) == "127.0.0.1";
+  #assert !jv_bool(v, jv_path(v, 0, "security.unprivileged_userns_clone"));
+  #assert jv_bool(v, jv_path(v, 0, "security.dmesg_console_off"));
+  ports_node := jv_path(v, 0, "security.allowed_tcp_ports");
+  #assert jv_len(v, ports_node) == 1 && jv_int(v, jv_at(v, ports_node, 0), -1) == 22;
+  #assert jv_raw(v, jv_path(v, 0, "updates.channel")) == "stable";
+  #assert jv_int(v, jv_path(v, 0, "updates.boot_tries"), -1) == 3;
+  #assert !jv_bool(v, jv_path(v, 0, "updates.dual_boot_specialisation"));
+}
+
+#test "workstation spec with dual rotated screens renders deterministically" {
+  spec := HostSpec.{
+    hostname = "example-workstation",
+    profile = HOST_PROFILE_WORKSTATION,
+    primary_user = "pilot",
+    state_version = "26.05",
+    screen_count = 2,
+    updates = UpdateSpec.{
+      channel = "stable",
+      boot_tries = 3,
+      auto_reboot = false,
+      dual_boot_specialisation = true
+    }
+  };
+  spec.screens[0] = ScreenSpec.{
+    name = "DP-1", width = 3840, height = 2160, refresh_hz = 120,
+    rotation = 0, x = 0, y = 0, primary = true
+  };
+  spec.screens[1] = ScreenSpec.{
+    name = "HDMI-A-1", width = 2560, height = 1440, refresh_hz = 60,
+    rotation = 90, x = 3840, y = 0, primary = false
+  };
+  spec.security.allowed_tcp_port_count = 1;
+  spec.security.allowed_tcp_ports[0] = 22;
+
+  buf1: [HOST_JSON_BUF_SIZE] u8;
+  buf2: [HOST_JSON_BUF_SIZE] u8;
+  r1 := host_render_json(spec, buf1[..]);
+  r2 := host_render_json(spec, buf2[..]);
+  #assert r1.ok && r2.ok && r1.bytes == r2.bytes;
+  t1 := cast(string) buf1[0..<r1.bytes];
+  t2 := cast(string) buf2[0..<r2.bytes];
+  #assert t1 == t2;
+
+  nodes: [256] JvNode;
+  d: [1] Jv;
+  #assert jv_parse(d[..], t1, nodes[..]);
+  v := d[0];
+  #assert jv_raw(v, jv_path(v, 0, "profile")) == "workstation";
+  #assert jv_bool(v, jv_path(v, 0, "updates.dual_boot_specialisation"));
+  scr := jv_path(v, 0, "screens");
+  #assert jv_len(v, scr) == 2;
+  s0 := jv_at(v, scr, 0);
+  s1 := jv_at(v, scr, 1);
+  #assert jv_raw(v, jv_get(v, s0, "name")) == "DP-1";
+  #assert jv_int(v, jv_get(v, s0, "rotation"), -1) == 0;
+  #assert jv_bool(v, jv_get(v, s0, "primary"));
+  #assert jv_raw(v, jv_get(v, s1, "name")) == "HDMI-A-1";
+  #assert jv_int(v, jv_get(v, s1, "rotation"), -1) == 90;
+  #assert jv_int(v, jv_get(v, s1, "x"), -1) == 3840;
+  #assert !jv_bool(v, jv_get(v, s1, "primary"));
+}
+
+#test "invalid specs and undersized buffers fail closed" {
+  buf: [HOST_JSON_BUF_SIZE] u8;
+
+  bad_wheel := HostSpec.{ hostname = "example-build-host" };
+  bad_wheel.security.wheel_needs_password = false;
+  r_w := host_render_json(bad_wheel, buf[..]);
+  #assert !r_w.ok && r_w.verdict == HostVerdict.insecure_wheel_nopass && r_w.bytes == 0;
+
+  bad_git := HostSpec.{ hostname = "example-build-host" };
+  bad_git.security.git_safe_wildcard = true;
+  r_g := host_render_json(bad_git, buf[..]);
+  #assert !r_g.ok && r_g.verdict == HostVerdict.insecure_git_wildcard && r_g.bytes == 0;
+
+  bad_ctrl := HostSpec.{ hostname = "example-build-host" };
+  bad_ctrl.security.allowed_tcp_port_count = 1;
+  bad_ctrl.security.allowed_tcp_ports[0] = bad_ctrl.security.control_port;
+  r_c := host_render_json(bad_ctrl, buf[..]);
+  #assert !r_c.ok && r_c.verdict == HostVerdict.control_port_exposed && r_c.bytes == 0;
+
+  bad_dup_port := HostSpec.{ hostname = "example-build-host" };
+  bad_dup_port.security.allowed_tcp_port_count = 2;
+  bad_dup_port.security.allowed_tcp_ports[0] = 22;
+  bad_dup_port.security.allowed_tcp_ports[1] = 22;
+  r_dp := host_render_json(bad_dup_port, buf[..]);
+  #assert !r_dp.ok && r_dp.verdict == HostVerdict.duplicate_tcp_port && r_dp.bytes == 0;
+
+  bad_ws := HostSpec.{ hostname = "example-workstation", profile = HOST_PROFILE_WORKSTATION, screen_count = 0 };
+  r_ws := host_render_json(bad_ws, buf[..]);
+  #assert !r_ws.ok && r_ws.verdict == HostVerdict.invalid_screen_count && r_ws.bytes == 0;
+
+  bad_dup_scr := HostSpec.{ hostname = "example-workstation", profile = HOST_PROFILE_WORKSTATION, screen_count = 2 };
+  bad_dup_scr.screens[0] = ScreenSpec.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 0 };
+  bad_dup_scr.screens[1] = ScreenSpec.{ name = "DP-1", width = 1920, height = 1080, refresh_hz = 60, rotation = 90 };
+  r_ds := host_render_json(bad_dup_scr, buf[..]);
+  #assert !r_ds.ok && r_ds.verdict == HostVerdict.duplicate_screen_name && r_ds.bytes == 0;
+
+  bad_oob_scr := HostSpec.{ hostname = "example-build-host", screen_count = 9 };
+  #assert host_validate(bad_oob_scr) == HostVerdict.invalid_screen_count;
+
+  bad_oob_port := HostSpec.{ hostname = "example-build-host" };
+  bad_oob_port.security.allowed_tcp_port_count = 33;
+  #assert host_validate(bad_oob_port) == HostVerdict.invalid_tcp_port;
+
+  tiny: [16] u8;
+  good := HostSpec.{ hostname = "example-build-host" };
+  r_tiny := host_render_json(good, tiny[..]);
+  #assert !r_tiny.ok && r_tiny.bytes == 0;
+
+  #assert host_profile_name(HOST_PROFILE_BUILD_HOST) == "build-host";
+  #assert host_profile_name(HOST_PROFILE_WORKSTATION) == "workstation";
+  #assert host_profile_name(99) == "invalid";
+  #assert host_verdict_name(HostVerdict.admit) == "admit";
+  #assert host_verdict_name(HostVerdict.control_port_exposed) == "control_port_exposed";
+}

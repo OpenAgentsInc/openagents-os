@@ -1,0 +1,56 @@
+// Public example: Headless OpenAgents OS Linux build-host (`openagents.os.host.v1`).
+// Run: `./coax/bin/coax run examples/build-host.coax`
+// Verify: `./coax/bin/coax run examples/build-host.coax | python3 -m json.tool`
+#load "@os/host/host.coax";
+
+example_build_host :: () -> HostSpec {
+  spec := HostSpec.{
+    hostname = "example-build-host",
+    profile = HOST_PROFILE_BUILD_HOST,
+    primary_user = "pilot",
+    state_version = "26.05",
+    screen_count = 0,
+    power = PowerSpec.{
+      cpu_rapl_watts = 125,
+      cpu_max_perf_pct = 88,
+      gpu_serving_pct = 70,
+      pylon_enabled = false,
+      pylon_idle_s = 600,
+      pylon_rest_s = 300
+    },
+    isolation = IsolationSpec.{
+      disk_floor_gb = 40,
+      vm_ram_gb = 4,
+      vm_cpus = 2,
+      max_vms = 16,
+      tasks_max = 8192,
+      memory_max_gb = 64,
+      vsock_rpc_port = 10420,
+      vsock_egress_port = 10421
+    },
+    security = SecuritySpec.{
+      wheel_needs_password = true,
+      git_safe_wildcard = false,
+      control_port = 18420,
+      unprivileged_userns_clone = false,
+      dmesg_console_off = true,
+      allowed_tcp_port_count = 1
+    },
+    updates = UpdateSpec.{
+      channel = "stable",
+      boot_tries = 3,
+      auto_reboot = false,
+      dual_boot_specialisation = false
+    }
+  };
+  spec.security.allowed_tcp_ports[0] = 22;
+  return spec;
+}
+
+#test "example build-host passes #authority admission" {
+  #assert host_validate(example_build_host()) == HostVerdict.admit;
+}
+
+main :: () {
+  host_emit_json(example_build_host());
+}
