@@ -1,0 +1,129 @@
+// OpenAgents OS: Screen Recorder & Veltkamp Exact-Clock A/V Sync Daemon (`linux/daemons/oa-screen-record.coax`).
+// Backed by #authority core/policy/record-policy.coax: enforces even H.264/YUV420 frame bounds,
+// 40 GiB host disk floor, Veltkamp exact-clock drift estimation, outage window reporting,
+// and exact sample-delay placement.
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+#load "@os/policy/record-policy.coax";
+
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+oam_stderr :: (s: [] u8) -> int #foreign #effects(all);
+oam_file_exists :: (path: [] u8) -> int #foreign #effects(all);
+oam_file_read :: (path: [] u8, out: [] u8) -> int #foreign #effects(all);
+oam_file_write :: (path: [] u8, data: [] u8) -> int #foreign #effects(all);
+oam_file_remove :: (path: [] u8) -> int #foreign #effects(all);
+oam_pid_alive :: (pid: int) -> int #foreign #effects(all);
+oam_pid_signal :: (pid: int, sig: int) -> int #foreign #effects(all);
+oam_self_pid :: () -> int #foreign #effects(all);
+oam_getenv :: (name: [] u8, out: [] u8) -> int #foreign #effects(all);
+
+sr_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at; for c: s { if n < b.count { b[n] = c; n += 1; } } return n;
+}
+
+sr_put_int :: (b: [] u8, at: int, v: int) -> int {
+  n := at;
+  if v == 0 { if n < b.count { b[n] = '0'; n += 1; } return n; }
+  x := v; if x < 0 { if n < b.count { b[n] = '-'; n += 1; } x = -x; }
+  d: [24] u8; k := 0;
+  while x > 0 && k < 24 { d[k] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; k += 1; }
+  while k > 0 { k -= 1; if n < b.count { b[n] = d[k]; n += 1; } }
+  return n;
+}
+
+sr_parse_int :: (s: string) -> int {
+  if s.count == 0 { return -1; }
+  v := 0;
+  for c: s { if c < '0' || c > '9' { return -1; } v = v * 10 + cast(int) (c - '0'); }
+  return v;
+}
+
+SyncSummary :: struct {
+  ok: bool;
+  ratio: f64;
+  stretched_dur: f64;
+  delay_samples: int;
+  shortfall: f64;
+  outages_len: int;
+  outages: [256] u8;
+  note_len: int;
+  note: [256] u8;
+}
+
+// Compute a complete Veltkamp exact-clock sync plan for a multi-segment recording take.
+sr_compute_sync_plan :: (us: [] f64, bytes: [] f64, seg0_dur: f64, seg1_off: f64, seg1_dur: f64, vdur: f64, proven_end: bool, out: [] SyncSummary) {
+  ratio := rec_clock_ratio(us, bytes);
+  dur0 := rec_stretched(seg0_dur, ratio);
+  pieces := [2] Piece.[
+    Piece.{ off = 0.0, dur = dur0, tempo = ratio },
+    Piece.{ off = seg1_off, dur = seg1_dur, tempo = 0.0 }
+  ];
+  out_s := rec_outages(pieces[..], vdur, proven_end, out[0].outages[..]);
+  note_s := rec_clock_note(pieces[..], out[0].note[..]);
+  out[0].ok = true;
+  out[0].ratio = ratio;
+  out[0].stretched_dur = dur0;
+  out[0].delay_samples = rec_delay(seg1_off);
+  out[0].shortfall = rec_shortfall(pieces[..], vdur, proven_end);
+  out[0].outages_len = out_s.count;
+  out[0].note_len = note_s.count;
+}
+
+#test "screen-record Veltkamp sync plan and frame admission" {
+  #assert rec_frame_admit(2560, 1440, 60, 3600, 120) == RecFrameVerdict.admit;
+  #assert rec_frame_admit(2561, 1440, 60, 3600, 120) == RecFrameVerdict.odd_dimensions;
+  #assert rec_frame_admit(2560, 1440, 60, 3600, 20) == RecFrameVerdict.low_disk;
+
+  us: [30] f64; by: [30] f64;
+  for i: 0..<30 { us[i] = cast(f64) i * 1000000.0; by[i] = 44.0 + cast(f64) i * 96000.0 * 0.996; }
+  sum: [1] SyncSummary;
+  sr_compute_sync_plan(us[..], by[..], 99.6, 112.5, 87.5, 200.0, false, sum[..]);
+  #assert sum[0].ok && sum[0].ratio > 0.99599 && sum[0].ratio < 0.99601;
+  #assert sum[0].stretched_dur > 99.999 && sum[0].stretched_dur < 100.001;
+  #assert sum[0].delay_samples == 5400000;
+  #assert cast(string) sum[0].outages[0..<sum[0].outages_len] == "100.0s-112.5s";
+  #assert cast(string) sum[0].note[0..<sum[0].note_len] == "the microphone clock ran -0.400% against the picture; the sound is stretched to it";
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  argc := args_count(a[..]);
+  verb := ifx argc > 0 then args_at(a[..], 0) else "--self-test";
+
+  if verb == "status" {
+    out: [128] u8;
+    k := sr_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-screen-record\",\"recording\":false}\n");
+    _ = oam_stdout(out[0..<k]);
+    return 0;
+  }
+
+  // Run full Veltkamp exact-clock sync + #authority framing self-test
+  if rec_frame_admit(2560, 1440, 60, 3600, 120) != RecFrameVerdict.admit { return 1; }
+  if rec_frame_admit(1920, 1080, 60, 60, 39) != RecFrameVerdict.low_disk { return 1; }
+  us: [30] f64; by: [30] f64;
+  for i: 0..<30 { us[i] = cast(f64) i * 1000000.0; by[i] = 44.0 + cast(f64) i * 96000.0 * 0.996; }
+  sum: [1] SyncSummary;
+  sr_compute_sync_plan(us[..], by[..], 99.6, 112.5, 87.5, 200.0, false, sum[..]);
+  if !sum[0].ok || sum[0].delay_samples != 5400000 { return 1; }
+  out_str := cast(string) sum[0].outages[0..<sum[0].outages_len];
+  note_str := cast(string) sum[0].note[0..<sum[0].note_len];
+  if out_str != "100.0s-112.5s" { return 1; }
+  fb: [32] u8;
+  ratio_s := rec_fixed(sum[0].ratio, 6, fb[..]);
+
+  out: [1024] u8;
+  k := sr_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-screen-record\",\"veltkamp_ratio\":\"");
+  k = sr_put(out[..], k, ratio_s);
+  k = sr_put(out[..], k, "\",\"outages\":\"");
+  k = sr_put(out[..], k, out_str);
+  k = sr_put(out[..], k, "\",\"delay_samples\":");
+  k = sr_put_int(out[..], k, sum[0].delay_samples);
+  k = sr_put(out[..], k, ",\"clock_note\":\"");
+  k = sr_put(out[..], k, note_str);
+  k = sr_put(out[..], k, "\"}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

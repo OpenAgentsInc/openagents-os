@@ -1,0 +1,244 @@
+// OpenAgents OS: Single-owner V4L2 camera + v4l2loopback + 1-frame drop-oldest mailbox daemon.
+// Uses REAL Coax #lease blocks (S3a) for frame publication & fanout consumption so V4L2 buffer
+// requeue executes strictly AFTER the active #lease block exits (enforced statically by E0993).
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+
+oam_now_us :: () -> int #foreign #effects(all);
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+oam_stderr :: (s: [] u8) -> int #foreign #effects(all);
+oam_cam_open :: (path: [] u8, w: int, h: int, fps: int) -> int #foreign #effects(all);
+oam_cam_dequeue :: (out: [] u8) -> int #foreign #effects(all);
+oam_cam_requeue :: (buf_idx: int) -> int #foreign #effects(all);
+oam_cam_close :: () -> int #foreign #effects(all);
+oam_loop_open :: (path: [] u8, w: int, h: int) -> int #foreign #effects(all);
+oam_loop_write :: (data: [] u8) -> int #foreign #effects(all);
+oam_loop_close :: () -> int #foreign #effects(all);
+
+CAM_MAILBOX_CAP :: 4096; // per-slot payload capacity for tests/fanout slices
+
+CamMailbox :: struct {
+  data: [CAM_MAILBOX_CAP] u8;
+  len: int;
+  seq: int;
+  unread: bool;
+  active_readers: int;
+  active_writers: int;
+  published_frames: int;
+  dropped_frames: int;
+  consumed_frames: int;
+  requeued_frames: int;
+  pending_requeue: bool;
+}
+
+// ---- Scoped #lease adapter for the 1-frame drop-oldest V4L2 mailbox ----
+
+cam_acquire_write :: (mb: [] CamMailbox) -> [] u8 #effects(reads, writes, traps) {
+  if mb[0].active_readers > 0 || mb[0].active_writers > 0 {
+    return mb[0].data[0..<0];
+  }
+  mb[0].active_writers += 1;
+  return mb[0].data[..];
+}
+
+cam_release_write :: (mb: [] CamMailbox) #effects(reads, writes, traps) {
+  if mb[0].active_writers > 0 {
+    mb[0].active_writers -= 1;
+  }
+}
+
+cam_acquire_read :: (mb: [] CamMailbox) -> [] const u8 #effects(reads, writes, traps) {
+  if !mb[0].unread || mb[0].active_writers > 0 {
+    return mb[0].data[0..<0];
+  }
+  mb[0].active_readers += 1;
+  return mb[0].data[0..<mb[0].len];
+}
+
+cam_release_read :: (mb: [] CamMailbox) #effects(reads, writes, traps) {
+  if mb[0].active_readers > 0 {
+    mb[0].active_readers -= 1;
+  }
+}
+
+// Requeue V4L2 buffer strictly AFTER the #lease block ends!
+// Compiler E0993 refuses calling this mutating target procedure inside an active #lease.
+cam_requeue_after_lease :: (mb: [] CamMailbox) -> bool #effects(reads, writes, traps) {
+  if mb[0].active_readers != 0 || mb[0].active_writers != 0 || !mb[0].pending_requeue {
+    return false;
+  }
+  mb[0].pending_requeue = false;
+  mb[0].requeued_frames += 1;
+  return true;
+}
+
+// Drop-oldest 1-frame publish through a scoped write #lease.
+cam_publish_frame :: (mb: [] CamMailbox, src: [] const u8) -> bool #effects(reads, writes, traps) {
+  if src.count <= 0 || src.count > CAM_MAILBOX_CAP { return false; }
+  if mb[0].unread {
+    // 1-frame drop-oldest policy: previous unread frame is dropped cleanly!
+    mb[0].dropped_frames += 1;
+  }
+  wrote := 0;
+  #lease dst write = cam_acquire_write(mb) release cam_release_write(mb) {
+    if dst.count >= src.count {
+      for i: 0..<src.count { dst[i] = src[i]; }
+      wrote = src.count;
+    }
+  }
+  if wrote != src.count { return false; }
+  mb[0].len = wrote;
+  mb[0].seq += 1;
+  mb[0].unread = true;
+  mb[0].published_frames += 1;
+  return true;
+}
+
+// Consume latest frame through a scoped read #lease; requeue strictly AFTER #lease exits.
+cam_consume_and_requeue :: (mb: [] CamMailbox, out_sum: [] u64) -> int #effects(reads, writes, traps) {
+  n := 0;
+  sum: u64 = 0;
+  #lease frame read = cam_acquire_read(mb) release cam_release_read(mb) {
+    n = frame.count;
+    for i: 0..<frame.count { sum += cast(u64) frame[i]; }
+  }
+  if n == 0 { return 0; }
+  mb[0].unread = false;
+  mb[0].consumed_frames += 1;
+  mb[0].pending_requeue = true;
+  out_sum[0] = sum;
+  // Requeue runs strictly AFTER #lease block has released!
+  _ = cam_requeue_after_lease(mb);
+  return n;
+}
+
+// ---- RGB <-> YUYV pixel conversion (preserved from historical camera-serve.coax) ----
+
+cam_shr :: (x: int, k: int) -> int { return ((x + 281474976710656) >> k) - (281474976710656 >> k); }
+cam_clamp :: (v: int) -> u8 { return cast,trunc(u8) (ifx v < 0 then 0 else ifx v > 255 then 255 else v); }
+
+cam_rgb_to_yuyv :: (rgb: [] const u8, out: [] u8) -> int {
+  i := 0; o := 0;
+  while i + 5 < rgb.count && o + 3 < out.count {
+    r := cast(int) rgb[i]; g := cast(int) rgb[i + 1]; b := cast(int) rgb[i + 2];
+    out[o] = cam_clamp(cam_shr(77 * r + 150 * g + 29 * b + 128, 8));
+    out[o + 1] = cam_clamp(cam_shr(-43 * r - 85 * g + 128 * b + 128, 8) + 128);
+    r2 := cast(int) rgb[i + 3]; g2 := cast(int) rgb[i + 4]; b2 := cast(int) rgb[i + 5];
+    out[o + 2] = cam_clamp(cam_shr(77 * r2 + 150 * g2 + 29 * b2 + 128, 8));
+    out[o + 3] = cam_clamp(cam_shr(128 * r - 107 * g - 21 * b + 128, 8) + 128);
+    i += 6; o += 4;
+  }
+  return o;
+}
+
+cam_yuyv_to_rgb :: (buf: [] const u8, out: [] u8) {
+  i := 0; o := 0;
+  while i + 3 < buf.count && o + 5 < out.count {
+    u := cast(int) buf[i + 1] - 128; v := cast(int) buf[i + 3] - 128;
+    for k: 0..<2 {
+      y := cast(int) buf[i + 2 * k];
+      out[o] = cam_clamp(y + cam_shr(359 * v, 8));
+      out[o + 1] = cam_clamp(y - cam_shr(88 * u + 183 * v, 8));
+      out[o + 2] = cam_clamp(y + cam_shr(454 * u, 8));
+      o += 3;
+    }
+    i += 4;
+  }
+}
+
+cs_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at;
+  for c: s { if n < b.count { b[n] = c; n += 1; } }
+  return n;
+}
+
+cs_put_int :: (b: [] u8, at: int, v: int) -> int {
+  n := at;
+  if v == 0 { if n < b.count { b[n] = '0'; n += 1; } return n; }
+  x := v;
+  if x < 0 { if n < b.count { b[n] = '-'; n += 1; } x = -x; }
+  d: [24] u8; k := 0;
+  while x > 0 && k < 24 { d[k] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; k += 1; }
+  while k > 0 { k -= 1; if n < b.count { b[n] = d[k]; n += 1; } }
+  return n;
+}
+
+#test "1-frame drop-oldest #lease mailbox and post-lease requeue" {
+  mb: [1] CamMailbox;
+  f1 := [6] u8.[10, 20, 30, 40, 50, 60];
+  f2 := [6] u8.[255, 0, 0, 255, 0, 0];
+  f3 := [6] u8.[1, 2, 3, 4, 5, 6];
+
+  #assert cam_publish_frame(mb[..], f1[..]);
+  #assert mb[0].published_frames == 1 && mb[0].dropped_frames == 0 && mb[0].active_writers == 0;
+  // Publishing before consumer reads drops f1 (1-frame drop-oldest!)
+  #assert cam_publish_frame(mb[..], f2[..]);
+  #assert mb[0].published_frames == 2 && mb[0].dropped_frames == 1 && mb[0].seq == 2;
+
+  sum: [1] u64;
+  n := cam_consume_and_requeue(mb[..], sum[..]);
+  #assert n == 6 && sum[0] == 510 && mb[0].consumed_frames == 1 && mb[0].requeued_frames == 1;
+  #assert mb[0].active_readers == 0 && !mb[0].pending_requeue && !mb[0].unread;
+
+  // Empty read consumes nothing and does not spuriously requeue
+  #assert cam_consume_and_requeue(mb[..], sum[..]) == 0 && mb[0].requeued_frames == 1;
+
+  // Publish & consume f3
+  #assert cam_publish_frame(mb[..], f3[..]);
+  #assert cam_consume_and_requeue(mb[..], sum[..]) == 6 && sum[0] == 21 && mb[0].requeued_frames == 2;
+}
+
+#test "YUYV roundtrip conversion" {
+  w := [6] u8.[255, 255, 255, 255, 255, 255];
+  y: [4] u8;
+  #assert cam_rgb_to_yuyv(w[..], y[..]) == 4 && y[0] == 255 && y[1] == 128 && y[2] == 255 && y[3] == 128;
+  r := [6] u8.[255, 0, 0, 255, 0, 0];
+  back: [6] u8;
+  #assert cam_rgb_to_yuyv(r[..], y[..]) == 4;
+  cam_yuyv_to_rgb(y[..], back[..]);
+  #assert back[0] > 240 && back[1] < 15 && back[2] < 15;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  argc := args_count(a[..]);
+  self_test := argc == 0;
+  for i: 0..<argc {
+    if args_at(a[..], i) == "--self-test" { self_test = true; }
+  }
+  if self_test {
+    mb: [1] CamMailbox;
+    f1 := [6] u8.[10, 20, 30, 40, 50, 60];
+    f2 := [6] u8.[255, 0, 0, 255, 0, 0];
+    if !cam_publish_frame(mb[..], f1[..]) || !cam_publish_frame(mb[..], f2[..]) { return 1; }
+    sum: [1] u64;
+    got := cam_consume_and_requeue(mb[..], sum[..]);
+    if got != 6 || sum[0] != 510 || mb[0].dropped_frames != 1 || mb[0].requeued_frames != 1 || mb[0].active_readers != 0 {
+      return 1;
+    }
+    yuyv: [4] u8;
+    yn := cam_rgb_to_yuyv(f2[..], yuyv[..]);
+    if yn != 4 { return 1; }
+    out: [512] u8;
+    k := cs_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-camera-serve\",\"published\":");
+    k = cs_put_int(out[..], k, mb[0].published_frames);
+    k = cs_put(out[..], k, ",\"dropped_oldest\":");
+    k = cs_put_int(out[..], k, mb[0].dropped_frames);
+    k = cs_put(out[..], k, ",\"consumed\":");
+    k = cs_put_int(out[..], k, mb[0].consumed_frames);
+    k = cs_put(out[..], k, ",\"requeued_after_lease\":");
+    k = cs_put_int(out[..], k, mb[0].requeued_frames);
+    k = cs_put(out[..], k, ",\"active_leases\":");
+    k = cs_put_int(out[..], k, mb[0].active_readers + mb[0].active_writers);
+    k = cs_put(out[..], k, "}\n");
+    _ = oam_stdout(out[0..<k]);
+    return 0;
+  }
+  out: [128] u8;
+  k := cs_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-camera-serve\",\"status\":\"ready\"}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

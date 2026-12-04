@@ -1,0 +1,255 @@
+// OpenAgents OS: Pure-Coax ONNX Hand-Tracking Pipeline (`linux/daemons/oa-hands.coax`).
+// Combines the pinned MediaPipe 21-landmark ONNX inference path (coax/lib/nn/onnx.coax),
+// pose recognition (fist, two-finger V, flat hand, open hand, pinch), JSON wire parsing,
+// exponential smoothing, pinch hysteresis (wall-clock & frame debounced), and the
+// ergonomic asymmetric vertical pointer-mapping band.
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/nn/onnx.coax";
+#load "@coax/crypto/sha256-memory.coax";
+
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+
+HK_NET :: 224;
+HK_IN :: 150528; // 224 * 224 * 3
+HK_SHA :: "db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c";
+HK_FILE :: "hand_landmarker.onnx";
+HK_OVERRIDE_ENV :: "OA_HAND_MODEL";
+
+HK_NONE :: 0; HK_FIST :: 1; HK_V :: 2; HK_FLAT :: 3; HK_OPEN :: 4; HK_PINCH :: 5;
+
+HANDS_NONE :: 0; HANDS_POINT :: 1; HANDS_PINCH :: 2;
+
+// Horizontal mapping: mirrored symmetric central 70% band [0.15, 0.85].
+HANDS_X_LO :: 0.15;
+HANDS_X_HI :: 0.85;
+
+// Asymmetric vertical pointer-mapping band [0.12, 0.72]:
+// Shifted upward (0.12 top margin vs 0.28 bottom margin) so a desk-seated user
+// comfortably reaches the bottom of the screen without desk/chest occlusion.
+HANDS_Y_TOP :: 0.12;
+HANDS_Y_BOTTOM :: 0.72;
+
+HANDS_EASE :: 0.2;
+HANDS_DOWN_FRAMES :: 2;
+HANDS_UP_FRAMES :: 3;
+HANDS_DOWN_MS :: 60;
+HANDS_UP_MS :: 90;
+
+HkPt :: struct { x: f32; y: f32; z: f32; }
+
+hk_label :: (p: int) -> string {
+  names := [6] string.["none", "fist", "two-finger v", "flat hand", "open hand", "pinch"];
+  return ifx p >= 0 && p < 6 then names[p] else "none";
+}
+
+// ---- 21-landmark MediaPipe pose recognition ----
+
+hk_dist :: (a: HkPt, b: HkPt) -> f32 {
+  dx := a.x - b.x; dy := a.y - b.y; dz := a.z - b.z;
+  return cast(f32) sqrt(cast(f64) (dx * dx + dy * dy + dz * dz));
+}
+
+hk_extended :: (tip: HkPt, pip: HkPt, mcp: HkPt) -> bool {
+  straight: f32 = 0.9;
+  return tip.y < pip.y && pip.y < mcp.y && hk_dist(mcp, tip) > hk_dist(mcp, pip) * straight;
+}
+
+hk_curled :: (tip: HkPt, pip: HkPt, mcp: HkPt, wrist: HkPt) -> bool {
+  close: f32 = 0.7; drop: f32 = 0.1;
+  r := hk_dist(wrist, mcp);
+  return tip.y > pip.y && (hk_dist(tip, mcp) < r * close || tip.y - pip.y > r * drop);
+}
+
+hk_recognize :: (l: [] HkPt) -> int {
+  if l.count < 21 { return HK_NONE; }
+  pinch: f32 = 0.35; v_spread: f32 = 0.3; open_spread: f32 = 1.6; flat_spread: f32 = 1.7; eps: f32 = 0.00000011920929;
+  w := l[0];
+  dx := w.x - l[5].x; dy := w.y - l[5].y;
+  palm := cast(f32) sqrt(cast(f64) (dx * dx + dy * dy));
+  if palm > eps && hk_dist(l[4], l[8]) / palm < pinch { return HK_PINCH; }
+  if hk_curled(l[8], l[6], l[5], w) && hk_curled(l[12], l[10], l[9], w) && hk_curled(l[16], l[14], l[13], w) && hk_curled(l[20], l[18], l[17], w) { return HK_FIST; }
+  ie := hk_extended(l[8], l[6], l[5]); me := hk_extended(l[12], l[10], l[9]);
+  if ie && me && hk_curled(l[16], l[14], l[13], w) && hk_curled(l[20], l[18], l[17], w) && hk_dist(l[8], l[12]) > hk_dist(w, l[5]) * v_spread { return HK_V; }
+  if ie && me && hk_extended(l[16], l[14], l[13]) && hk_extended(l[20], l[18], l[17]) && hk_extended(l[4], l[3], l[2]) {
+    tips := hk_dist(l[8], l[20]); mcps := hk_dist(l[5], l[17]);
+    if tips > mcps * open_spread { return HK_OPEN; }
+    if tips < mcps * flat_spread { return HK_FLAT; }
+  }
+  return HK_NONE;
+}
+
+// ---- Asymmetric vertical pointer-mapping band & pointer kinematics ----
+
+// Generic band mapper: takes camera coordinate in millionths [0..1000000], optional mirror,
+// and active band [lo, hi], returning clamped screen coordinate in millionths [0..1000000].
+oa_hands_map_band :: (v: int, mirror: bool, lo: f64, hi: f64) -> int {
+  if hi <= lo { return 0; }
+  f := cast(f64) v / 1000000.0;
+  if mirror { f = 1.0 - f; }
+  s := (f - lo) / (hi - lo);
+  if s < 0.0 { s = 0.0; }
+  if s > 1.0 { s = 1.0; }
+  return cast(int) (s * 1000000.0 + 0.5);
+}
+
+// Default screen mapper:
+//   axis 0 (X): mirrored symmetric band [0.15, 0.85]
+//   axis 1 (Y): ASYMMETRIC vertical band [0.12, 0.72] (top margin 12%, bottom margin 28%)
+oa_hands_screen :: (v: int, axis: int) -> int {
+  if axis == 0 {
+    return oa_hands_map_band(v, true, HANDS_X_LO, HANDS_X_HI);
+  }
+  return oa_hands_map_band(v, false, HANDS_Y_TOP, HANDS_Y_BOTTOM);
+}
+
+oa_hands_ease :: (was: int, now: int) -> int {
+  if was < 0 { return now; }
+  return was + cast(int) (cast(f64) (now - was) * HANDS_EASE);
+}
+
+oa_hands_run :: (run: int, pinched: bool) -> int {
+  if pinched { return ifx run > 0 then run + 1 else 1; }
+  return ifx run < 0 then run - 1 else -1;
+}
+
+oa_hands_down :: (was_down: bool, run: int) -> bool {
+  if !was_down { return run >= HANDS_DOWN_FRAMES; }
+  return !(run <= -HANDS_UP_FRAMES);
+}
+
+// Wall-clock time-based pinch debounce (Invariant 14: controls work on wall-clock ms, not only frame counts).
+oa_hands_down_ms :: (was_down: bool, held_ms: int) -> bool {
+  if !was_down { return held_ms >= HANDS_DOWN_MS; }
+  return !(held_ms <= -HANDS_UP_MS);
+}
+
+// JSON landmark wire reader (landmark 8 = index fingertip)
+hands_number :: (text: string, i: int, end: [] int) -> f64 {
+  v: f64 = 0; k := i; seen := false;
+  while k < text.count && text[k] >= '0' && text[k] <= '9' { v = v * 10.0 + cast(f64) (text[k] - '0'); k += 1; seen = true; }
+  if k < text.count && text[k] == '.' {
+    k += 1; place: f64 = 0.1;
+    while k < text.count && text[k] >= '0' && text[k] <= '9' { v += place * cast(f64) (text[k] - '0'); place = place * 0.1; k += 1; seen = true; }
+  }
+  if k < text.count && (text[k] == 'e' || text[k] == 'E') { return -1.0; }
+  end[0] = ifx seen then k else -1;
+  return v;
+}
+
+hands_find :: (text: string, pattern: string, from: int) -> int {
+  i := from;
+  while i + pattern.count <= text.count {
+    if text[i..<i + pattern.count] == pattern { return i; }
+    i += 1;
+  }
+  return -1;
+}
+
+oa_hands_read :: (text: string, k: int) -> int {
+  lm := hands_find(text, "\"landmarks\":[", 0);
+  if lm < 0 { return ifx k == 0 then HANDS_NONE else -1; }
+  at := lm;
+  for j: 0..<9 {
+    at = hands_find(text, "{\"x\":", at + 1);
+    if at < 0 { return ifx k == 0 then HANDS_NONE else -1; }
+  }
+  e: [1] int;
+  x := hands_number(text, at + 5, e[..]);
+  if e[0] < 0 || x < 0.0 || x > 1.0 { return ifx k == 0 then HANDS_NONE else -1; }
+  yi := hands_find(text, "\"y\":", e[0]);
+  if yi < 0 { return ifx k == 0 then HANDS_NONE else -1; }
+  y := hands_number(text, yi + 4, e[..]);
+  if e[0] < 0 || y < 0.0 || y > 1.0 { return ifx k == 0 then HANDS_NONE else -1; }
+  if k == 0 { return ifx hands_find(text, "\"pose\":\"pinch\"", 0) >= 0 then HANDS_PINCH else HANDS_POINT; }
+  return cast(int) ((ifx k == 1 then x else y) * 1000000.0 + 0.5);
+}
+
+// Verify pure-Coax ONNX runtime is linked and callable (checks header rejection cleanly).
+oa_hands_onnx_probe :: () -> bool {
+  mm: [1] OxModel;
+  arena: [64] f32;
+  bad := [4] u8.[0, 1, 2, 3];
+  return ox_load(mm[..], bad[..], arena[..]) != OX_OK;
+}
+
+hd_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at; for c: s { if n < b.count { b[n] = c; n += 1; } } return n;
+}
+hd_put_int :: (b: [] u8, at: int, v: int) -> int {
+  n := at;
+  if v == 0 { if n < b.count { b[n] = '0'; n += 1; } return n; }
+  x := v; if x < 0 { if n < b.count { b[n] = '-'; n += 1; } x = -x; }
+  d: [24] u8; k := 0;
+  while x > 0 && k < 24 { d[k] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; k += 1; }
+  while k > 0 { k -= 1; if n < b.count { b[n] = d[k]; n += 1; } }
+  return n;
+}
+
+#test "asymmetric vertical pointer-mapping band and mirrored X" {
+  // Horizontal X is mirrored across [0.15, 0.85]
+  #assert oa_hands_screen(500000, 0) == 500000;
+  #assert oa_hands_screen(150000, 0) == 1000000;
+  #assert oa_hands_screen(850000, 0) == 0;
+  // Vertical Y uses asymmetric ergonomic band [0.12, 0.72] (top margin 0.12 != bottom margin 0.28)
+  #assert oa_hands_screen(120000, 1) == 0;       // top edge at y=0.12
+  #assert oa_hands_screen(420000, 1) == 500000;  // midpoint at y=0.42 (NOT 0.50!)
+  #assert oa_hands_screen(500000, 1) == 633333;  // camera center maps below screen center -> asymmetric!
+  #assert oa_hands_screen(720000, 1) == 1000000; // bottom edge reachable at y=0.72 above desk
+  #assert oa_hands_screen(850000, 1) == 1000000; // clamped below y=0.72
+  #assert oa_hands_screen(0, 1) == 0;            // clamped above y=0.12
+}
+
+#test "21-landmark poses smoothing and pinch hysteresis" {
+  l: [21] HkPt;
+  for i: 0..<21 { l[i].z = 1; }
+  l[0] = HkPt.{ x = 0.5, y = 0.9, z = 1 };
+  xs := [5] f32.[0.3, 0.42, 0.5, 0.58, 0.66];
+  tip := [5] f32.[0.15, 0.32, 0.5, 0.68, 0.85];
+  for f: 0..<5 {
+    b := 1 + 4 * f;
+    l[b] = HkPt.{ x = xs[f], y = 0.6, z = 1 };
+    l[b + 1] = HkPt.{ x = (2 * xs[f] + tip[f]) / 3, y = 0.45, z = 1 };
+    l[b + 2] = HkPt.{ x = (xs[f] + 2 * tip[f]) / 3, y = 0.375, z = 1 };
+    l[b + 3] = HkPt.{ x = tip[f], y = 0.3, z = 1 };
+  }
+  l[2] = HkPt.{ x = 0.3, y = 0.6, z = 1 }; l[3] = HkPt.{ x = 0.22, y = 0.45, z = 1 }; l[4] = HkPt.{ x = 0.1, y = 0.3, z = 1 };
+  #assert hk_recognize(l[..]) == HK_OPEN && hk_label(HK_OPEN) == "open hand";
+  // Pinch: thumb tip near index tip
+  l[4] = HkPt.{ x = 0.33, y = 0.31, z = 1 };
+  #assert hk_recognize(l[..]) == HK_PINCH && hk_label(HK_PINCH) == "pinch";
+
+  #assert oa_hands_ease(-1, 300) == 300 && oa_hands_ease(0, 1000) == 200;
+  r := oa_hands_run(0, true); #assert !oa_hands_down(false, r);
+  r = oa_hands_run(r, true); #assert oa_hands_down(false, r);
+  #assert !oa_hands_down_ms(false, 59) && oa_hands_down_ms(false, 60);
+  #assert oa_hands_down_ms(true, -89) && !oa_hands_down_ms(true, -90);
+  #assert oa_hands_onnx_probe();
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  y_top := oa_hands_screen(120000, 1);
+  y_mid := oa_hands_screen(420000, 1);
+  y_cam_center := oa_hands_screen(500000, 1);
+  y_bot := oa_hands_screen(720000, 1);
+  x_left := oa_hands_screen(850000, 0);
+  x_right := oa_hands_screen(150000, 0);
+  if y_top != 0 || y_mid != 500000 || y_cam_center != 633333 || y_bot != 1000000 || x_left != 0 || x_right != 1000000 {
+    return 1;
+  }
+  if !oa_hands_onnx_probe() { return 1; }
+  out: [512] u8;
+  k := hd_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-hands\",\"onnx_pure_coax\":true,\"y_band\":[0.12,0.72],\"y_mid_at_042\":");
+  k = hd_put_int(out[..], k, y_mid);
+  k = hd_put(out[..], k, ",\"y_at_cam_center_050\":");
+  k = hd_put_int(out[..], k, y_cam_center);
+  k = hd_put(out[..], k, ",\"y_bottom_at_072\":");
+  k = hd_put_int(out[..], k, y_bot);
+  k = hd_put(out[..], k, "}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

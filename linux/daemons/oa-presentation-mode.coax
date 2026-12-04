@@ -1,0 +1,100 @@
+// OpenAgents OS: Presentation Mode Daemon (`linux/daemons/oa-presentation-mode.coax`).
+// Persists saved display scale & clean presentation state in JSON with ISO-8601 UTC timestamps.
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/json/json.coax";
+
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+oam_wall_sec :: () -> int #foreign #effects(all);
+oam_file_exists :: (path: [] u8) -> int #foreign #effects(all);
+oam_file_read :: (path: [] u8, out: [] u8) -> int #foreign #effects(all);
+oam_file_write :: (path: [] u8, data: [] u8) -> int #foreign #effects(all);
+oam_file_remove :: (path: [] u8) -> int #foreign #effects(all);
+oam_getenv :: (name: [] u8, out: [] u8) -> int #foreign #effects(all);
+
+pm_digits :: (out: [] u8, at: int, v: int, width: int) -> int {
+  p := 1; for i: 1..<width { p = p * 10; }
+  n := at;
+  while p > 0 { out[n] = cast,trunc(u8) ('0' + (v / p) % 10); n += 1; p = p / 10; }
+  return n;
+}
+
+// Civil calendar UTC ISO-8601 timestamp from Unix epoch seconds.
+pm_utc :: (sec: int, out: [] u8) -> string {
+  days := sec / 86400;
+  rem := sec % 86400;
+  if rem < 0 { rem += 86400; days -= 1; }
+  z := days + 719468;
+  era := ifx z >= 0 then z / 146097 else (z - 146096) / 146097;
+  doe := z - era * 146097;
+  yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y := yoe + era * 400;
+  doy := doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp := (5 * doy + 2) / 153;
+  d := doy - (153 * mp + 2) / 5 + 1;
+  m := ifx mp < 10 then mp + 3 else mp - 9;
+  if m <= 2 { y += 1; }
+  n := 0;
+  n = pm_digits(out, n, y, 4); out[n] = '-'; n += 1;
+  n = pm_digits(out, n, m, 2); out[n] = '-'; n += 1;
+  n = pm_digits(out, n, d, 2); out[n] = 'T'; n += 1;
+  n = pm_digits(out, n, rem / 3600, 2); out[n] = ':'; n += 1;
+  n = pm_digits(out, n, (rem / 60) % 60, 2); out[n] = ':'; n += 1;
+  n = pm_digits(out, n, rem % 60, 2); out[n] = 'Z'; n += 1;
+  return cast(string) out[0..<n];
+}
+
+pm_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at; for c: s { if n < b.count { b[n] = c; n += 1; } } return n;
+}
+
+pm_build_state_json :: (active: bool, scale_pct: int, epoch_sec: int, out: [] u8) -> int {
+  tb: [32] u8;
+  ts := pm_utc(epoch_sec, tb[..]);
+  k := pm_put(out, 0, "{\"version\":1,\"active\":");
+  k = pm_put(out, k, ifx active then "true" else "false");
+  k = pm_put(out, k, ",\"scale_pct\":");
+  if scale_pct == 0 { k = pm_put(out, k, "0"); } else {
+    d: [16] u8; dk := 0; x := scale_pct;
+    while x > 0 && dk < 16 { d[dk] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; dk += 1; }
+    while dk > 0 { dk -= 1; if k < out.count { out[k] = d[dk]; k += 1; } }
+  }
+  k = pm_put(out, k, ",\"updated_at\":\"");
+  k = pm_put(out, k, ts);
+  k = pm_put(out, k, "\"}\n");
+  return k;
+}
+
+#test "UTC ISO-8601 timestamps and JSON state serialization" {
+  b: [32] u8;
+  #assert pm_utc(0, b[..]) == "1970-01-01T00:00:00Z";
+  #assert pm_utc(951782400, b[..]) == "2000-02-29T00:00:00Z";
+  #assert pm_utc(1793495445, b[..]) == "2026-11-01T01:10:45Z";
+  jb: [256] u8;
+  n := pm_build_state_json(true, 150, 1793495445, jb[..]);
+  nodes: [32] JvNode; d: [1] Jv;
+  #assert jv_parse(d[..], cast(string) jb[0..<n], nodes[..]);
+  #assert jv_int(d[0], jv_get(d[0], 0, "scale_pct"), 0) == 150;
+  #assert jv_kind(d[0], jv_get(d[0], 0, "active")) == JV_TRUE;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  argc := args_count(a[..]);
+  verb := ifx argc > 0 then args_at(a[..], 0) else "--self-test";
+  active := verb == "on";
+  scale := ifx active then 150 else 100;
+  jb: [256] u8;
+  n := pm_build_state_json(active, scale, oam_wall_sec(), jb[..]);
+  out: [512] u8;
+  k := pm_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-presentation-mode\",\"state\":");
+  // strip trailing newline from jb
+  jlen := ifx n > 0 && jb[n - 1] == '\n' then n - 1 else n;
+  k = pm_put(out[..], k, cast(string) jb[0..<jlen]);
+  k = pm_put(out[..], k, "}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

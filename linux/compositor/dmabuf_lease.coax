@@ -1,0 +1,319 @@
+// OpenAgents OS: Zero-copy Vulkan/EGL DMABUF & virtio-gpu cross-domain guest buffer importer
+// using Coax scoped #lease blocks (S3a) with generation counters, fence-before-map ordering,
+// and strict zero CPU pixel readback enforcement backed by #authority desk-buffer-policy.coax.
+#load "@os/policy/desk-buffer-policy.coax";
+
+DMA_MAX_SLOTS :: 64;
+DMA_DESC_BYTES :: 32;
+
+DmaSlot :: struct {
+  used: bool;
+  origin: BufferOrigin;
+  vm_id: int;
+  res_id: int;
+  fd: int;
+  gpu_handle: int;
+  w: int;
+  h: int;
+  stride: int;
+  offset: int;
+  fmt: int;
+  mod_hi: int;
+  mod_lo: int;
+  generation: int;
+  active_readers: int;
+  active_writers: int;
+  fence_signaled: bool;
+  cpu_readbacks: int;
+  acquires: int;
+  releases: int;
+  present_count: int;
+  // Zero-copy Vulkan/EGL/virtio-gpu image descriptor & sync token (NEVER pixel readback!)
+  descriptor: [DMA_DESC_BYTES] u8;
+}
+
+DmaPool :: struct {
+  slots: [DMA_MAX_SLOTS] DmaSlot;
+  active_guest_bufs: int;
+  total_imports: int;
+  total_presents: int;
+  total_cpu_readbacks: int;
+  next_gpu_handle: int;
+  next_gen: int;
+}
+
+DmaScanoutToken :: struct {
+  ok: bool;
+  gpu_handle: int;
+  generation: int;
+  w: int;
+  h: int;
+  origin: BufferOrigin;
+  vm_id: int;
+  res_id: int;
+  token_checksum: u64;
+}
+
+dma_pool_init :: (p: [] DmaPool) {
+  p[0] = DmaPool.{ next_gpu_handle = 1, next_gen = 1 };
+}
+
+dma_put_u32_le :: (dst: [] u8, off: int, v: int) #effects(reads, writes, traps) {
+  dst[off] = cast,trunc(u8) (v & 255);
+  dst[off + 1] = cast,trunc(u8) ((v >> 8) & 255);
+  dst[off + 2] = cast,trunc(u8) ((v >> 16) & 255);
+  dst[off + 3] = cast,trunc(u8) ((v >> 24) & 255);
+}
+
+dma_checksum :: (xs: [] const u8) -> u64 #effects(reads, traps) {
+  acc: u64 = 2166136261;
+  for i: 0..<xs.count {
+    acc = ((acc & 0x0000ffffffffffff) * 33) ^ (cast(u64) xs[i] + 1);
+  }
+  return acc;
+}
+
+// ---- Scoped #lease adapter procedures (enforced statically by E0990-E0993) ----
+
+// Fence-before-map read lease acquisition: refuses unsignaled fences, stale generations, or active writers.
+dma_acquire_read :: (slot: [] DmaSlot, req_gen: int) -> [] const u8 #effects(reads, writes, traps) {
+  v := desk_lease_acquire_read(
+    slot[0].used,
+    slot[0].generation,
+    req_gen,
+    slot[0].active_readers,
+    slot[0].active_writers,
+    slot[0].fence_signaled
+  );
+  if v != LeaseVerdict.admit {
+    return slot[0].descriptor[0..<0];
+  }
+  slot[0].active_readers += 1;
+  slot[0].acquires += 1;
+  return slot[0].descriptor[..];
+}
+
+dma_release_read :: (slot: [] DmaSlot) #effects(reads, writes, traps) {
+  if slot[0].active_readers > 0 {
+    slot[0].active_readers -= 1;
+    slot[0].releases += 1;
+  }
+}
+
+// Exclusive write lease acquisition for binding GPU/virtio-gpu image descriptor & sync fence metadata.
+dma_acquire_write :: (slot: [] DmaSlot, req_gen: int) -> [] u8 #effects(reads, writes, traps) {
+  v := desk_lease_acquire_write(
+    slot[0].used,
+    slot[0].generation,
+    req_gen,
+    slot[0].active_readers,
+    slot[0].active_writers,
+    slot[0].fence_signaled
+  );
+  if v != LeaseVerdict.admit {
+    return slot[0].descriptor[0..<0];
+  }
+  slot[0].active_writers += 1;
+  slot[0].acquires += 1;
+  return slot[0].descriptor[..];
+}
+
+dma_release_write :: (slot: [] DmaSlot) #effects(reads, writes, traps) {
+  if slot[0].active_writers > 0 {
+    slot[0].active_writers -= 1;
+    slot[0].releases += 1;
+  }
+}
+
+// Conflicting submit/retire helper — compiler E0993 statically forbids calling this inside an active #lease!
+dma_retire_slot :: (slot: [] DmaSlot) -> bool #effects(reads, writes, traps) {
+  if !desk_lease_can_retire(slot[0].used, slot[0].active_readers, slot[0].active_writers) {
+    return false;
+  }
+  slot[0].used = false;
+  slot[0].generation += 1;
+  slot[0].fence_signaled = false;
+  slot[0].gpu_handle = -1;
+  return true;
+}
+
+// Import a zero-copy DMABUF (Wayland zwp_linux_dmabuf_v1) or virtio-gpu cross-domain guest surface.
+// Uses a write #lease to populate the Vulkan/EGL image descriptor without touching pixel readback.
+dma_import_buffer :: (
+  p: [] DmaPool,
+  origin: BufferOrigin,
+  vm_id: int,
+  res_id: int,
+  fd: int,
+  w: int,
+  h: int,
+  stride: int,
+  offset: int,
+  fmt: int,
+  flags: int,
+  mod_hi: int,
+  mod_lo: int,
+  advertised: bool,
+  fence_signaled: bool
+) -> int {
+  if desk_plane_admit(false, false, 0, fd) != BufferVerdict.admit { return -1; }
+  verdict := ifx origin == BufferOrigin.virtio_gpu
+    then desk_virtio_gpu_admit(vm_id, res_id, w, h, stride, offset, fmt, flags, advertised, p[0].active_guest_bufs)
+    else desk_buffer_admit(w, h, stride, offset, fmt, flags, advertised, origin);
+  if verdict != BufferVerdict.admit { return -1; }
+
+  idx := -1;
+  for i: 0..<DMA_MAX_SLOTS {
+    if !p[0].slots[i].used { idx = i; break; }
+  }
+  if idx < 0 { return -1; }
+
+  handle := p[0].next_gpu_handle;
+  p[0].next_gpu_handle += 1;
+  gen := p[0].next_gen;
+  p[0].next_gen += 1;
+
+  p[0].slots[idx] = DmaSlot.{
+    used = true,
+    origin = origin,
+    vm_id = vm_id,
+    res_id = res_id,
+    fd = fd,
+    gpu_handle = handle,
+    w = w,
+    h = h,
+    stride = stride,
+    offset = offset,
+    fmt = fmt,
+    mod_hi = mod_hi,
+    mod_lo = mod_lo,
+    generation = gen,
+    fence_signaled = true, // momentarily true to stage immutable Vulkan image descriptor
+    cpu_readbacks = 0
+  };
+
+  // REAL Coax #lease write block: binds GPU/virtio-gpu image descriptor deterministically.
+  slot_view := p[0].slots[idx..<idx + 1];
+  #lease desc write = dma_acquire_write(slot_view, gen) release dma_release_write(slot_view) {
+    if desc.count == DMA_DESC_BYTES {
+      dma_put_u32_le(desc, 0, handle);
+      dma_put_u32_le(desc, 4, w);
+      dma_put_u32_le(desc, 8, h);
+      dma_put_u32_le(desc, 12, fmt);
+      dma_put_u32_le(desc, 16, mod_hi);
+      dma_put_u32_le(desc, 20, mod_lo);
+      dma_put_u32_le(desc, 24, vm_id);
+      dma_put_u32_le(desc, 28, res_id);
+    }
+  }
+
+  // Restore caller's real fence readiness (enforces fence-before-map ordering on subsequent read #leases).
+  p[0].slots[idx].fence_signaled = fence_signaled;
+  p[0].total_imports += 1;
+  if origin == BufferOrigin.virtio_gpu { p[0].active_guest_bufs += 1; }
+  return idx;
+}
+
+// Signal producer GPU fence after DMA_BUF_IOCTL_SYNC / Vulkan timeline semaphore wait completes.
+dma_signal_fence :: (p: [] DmaPool, idx: int) -> bool {
+  if idx < 0 || idx >= DMA_MAX_SLOTS || !p[0].slots[idx].used { return false; }
+  p[0].slots[idx].fence_signaled = true;
+  return true;
+}
+
+// Zero-copy scanout presentation via a REAL Coax #lease read block.
+// Verifies fence-before-map ordering, matching generation, and cpu_readbacks == 0.
+dma_present_zero_copy :: (p: [] DmaPool, idx: int, expected_gen: int) -> DmaScanoutToken {
+  if idx < 0 || idx >= DMA_MAX_SLOTS || !p[0].slots[idx].used {
+    return DmaScanoutToken.{};
+  }
+  s := p[0].slots[idx];
+  if !desk_zero_copy_ok(s.origin, s.cpu_readbacks, s.gpu_handle, s.fence_signaled) {
+    return DmaScanoutToken.{};
+  }
+
+  slot_view := p[0].slots[idx..<idx + 1];
+  sum: u64 = 0;
+  got_bytes := 0;
+
+  // REAL Coax #lease read block: immutable view cannot escape (E0991), cannot be written (E0992),
+  // and slot cannot be retired/mutated while active (E0993).
+  #lease ro read = dma_acquire_read(slot_view, expected_gen) release dma_release_read(slot_view) {
+    got_bytes = ro.count;
+    if ro.count > 0 {
+      sum = dma_checksum(ro);
+    }
+  }
+
+  if got_bytes != DMA_DESC_BYTES {
+    return DmaScanoutToken.{};
+  }
+
+  p[0].slots[idx].present_count += 1;
+  p[0].total_presents += 1;
+  // Re-verify zero-copy invariant post-present.
+  if p[0].slots[idx].cpu_readbacks != 0 || p[0].total_cpu_readbacks != 0 {
+    return DmaScanoutToken.{};
+  }
+  return DmaScanoutToken.{
+    ok = true,
+    gpu_handle = s.gpu_handle,
+    generation = s.generation,
+    w = s.w,
+    h = s.h,
+    origin = s.origin,
+    vm_id = s.vm_id,
+    res_id = s.res_id,
+    token_checksum = sum
+  };
+}
+
+// Retire a slot strictly AFTER all #lease blocks have released.
+dma_drop_buffer :: (p: [] DmaPool, idx: int) -> bool {
+  if idx < 0 || idx >= DMA_MAX_SLOTS || !p[0].slots[idx].used { return false; }
+  was_guest := p[0].slots[idx].origin == BufferOrigin.virtio_gpu;
+  slot_view := p[0].slots[idx..<idx + 1];
+  if !dma_retire_slot(slot_view) { return false; }
+  if was_guest && p[0].active_guest_bufs > 0 { p[0].active_guest_bufs -= 1; }
+  return true;
+}
+
+#test "zero-copy DMABUF and virtio-gpu #lease import fence-before-map and retirement" {
+  pool: [1] DmaPool;
+  dma_pool_init(pool[..]);
+
+  // 1. Import 5120x2160 DMABUF (> legacy 3840x2160 cap!) with unsignaled fence first.
+  s0 := dma_import_buffer(pool[..], BufferOrigin.dmabuf, 0, 0, 7, 5120, 2160, 20480, 0, DESK_FMT_AR24, 0, 0, 0, true, false);
+  #assert s0 == 0;
+  gen0 := pool[0].slots[s0].generation;
+  #assert pool[0].slots[s0].acquires == 1 && pool[0].slots[s0].releases == 1 && pool[0].slots[s0].active_writers == 0;
+
+  // Fence-before-map: unsignaled fence MUST refuse zero-copy scanout!
+  t_blocked := dma_present_zero_copy(pool[..], s0, gen0);
+  #assert !t_blocked.ok;
+
+  // Signal fence -> #lease read succeeds with 0 CPU readbacks!
+  #assert dma_signal_fence(pool[..], s0);
+  t0 := dma_present_zero_copy(pool[..], s0, gen0);
+  #assert t0.ok && t0.w == 5120 && t0.h == 2160 && t0.token_checksum != 0;
+  #assert pool[0].slots[s0].active_readers == 0 && pool[0].slots[s0].cpu_readbacks == 0 && pool[0].total_cpu_readbacks == 0;
+
+  // Stale generation MUST fail closed!
+  t_stale := dma_present_zero_copy(pool[..], s0, gen0 + 99);
+  #assert !t_stale.ok;
+
+  // 2. Import virtio-gpu cross-domain guest window buffer from microVM #2, resource #42.
+  s1 := dma_import_buffer(pool[..], BufferOrigin.virtio_gpu, 2, 42, 9, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, 0, 0, true, true);
+  #assert s1 == 1 && pool[0].active_guest_bufs == 1;
+  gen1 := pool[0].slots[s1].generation;
+  t1 := dma_present_zero_copy(pool[..], s1, gen1);
+  #assert t1.ok && t1.origin == BufferOrigin.virtio_gpu && t1.vm_id == 2 && t1.res_id == 42;
+  #assert pool[0].total_cpu_readbacks == 0;
+
+  // Unadvertised modifier refused!
+  #assert dma_import_buffer(pool[..], BufferOrigin.virtio_gpu, 2, 43, 10, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, 0, 0, false, true) == -1;
+
+  // Clean retirement after #lease exits; subsequent reuse with old gen fails!
+  #assert dma_drop_buffer(pool[..], s1) && pool[0].active_guest_bufs == 0;
+  #assert !dma_present_zero_copy(pool[..], s1, gen1).ok;
+}

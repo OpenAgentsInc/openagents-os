@@ -1,0 +1,287 @@
+// OpenAgents OS: desk-control-v2 strict JSON wire decoder & bounded input lease manager.
+// Backed by #authority core/policy/desk-control-policy.coax.
+#load "@coax/json/json.coax";
+#load "@os/policy/desk-control-policy.coax";
+
+CW_INFO :: 1; CW_LIST :: 2; CW_ACQUIRE :: 3; CW_KEY :: 4; CW_BUTTON :: 5;
+CW_MOVE :: 6; CW_RELATIVE :: 7; CW_WHEEL :: 8; CW_TEXT :: 9; CW_STOP :: 10; CW_SHOT :: 11;
+
+ControlRequest :: struct {
+  kind: int;
+  session: int;
+  handle: int;
+  revision: int;
+  ms: int;
+  code: int;
+  down: bool;
+  x: int;
+  y: int;
+  data: [4096] u8;
+  n: int;
+}
+
+CW_NAMES :: [11] string.["info", "list", "acquire", "key", "button", "move", "relative", "wheel", "text", "stop", "shot"];
+CW_FIELDS :: [15] string.["generation", "type", "session", "handle", "revision", "ms", "code", "down", "x", "y", "dx", "dy", "clicks", "text", "path"];
+
+// Support multi-head desktops up to 8 * 7680 wide and 4320 tall.
+CW_MAX_X :: 61439;
+CW_MAX_Y :: 4319;
+
+cw_int :: (d: Jv, name: string) -> int {
+  return jv_int(d, jv_get(d, 0, name), -2049);
+}
+
+cw_parse :: (line: string, out: [] ControlRequest) -> bool {
+  out[0] = ControlRequest.{};
+  nodes: [64] JvNode; doc: [1] Jv;
+  if !jv_parse(doc[..], line, nodes[..]) || jv_kind(doc[0], 0) != JV_OBJECT { return false; }
+  d := doc[0]; seen: [15] bool;
+  k := d.nodes[0].first;
+  while k != -1 {
+    field := CW_FIELDS.count;
+    for i: 0..<CW_FIELDS.count { if jv_raw_eq(jv_key(d, k), CW_FIELDS[i]) { field = i; break; } }
+    if field == CW_FIELDS.count { return false; }
+    if seen[field] { return false; }
+    seen[field] = true;
+    k = d.nodes[k].next;
+  }
+  if cw_int(d, "generation") != 2 { return false; }
+  ty := jv_get(d, 0, "type");
+  if jv_kind(d, ty) != JV_STRING { return false; }
+  q: ControlRequest;
+  for i: 0..<CW_NAMES.count { if jv_raw(d, ty) == CW_NAMES[i] { q.kind = i + 1; } }
+  if q.kind == 0 { return false; }
+  if q.kind == CW_INFO || q.kind == CW_LIST { out[0] = q; return true; }
+
+  q.session = cw_int(d, "session");
+  if !ctrl_range(q.session, 1, 9007199254740991) { return false; }
+  if q.kind == CW_STOP { out[0] = q; return true; }
+
+  q.handle = cw_int(d, "handle");
+  q.revision = cw_int(d, "revision");
+  if !ctrl_range(q.handle, 1, 255) || !ctrl_range(q.revision, 1, 9007199254740991) { return false; }
+
+  if q.kind == CW_ACQUIRE {
+    q.ms = cw_int(d, "ms");
+    if !ctrl_range(q.ms, 1, CTRL_MAX_TTL_MS) { return false; }
+  }
+  if q.kind == CW_KEY || q.kind == CW_BUTTON {
+    q.code = cw_int(d, "code");
+    lo := ifx q.kind == CW_KEY then 1 else 272;
+    hi := ifx q.kind == CW_KEY then 255 else 279;
+    if !ctrl_range(q.code, lo, hi) { return false; }
+    down := jv_kind(d, jv_get(d, 0, "down"));
+    if down != JV_TRUE && down != JV_FALSE { return false; }
+    q.down = down == JV_TRUE;
+  }
+  if q.kind == CW_MOVE || q.kind == CW_RELATIVE {
+    q.x = cw_int(d, ifx q.kind == CW_MOVE then "x" else "dx");
+    q.y = cw_int(d, ifx q.kind == CW_MOVE then "y" else "dy");
+    xlo := ifx q.kind == CW_MOVE then 0 else -2048;
+    xhi := ifx q.kind == CW_MOVE then CW_MAX_X else 2048;
+    ylo := ifx q.kind == CW_MOVE then 0 else -2048;
+    yhi := ifx q.kind == CW_MOVE then CW_MAX_Y else 2048;
+    if !ctrl_range(q.x, xlo, xhi) || !ctrl_range(q.y, ylo, yhi) { return false; }
+  }
+  if q.kind == CW_WHEEL {
+    q.x = cw_int(d, "clicks");
+    if !ctrl_range(q.x, -20, 20) { return false; }
+  }
+  if q.kind == CW_TEXT {
+    node := jv_get(d, 0, "text");
+    if jv_kind(d, node) != JV_STRING { return false; }
+    n := jv_str(d, node, q.data[0..<256]);
+    if n < 1 || n > 256 { return false; }
+    for i: 0..<n {
+      c := q.data[i];
+      if !((c >= 32 && c <= 126) || c == 9 || c == 10) { return false; }
+    }
+    q.n = n;
+  }
+  if q.kind == CW_SHOT {
+    node := jv_get(d, 0, "path");
+    if jv_kind(d, node) != JV_STRING { return false; }
+    n := jv_str(d, node, q.data[..]);
+    if n < 1 || n > 4096 { return false; }
+    for i: 0..<n { if q.data[i] == 0 { return false; } }
+    q.n = n;
+  }
+  out[0] = q;
+  return true;
+}
+
+// Stateful desk-control-v2 lease tracker ensuring instant release & zero stuck synthetic keys.
+DeskControlMgr :: struct {
+  on: bool;
+  owner: int;
+  handle: int;
+  surface: int;
+  revision: int;
+  deadline_ms: int;
+  keys: [256] bool;
+  buttons: [8] bool;
+  last_release_reason: CtrlLeaseVerdict;
+  released_keys_total: int;
+  released_buttons_total: int;
+  release_count: int;
+}
+
+dc_active_keys :: (m: DeskControlMgr) -> int {
+  n := 0;
+  for i: 1..<256 { if m.keys[i] { n += 1; } }
+  return n;
+}
+
+dc_active_buttons :: (m: DeskControlMgr) -> int {
+  n := 0;
+  for i: 0..<8 { if m.buttons[i] { n += 1; } }
+  return n;
+}
+
+dc_release :: (m: [] DeskControlMgr, reason: CtrlLeaseVerdict) -> int {
+  if !m[0].on { return 0; }
+  cleared := 0;
+  for i: 1..<256 {
+    if m[0].keys[i] { m[0].keys[i] = false; cleared += 1; m[0].released_keys_total += 1; }
+  }
+  for b: 0..<8 {
+    if m[0].buttons[b] { m[0].buttons[b] = false; m[0].released_buttons_total += 1; }
+  }
+  m[0].on = false;
+  m[0].owner = -1;
+  m[0].handle = 0;
+  m[0].surface = -1;
+  m[0].revision = 0;
+  m[0].deadline_ms = 0;
+  m[0].last_release_reason = reason;
+  m[0].release_count += 1;
+  return cleared;
+}
+
+dc_acquire :: (
+  m: [] DeskControlMgr,
+  caller: int,
+  handle: int,
+  surface: int,
+  revision: int,
+  physical_keys: int,
+  physical_buttons: int,
+  visible: bool,
+  occluded: bool,
+  focused: bool,
+  now_ms: int,
+  ttl_ms: int
+) -> CtrlAcquireVerdict {
+  v := ctrl_lease_admit_acquire(
+    m[0].on, m[0].owner, caller,
+    physical_keys, physical_buttons,
+    visible, occluded, focused, ttl_ms
+  );
+  if v != CtrlAcquireVerdict.admit { return v; }
+  if m[0].on { _ = dc_release(m, CtrlLeaseVerdict.inactive); }
+  m[0].on = true;
+  m[0].owner = caller;
+  m[0].handle = handle;
+  m[0].surface = surface;
+  m[0].revision = revision;
+  m[0].deadline_ms = now_ms + ttl_ms;
+  return CtrlAcquireVerdict.admit;
+}
+
+dc_validate_input :: (
+  m: [] DeskControlMgr,
+  caller: int,
+  handle: int,
+  current_rev: int,
+  focused: bool,
+  now_ms: int
+) -> CtrlLeaseVerdict {
+  if m[0].on && m[0].handle != handle {
+    _ = dc_release(m, CtrlLeaseVerdict.wrong_owner);
+    return CtrlLeaseVerdict.wrong_owner;
+  }
+  v := ctrl_lease_check(
+    m[0].on, m[0].owner, caller,
+    m[0].revision, current_rev,
+    focused, false, false,
+    now_ms, m[0].deadline_ms
+  );
+  if v != CtrlLeaseVerdict.live && m[0].on {
+    _ = dc_release(m, v);
+  }
+  return v;
+}
+
+// Instant auto-release hooks:
+dc_on_focus_change :: (m: [] DeskControlMgr, focused_surface: int) -> bool {
+  if !m[0].on { return false; }
+  if m[0].surface != focused_surface {
+    _ = dc_release(m, CtrlLeaseVerdict.focus_lost);
+    return true;
+  }
+  return false;
+}
+
+dc_on_physical_input :: (m: [] DeskControlMgr) -> bool {
+  if !m[0].on { return false; }
+  _ = dc_release(m, CtrlLeaseVerdict.physical_input);
+  return true;
+}
+
+dc_on_disconnect :: (m: [] DeskControlMgr, owner: int) -> bool {
+  if !m[0].on || m[0].owner != owner { return false; }
+  _ = dc_release(m, CtrlLeaseVerdict.disconnected);
+  return true;
+}
+
+dc_tick :: (m: [] DeskControlMgr, focused_surface: int, current_rev: int, now_ms: int) -> bool {
+  if !m[0].on { return false; }
+  v := ctrl_lease_check(
+    m[0].on, m[0].owner, m[0].owner,
+    m[0].revision, current_rev,
+    focused_surface == m[0].surface,
+    false, false,
+    now_ms, m[0].deadline_ms
+  );
+  if v != CtrlLeaseVerdict.live {
+    _ = dc_release(m, v);
+    return true;
+  }
+  return false;
+}
+
+#test "desk-control-v2 wire parsing and instant auto-release triggers" {
+  q: [1] ControlRequest;
+  #assert cw_parse("{\"generation\":2,\"type\":\"info\"}", q[..]) && q[0].kind == CW_INFO;
+  #assert cw_parse("{\"generation\":2,\"type\":\"acquire\",\"session\":7,\"handle\":4,\"revision\":9,\"ms\":2000}", q[..]);
+  #assert q[0].kind == CW_ACQUIRE && q[0].ms == 2000;
+  // Multi-head > 3840x2160 pointer move coordinates admitted
+  #assert cw_parse("{\"generation\":2,\"type\":\"move\",\"session\":7,\"handle\":4,\"revision\":9,\"x\":5100,\"y\":1800}", q[..]);
+  #assert q[0].x == 5100 && q[0].y == 1800;
+  // Bad generation or excess TTL refused
+  #assert !cw_parse("{\"generation\":1,\"type\":\"info\"}", q[..]);
+  #assert !cw_parse("{\"generation\":2,\"type\":\"acquire\",\"session\":7,\"handle\":4,\"revision\":9,\"ms\":5001}", q[..]);
+
+  m: [1] DeskControlMgr;
+  // 1. Focus loss -> instant auto-release + clears held keys
+  #assert dc_acquire(m[..], 1, 4, 10, 9, 0, 0, true, false, true, 1000, 2000) == CtrlAcquireVerdict.admit;
+  m[0].keys[30] = true; m[0].buttons[0] = true;
+  #assert dc_on_focus_change(m[..], 11);
+  #assert !m[0].on && m[0].last_release_reason == CtrlLeaseVerdict.focus_lost && dc_active_keys(m[0]) == 0 && dc_active_buttons(m[0]) == 0;
+
+  // 2. Physical user input -> instant auto-release
+  #assert dc_acquire(m[..], 1, 4, 10, 9, 0, 0, true, false, true, 1000, 2000) == CtrlAcquireVerdict.admit;
+  m[0].keys[17] = true;
+  #assert dc_on_physical_input(m[..]);
+  #assert !m[0].on && m[0].last_release_reason == CtrlLeaseVerdict.physical_input && dc_active_keys(m[0]) == 0;
+
+  // 3. TTL expiry -> instant auto-release
+  #assert dc_acquire(m[..], 1, 4, 10, 9, 0, 0, true, false, true, 1000, 500) == CtrlAcquireVerdict.admit;
+  #assert !dc_tick(m[..], 10, 9, 1499) && m[0].on;
+  #assert dc_tick(m[..], 10, 9, 1500) && !m[0].on && m[0].last_release_reason == CtrlLeaseVerdict.expired;
+
+  // 4. Client disconnect -> instant auto-release
+  #assert dc_acquire(m[..], 3, 4, 10, 9, 0, 0, true, false, true, 2000, 1000) == CtrlAcquireVerdict.admit;
+  #assert !dc_on_disconnect(m[..], 99) && m[0].on;
+  #assert dc_on_disconnect(m[..], 3) && !m[0].on && m[0].last_release_reason == CtrlLeaseVerdict.disconnected;
+}

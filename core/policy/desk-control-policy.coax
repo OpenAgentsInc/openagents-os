@@ -1,0 +1,234 @@
+// OpenAgents OS: desk-control-v2 leased targeted input admission & escape-hatch policy (#authority).
+// Enforces bounded lease TTLs, instant auto-release on focus loss / physical user input / TTL expiry /
+// client disconnect, untrusted or stale lease refusal, and unbypassable escape hatches
+// (Ctrl+Alt+F1..F12 DRM master VT switching and hold-Escape 3s session abort).
+#authority;
+
+CTRL_MAX_TTL_MS :: 5000;
+CTRL_WINDOW_SLOTS :: 256;
+CTRL_ESC_KEYCODE :: 1;
+CTRL_ESC_HOLD_ABORT_MS :: 3000;
+
+CtrlAcquireVerdict :: enum u8 {
+  admit = 0;
+  busy = 1;
+  physical_input_held = 2;
+  window_not_visible = 3;
+  window_occluded = 4;
+  focus_mismatch = 5;
+  bad_ttl = 6;
+}
+
+CtrlLeaseVerdict :: enum u8 {
+  live = 0;
+  inactive = 1;
+  wrong_owner = 2;
+  stale_revision = 3;
+  focus_lost = 4;
+  physical_input = 5;
+  expired = 6;
+  disconnected = 7;
+}
+
+EscapeAction :: enum u8 {
+  none = 0;
+  vt_switch = 1;
+  abort_session = 2;
+}
+
+// Inclusive integer range guard.
+ctrl_range :: (v: int, low: int, high: int) -> bool #effects(traps) {
+  return v >= low && v <= high;
+}
+
+// Allocates the lowest free window handle in 1..255 from a bounded 256-slot table, or 0 if full/invalid.
+ctrl_window_slot :: (occupied: [] bool) -> int #effects(reads, traps) {
+  if occupied.count != CTRL_WINDOW_SLOTS { return 0; }
+  for i: 1..<occupied.count {
+    if !occupied[i] { return i; }
+  }
+  return 0;
+}
+
+// Admission gate for acquiring a desk-control-v2 input lease on a target window.
+ctrl_lease_admit_acquire :: (
+  on: bool,
+  current_owner: int,
+  caller: int,
+  physical_keys_held: int,
+  physical_buttons_held: int,
+  window_visible: bool,
+  window_occluded: bool,
+  focus_matches: bool,
+  ttl_ms: int
+) -> CtrlAcquireVerdict #effects(traps) {
+  if !ctrl_range(ttl_ms, 1, CTRL_MAX_TTL_MS) {
+    return CtrlAcquireVerdict.bad_ttl;
+  }
+  if on && current_owner != caller {
+    return CtrlAcquireVerdict.busy;
+  }
+  if physical_keys_held > 0 || physical_buttons_held > 0 {
+    return CtrlAcquireVerdict.physical_input_held;
+  }
+  if !window_visible {
+    return CtrlAcquireVerdict.window_not_visible;
+  }
+  if window_occluded {
+    return CtrlAcquireVerdict.window_occluded;
+  }
+  if !focus_matches {
+    return CtrlAcquireVerdict.focus_mismatch;
+  }
+  return CtrlAcquireVerdict.admit;
+}
+
+// Live-lease validation: returns CtrlLeaseVerdict.live ONLY if every ownership, focus,
+// physical-input, connection, and wall-clock deadline invariant holds. Any other verdict
+// requires immediate lease release and release of all synthetically held keys/buttons.
+ctrl_lease_check :: (
+  on: bool,
+  owner: int,
+  caller: int,
+  revision: int,
+  current_rev: int,
+  focused: bool,
+  physical_input_seen: bool,
+  disconnected: bool,
+  now_ms: int,
+  deadline_ms: int
+) -> CtrlLeaseVerdict #effects(traps) {
+  if !on { return CtrlLeaseVerdict.inactive; }
+  if disconnected { return CtrlLeaseVerdict.disconnected; }
+  if physical_input_seen { return CtrlLeaseVerdict.physical_input; }
+  if owner != caller { return CtrlLeaseVerdict.wrong_owner; }
+  if revision != current_rev { return CtrlLeaseVerdict.stale_revision; }
+  if !focused { return CtrlLeaseVerdict.focus_lost; }
+  if now_ms >= deadline_ms { return CtrlLeaseVerdict.expired; }
+  return CtrlLeaseVerdict.live;
+}
+
+// Legacy boolean helper preserved for concise callers.
+ctrl_live :: (
+  on: bool,
+  owner: int,
+  caller: int,
+  revision: int,
+  current: int,
+  focused: bool,
+  now: int,
+  deadline: int
+) -> bool #effects(traps) {
+  return ctrl_lease_check(on, owner, caller, revision, current, focused, false, false, now, deadline) == CtrlLeaseVerdict.live;
+}
+
+// Maps Linux evdev function keycodes F1..F12 to VT number 1..12, or 0 for non-VT keys.
+ctrl_vt_from_keycode :: (keycode: int) -> int #effects(traps) {
+  if keycode >= 59 && keycode <= 68 { return keycode - 58; }
+  if keycode == 87 { return 11; }
+  if keycode == 88 { return 12; }
+  return 0;
+}
+
+// Escape-hatch evaluator: Ctrl+Alt+F1..F12 always triggers VT DRM master switch;
+// holding Escape >= 3000 ms always aborts the graphical session cleanly.
+ctrl_escape_hatch :: (ctrl_down: bool, alt_down: bool, keycode: int, esc_held_ms: int) -> EscapeAction #effects(traps) {
+  if ctrl_down && alt_down && ctrl_vt_from_keycode(keycode) > 0 {
+    return EscapeAction.vt_switch;
+  }
+  if keycode == CTRL_ESC_KEYCODE && esc_held_ms >= CTRL_ESC_HOLD_ABORT_MS {
+    return EscapeAction.abort_session;
+  }
+  return EscapeAction.none;
+}
+
+// Targeted input may only dispatch to a leased client when no escape hatch fired and the lease is live.
+ctrl_allow_synthetic_input :: (esc: EscapeAction, verdict: CtrlLeaseVerdict) -> bool #effects(traps) {
+  return esc == EscapeAction.none && verdict == CtrlLeaseVerdict.live;
+}
+
+#test "window handles reuse only a free bounded slot" {
+  busy: [256] bool;
+  #assert ctrl_window_slot(busy[..]) == 1;
+  busy[1] = true;
+  #assert ctrl_window_slot(busy[..]) == 2;
+  for i: 1..<256 { busy[i] = true; }
+  #assert ctrl_window_slot(busy[..]) == 0;
+  busy[255] = false;
+  #assert ctrl_window_slot(busy[..]) == 255;
+  #assert ctrl_window_slot(busy[0..<255]) == 0;
+}
+
+#test "integer bounds include exactly their endpoints" {
+  #assert ctrl_range(1, 1, 5000) && ctrl_range(5000, 1, 5000);
+  #assert !ctrl_range(0, 1, 5000) && !ctrl_range(5001, 1, 5000);
+  #assert ctrl_range(-2048, -2048, 2048) && ctrl_range(2048, -2048, 2048);
+  #assert !ctrl_range(-2049, -2048, 2048) && !ctrl_range(2049, -2048, 2048);
+}
+
+#test "acquire admission enforces TTL busy physical-input visibility occlusion and focus" {
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, true, false, true, 1) == CtrlAcquireVerdict.admit;
+  #assert ctrl_lease_admit_acquire(true, 1, 1, 0, 0, true, false, true, 5000) == CtrlAcquireVerdict.admit;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, true, false, true, 0) == CtrlAcquireVerdict.bad_ttl;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, true, false, true, 5001) == CtrlAcquireVerdict.bad_ttl;
+  #assert ctrl_lease_admit_acquire(true, 2, 1, 0, 0, true, false, true, 1000) == CtrlAcquireVerdict.busy;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 1, 0, true, false, true, 1000) == CtrlAcquireVerdict.physical_input_held;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 1, true, false, true, 1000) == CtrlAcquireVerdict.physical_input_held;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, false, false, true, 1000) == CtrlAcquireVerdict.window_not_visible;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, true, true, true, 1000) == CtrlAcquireVerdict.window_occluded;
+  #assert ctrl_lease_admit_acquire(false, 0, 1, 0, 0, true, false, false, 1000) == CtrlAcquireVerdict.focus_mismatch;
+}
+
+#test "instant auto-release on focus loss physical input TTL expiry disconnect or owner mismatch" {
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, true, false, false, 99, 100) == CtrlLeaseVerdict.live;
+  #assert ctrl_lease_check(false, 1, 1, 4, 4, true, false, false, 99, 100) == CtrlLeaseVerdict.inactive;
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, true, false, true, 99, 100) == CtrlLeaseVerdict.disconnected;
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, true, true, false, 99, 100) == CtrlLeaseVerdict.physical_input;
+  #assert ctrl_lease_check(true, 1, 2, 4, 4, true, false, false, 99, 100) == CtrlLeaseVerdict.wrong_owner;
+  #assert ctrl_lease_check(true, 1, 1, 4, 5, true, false, false, 99, 100) == CtrlLeaseVerdict.stale_revision;
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, false, false, false, 99, 100) == CtrlLeaseVerdict.focus_lost;
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, true, false, false, 100, 100) == CtrlLeaseVerdict.expired;
+  #assert ctrl_lease_check(true, 1, 1, 4, 4, true, false, false, 101, 100) == CtrlLeaseVerdict.expired;
+
+  #assert ctrl_live(true, 0, 0, 4, 4, true, 99, 100);
+  #assert !ctrl_live(false, 0, 0, 4, 4, true, 99, 100);
+  #assert !ctrl_live(true, 0, 1, 4, 4, true, 99, 100);
+  #assert !ctrl_live(true, 0, 0, 4, 5, true, 99, 100);
+  #assert !ctrl_live(true, 0, 0, 4, 4, false, 99, 100);
+  #assert !ctrl_live(true, 0, 0, 4, 4, true, 100, 100);
+}
+
+#test "escape hatches preserve Ctrl+Alt+F1..F12 VT switch and hold-Escape 3s abort" {
+  #assert ctrl_vt_from_keycode(58) == 0 && ctrl_vt_from_keycode(59) == 1 && ctrl_vt_from_keycode(60) == 2;
+  #assert ctrl_vt_from_keycode(64) == 6 && ctrl_vt_from_keycode(68) == 10 && ctrl_vt_from_keycode(69) == 0;
+  #assert ctrl_vt_from_keycode(87) == 11 && ctrl_vt_from_keycode(88) == 12 && ctrl_vt_from_keycode(89) == 0;
+
+  #assert ctrl_escape_hatch(true, true, 59, 0) == EscapeAction.vt_switch;
+  #assert ctrl_escape_hatch(true, true, 60, 0) == EscapeAction.vt_switch;
+  #assert ctrl_escape_hatch(true, true, 64, 0) == EscapeAction.vt_switch;
+  #assert ctrl_escape_hatch(true, true, 88, 0) == EscapeAction.vt_switch;
+  #assert ctrl_escape_hatch(true, false, 60, 0) == EscapeAction.none;
+  #assert ctrl_escape_hatch(false, true, 60, 0) == EscapeAction.none;
+  #assert ctrl_escape_hatch(true, true, 30, 0) == EscapeAction.none;
+
+  #assert ctrl_escape_hatch(false, false, 1, 2999) == EscapeAction.none;
+  #assert ctrl_escape_hatch(false, false, 1, 3000) == EscapeAction.abort_session;
+  #assert ctrl_escape_hatch(false, false, 1, 5000) == EscapeAction.abort_session;
+  #assert ctrl_escape_hatch(false, false, 2, 5000) == EscapeAction.none;
+
+  #assert ctrl_allow_synthetic_input(EscapeAction.none, CtrlLeaseVerdict.live);
+  #assert !ctrl_allow_synthetic_input(EscapeAction.vt_switch, CtrlLeaseVerdict.live);
+  #assert !ctrl_allow_synthetic_input(EscapeAction.abort_session, CtrlLeaseVerdict.live);
+  #assert !ctrl_allow_synthetic_input(EscapeAction.none, CtrlLeaseVerdict.focus_lost);
+}
+
+#forall "Ctrl+Alt+F2..F6 always preempts synthetic input" k: 60..<65 {
+  esc := ctrl_escape_hatch(true, true, k, 0);
+  #assert esc == EscapeAction.vt_switch;
+  #assert !ctrl_allow_synthetic_input(esc, CtrlLeaseVerdict.live);
+}
+
+#test "policy constants pinned" {
+  #assert CTRL_MAX_TTL_MS == 5000 && CTRL_WINDOW_SLOTS == 256;
+  #assert CTRL_ESC_KEYCODE == 1 && CTRL_ESC_HOLD_ABORT_MS == 3000;
+}

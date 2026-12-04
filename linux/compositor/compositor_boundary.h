@@ -1,0 +1,98 @@
+/* Firm reason: 6 (narrow #boundary C header declaring OS syscall effects for oa-compositor: portable AF_UNIX SCM_RIGHTS Wayland & desk-control-v2 sockets, memfd/SHM, zero-copy Vulkan/DMABUF fence sync, multi-card DRM/KMS, logind seat ownership, VT signals, evdev input, and rootless Xwayland) */
+#ifndef OA_COMPOSITOR_BOUNDARY_H
+#define OA_COMPOSITOR_BOUNDARY_H
+
+#include <stdint.h>
+#include "tool-native.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Clock, I/O, env, filesystem */
+int64_t oa_now_ms(void);
+int64_t oa_sleep_ms(int64_t ms);
+int64_t oa_getenv(coax_v_u8 name, coax_v_u8 out);
+int64_t oa_stdout_write(coax_v_u8 s);
+int64_t oa_stderr_write(coax_v_u8 s);
+int64_t oa_file_read(coax_v_u8 path, coax_v_u8 out);
+int64_t oa_file_write(coax_v_u8 path, coax_v_u8 data);
+int64_t oa_signal_install(void);
+int64_t oa_signal_stopped(void);
+
+/* Wayland AF_UNIX socket + SCM_RIGHTS + SHM/memfd */
+int64_t oa_wl_listen(coax_v_u8 path);
+int64_t oa_wl_unlisten(coax_v_u8 path);
+int64_t oa_wl_accept(void);
+int64_t oa_wl_recv(int64_t h, coax_v_u8 out);
+int64_t oa_wl_fd_count(void);
+int64_t oa_wl_fd(int64_t i);
+int64_t oa_wl_send(int64_t h, coax_v_u8 s, int64_t fd);
+int64_t oa_wl_hangup(int64_t h);
+int64_t oa_wl_close_fd(int64_t fd);
+int64_t oa_wl_memfd(coax_v_u8 data);
+int64_t oa_wl_map(int64_t fd, int64_t size);
+int64_t oa_wl_unmap(int64_t m);
+int64_t oa_wl_read(int64_t m, int64_t offset, coax_v_u8 out);
+int64_t oa_poll(int64_t timeout_ms);
+
+/* desk-control-v2 AF_UNIX socket (chmod 0600) */
+int64_t oa_desk_listen(coax_v_u8 path);
+int64_t oa_desk_unlisten(coax_v_u8 path);
+int64_t oa_desk_accept(void);
+int64_t oa_desk_recv(int64_t h, coax_v_u8 out);
+int64_t oa_desk_send(int64_t h, coax_v_u8 s);
+int64_t oa_desk_close(int64_t h);
+
+/* Zero-copy Vulkan/EGL/DMABUF & virtio-gpu boundary (ZERO CPU pixel readback!) */
+int64_t oa_gpu_open(coax_v_u8 node);
+int64_t oa_gpu_format_count(void);
+int64_t oa_gpu_format(int64_t idx, int64_t field);
+int64_t oa_gpu_device(void);
+int64_t oa_gpu_import_dmabuf(int64_t fd, int64_t w, int64_t h, int64_t stride, int64_t offset, int64_t fmt, int64_t mod_hi, int64_t mod_lo);
+int64_t oa_gpu_wait_fence(int64_t slot);
+int64_t oa_gpu_present_zero_copy(int64_t slot, int64_t head);
+int64_t oa_gpu_drop(int64_t slot);
+int64_t oa_gpu_cpu_readbacks(void);
+int64_t oa_gpu_close(void);
+
+/* logind seat ownership & non-root DRM/input fd handoff */
+int64_t oa_logind_take_control(void);
+int64_t oa_logind_release_control(void);
+int64_t oa_logind_take_device(int64_t major, int64_t minor);
+int64_t oa_logind_release_device(int64_t major, int64_t minor);
+
+/* Multi-card DRM/KMS & hotplug + VT switching + evdev input + Xwayland */
+int64_t oa_drm_open_all(void);
+int64_t oa_drm_head_count(void);
+int64_t oa_drm_head_w(int64_t i);
+int64_t oa_drm_head_h(int64_t i);
+int64_t oa_drm_head_refresh(int64_t i);
+int64_t oa_drm_head_card(int64_t i);
+int64_t oa_drm_head_conn(int64_t i);
+int64_t oa_drm_head_name(int64_t i, coax_v_u8 out);
+int64_t oa_drm_drop_master(void);
+int64_t oa_drm_set_master(void);
+int64_t oa_drm_poll_hotplug(void);
+int64_t oa_drm_close(void);
+
+int64_t oa_vt_open(void);
+int64_t oa_vt_poll(void);
+int64_t oa_vt_switch(int64_t vt);
+int64_t oa_vt_close(int64_t leave_to);
+
+int64_t oa_in_open(coax_v_u8 path);
+int64_t oa_in_read(void);
+int64_t oa_in_type(int64_t i);
+int64_t oa_in_code(int64_t i);
+int64_t oa_in_value(int64_t i);
+int64_t oa_in_close(void);
+
+int64_t oa_xwayland_start(coax_v_u8 wl_socket);
+int64_t oa_xwayland_stop(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

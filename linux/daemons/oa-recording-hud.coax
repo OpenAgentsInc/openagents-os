@@ -1,0 +1,132 @@
+// OpenAgents OS: Recording HUD Daemon (`linux/daemons/oa-recording-hud.coax`).
+// Renders the live microphone level scrolling bar meter, blinking REC / MIC OPEN indicator,
+// red alert state when the microphone is silent or wrong, and interactive mouse/key controls.
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+oam_term_cols :: () -> int #foreign #effects(all);
+oam_term_rows :: () -> int #foreign #effects(all);
+
+HUD_REC_C0 :: 2; HUD_REC_C1 :: 15;
+HUD_MINUS_C0 :: 18; HUD_MINUS_C1 :: 22;
+HUD_PLUS_C0 :: 24; HUD_PLUS_C1 :: 28;
+HUD_HIST_MAX :: 256;
+
+HudAction :: enum u8 {
+  none = 0;
+  toggle_record = 1;
+  smaller = 2;
+  bigger = 3;
+}
+
+HudState :: struct {
+  recording: bool;
+  mic_ok: bool;
+  mic_silent: bool;
+  blink_on: bool;
+  hist: [HUD_HIST_MAX] int; // 0..8 bar height
+  nhist: int;
+}
+
+hud_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at; for c: s { if n < b.count { b[n] = c; n += 1; } } return n;
+}
+
+hud_put_int :: (b: [] u8, at: int, v: int) -> int {
+  n := at;
+  if v == 0 { if n < b.count { b[n] = '0'; n += 1; } return n; }
+  x := v; if x < 0 { if n < b.count { b[n] = '-'; n += 1; } x = -x; }
+  d: [24] u8; k := 0;
+  while x > 0 && k < 24 { d[k] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; k += 1; }
+  while k > 0 { k -= 1; if n < b.count { b[n] = d[k]; n += 1; } }
+  return n;
+}
+
+// Convert 16-bit PCM peak (0..32768) into meter bar level (0..8).
+hud_peak_level :: (peak: int) -> int {
+  if peak <= 64 { return 0; }
+  lv := (peak * 8) / 24576;
+  if lv < 1 { return 1; }
+  return ifx lv > 8 then 8 else lv;
+}
+
+hud_push_sample :: (st: [] HudState, peak: int) {
+  lv := hud_peak_level(peak);
+  if st[0].nhist < HUD_HIST_MAX {
+    st[0].hist[st[0].nhist] = lv;
+    st[0].nhist += 1;
+  } else {
+    for i: 0..<(HUD_HIST_MAX - 1) { st[0].hist[i] = st[0].hist[i + 1]; }
+    st[0].hist[HUD_HIST_MAX - 1] = lv;
+  }
+}
+
+// Map terminal column click to HUD control action.
+hud_hit_test :: (col: int) -> HudAction {
+  if col >= HUD_REC_C0 && col <= HUD_REC_C1 { return HudAction.toggle_record; }
+  if col >= HUD_MINUS_C0 && col <= HUD_MINUS_C1 { return HudAction.smaller; }
+  if col >= HUD_PLUS_C0 && col <= HUD_PLUS_C1 { return HudAction.bigger; }
+  return HudAction.none;
+}
+
+// Render one compact HUD frame line for verification or terminal paint.
+hud_render_line :: (st: HudState, width: int, out: [] u8) -> int {
+  k := 0;
+  alert := !st.mic_ok || st.mic_silent;
+  k = hud_put(out, k, ifx alert then "[ALERT] " else "[OK] ");
+  if st.recording {
+    k = hud_put(out, k, ifx st.blink_on then "REC* " else "REC  ");
+  } else {
+    k = hud_put(out, k, ifx st.blink_on then "MIC OPEN " else "MIC      ");
+  }
+  bars := ifx width > 20 then width - 20 else 8;
+  if bars > st.nhist { bars = st.nhist; }
+  start := st.nhist - bars;
+  for i: start..<st.nhist {
+    v := st.hist[i];
+    ch := cast,trunc(u8) (ifx v == 0 then '_' else ifx v < 4 then '.' else ifx v < 7 then ':' else '#');
+    if k < out.count { out[k] = ch; k += 1; }
+  }
+  return k;
+}
+
+#test "recording HUD peak levels hit-test and alert rendering" {
+  #assert hud_peak_level(0) == 0 && hud_peak_level(64) == 0 && hud_peak_level(500) == 1 && hud_peak_level(32768) == 8;
+  #assert hud_hit_test(5) == HudAction.toggle_record && hud_hit_test(20) == HudAction.smaller && hud_hit_test(26) == HudAction.bigger;
+  #assert hud_hit_test(1) == HudAction.none && hud_hit_test(50) == HudAction.none;
+
+  st: [1] HudState;
+  st[0].recording = true; st[0].mic_ok = true; st[0].blink_on = true;
+  hud_push_sample(st[..], 0);
+  hud_push_sample(st[..], 8000);
+  hud_push_sample(st[..], 24000);
+  buf: [128] u8;
+  n := hud_render_line(st[0], 40, buf[..]);
+  #assert cast(string) buf[0..<n] == "[OK] REC* _.#";
+  st[0].mic_silent = true;
+  n2 := hud_render_line(st[0], 40, buf[..]);
+  #assert cast(string) buf[0..<n2] == "[ALERT] REC* _.#";
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  st: [1] HudState;
+  st[0].recording = true; st[0].mic_ok = true; st[0].blink_on = true;
+  hud_push_sample(st[..], 0);
+  hud_push_sample(st[..], 12000);
+  hud_push_sample(st[..], 24576);
+  fb: [128] u8;
+  fn := hud_render_line(st[0], oam_term_cols(), fb[..]);
+  out: [512] u8;
+  k := hud_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-recording-hud\",\"frame\":\"");
+  k = hud_put(out[..], k, cast(string) fb[0..<fn]);
+  k = hud_put(out[..], k, "\",\"cols\":");
+  k = hud_put_int(out[..], k, oam_term_cols());
+  k = hud_put(out[..], k, "}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

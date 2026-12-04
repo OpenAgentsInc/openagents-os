@@ -1,0 +1,353 @@
+// OpenAgents OS: Zero-copy DMABUF/Vulkan buffer, virtio-gpu cross-domain import,
+// per-head framebuffer sizing, scoped #lease generation accounting, and DRM master
+// VT-switch admission policy (#authority).
+#authority;
+
+DESK_FMT_AR24 :: 875713089;   // DRM_FORMAT_ARGB8888 ('AR24')
+DESK_FMT_XR24 :: 875713112;   // DRM_FORMAT_XRGB8888 ('XR24')
+DESK_FMT_AB24 :: 875708993;   // DRM_FORMAT_ABGR8888 ('AB24')
+DESK_FMT_XB24 :: 875709016;   // DRM_FORMAT_XBGR8888 ('XB24')
+
+// Independent per-head framebuffer bounds (removes the legacy 3840x2160 shared canvas cap).
+DESK_HEAD_MAX_W :: 7680;
+DESK_HEAD_MAX_H :: 4320;
+DESK_MAX_HEADS :: 8;
+DESK_MAX_STRIDE :: 65536;
+DESK_MAX_OFFSET :: 4294967295;
+DESK_MAX_PLANES :: 4;
+DESK_MAX_READERS :: 16;
+DESK_MAX_GUEST_BUFS :: 64;
+DESK_VT_MIN :: 1;
+DESK_VT_MAX :: 12;
+
+BufferOrigin :: enum u8 {
+  shm = 0;
+  dmabuf = 1;
+  virtio_gpu = 2;
+}
+
+BufferVerdict :: enum u8 {
+  admit = 0;
+  bad_dimensions = 1;
+  bad_stride_or_offset = 2;
+  bad_format_or_flags = 3;
+  unadvertised_modifier = 4;
+  bad_plane = 5;
+  bad_guest_origin = 6;
+  guest_quota_exceeded = 7;
+}
+
+LeaseVerdict :: enum u8 {
+  admit = 0;
+  not_live = 1;
+  stale_generation = 2;
+  fence_unsignaled = 3;
+  writer_active = 4;
+  reader_active = 5;
+  reader_limit = 6;
+}
+
+VtState :: enum u8 {
+  active = 0;
+  inactive = 1;
+}
+
+VtEvent :: enum u8 {
+  leave = 0;
+  enter = 1;
+}
+
+VtOutcome :: struct {
+  next_state: VtState;
+  drm_master: bool;
+  can_present: bool;
+  accept_input: bool;
+  cleared_keys: int;
+  stuck_keys: int;
+}
+
+// Supported 32-bit RGB/RGBA DRM fourcc formats for zero-copy import & scanout.
+desk_format_supported :: (fmt: int) -> bool #effects(traps) {
+  return fmt == DESK_FMT_AR24 || fmt == DESK_FMT_XR24 || fmt == DESK_FMT_AB24 || fmt == DESK_FMT_XB24;
+}
+
+// Admission of a single GPU/SHM/virtio-gpu buffer plane with per-head bounds up to 7680x4320.
+desk_buffer_admit :: (
+  w: int,
+  h: int,
+  stride: int,
+  offset: int,
+  fmt: int,
+  flags: int,
+  advertised: bool,
+  origin: BufferOrigin
+) -> BufferVerdict #effects(traps) {
+  if w < 1 || w > DESK_HEAD_MAX_W || h < 1 || h > DESK_HEAD_MAX_H {
+    return BufferVerdict.bad_dimensions;
+  }
+  if stride < w * 4 || stride > DESK_MAX_STRIDE || offset < 0 || offset > DESK_MAX_OFFSET {
+    return BufferVerdict.bad_stride_or_offset;
+  }
+  if !desk_format_supported(fmt) || flags != 0 {
+    return BufferVerdict.bad_format_or_flags;
+  }
+  if origin != BufferOrigin.shm && !advertised {
+    return BufferVerdict.unadvertised_modifier;
+  }
+  return BufferVerdict.admit;
+}
+
+// Admission of a DMABUF plane descriptor (bounded planes, single-use params, valid fd).
+desk_plane_admit :: (used: bool, has_plane: bool, plane: int, fd: int) -> BufferVerdict #effects(traps) {
+  if used || has_plane || plane < 0 || plane >= DESK_MAX_PLANES || fd < 0 {
+    return BufferVerdict.bad_plane;
+  }
+  return BufferVerdict.admit;
+}
+
+// Admission of a virtio-gpu cross-domain guest window buffer from an isolated microVM.
+desk_virtio_gpu_admit :: (
+  vm_id: int,
+  res_id: int,
+  w: int,
+  h: int,
+  stride: int,
+  offset: int,
+  fmt: int,
+  flags: int,
+  advertised: bool,
+  active_guest_bufs: int
+) -> BufferVerdict #effects(traps) {
+  if vm_id < 1 || res_id < 1 {
+    return BufferVerdict.bad_guest_origin;
+  }
+  if active_guest_bufs < 0 || active_guest_bufs >= DESK_MAX_GUEST_BUFS {
+    return BufferVerdict.guest_quota_exceeded;
+  }
+  return desk_buffer_admit(w, h, stride, offset, fmt, flags, advertised, BufferOrigin.virtio_gpu);
+}
+
+// Admission of an independent physical/virtual display head (per-head framebuffer sizing).
+desk_head_admit :: (w: int, h: int, refresh_mhz: int, head_count: int) -> bool #effects(traps) {
+  if head_count < 0 || head_count >= DESK_MAX_HEADS { return false; }
+  if w < 1 || w > DESK_HEAD_MAX_W || h < 1 || h > DESK_HEAD_MAX_H { return false; }
+  return refresh_mhz >= 1000 && refresh_mhz <= 1000000;
+}
+
+// Reader lease admission: requires live slot, matching generation, signaled fence, zero writers, and bounded readers.
+desk_lease_acquire_read :: (
+  live: bool,
+  generation: int,
+  req_gen: int,
+  readers: int,
+  writers: int,
+  fence_signaled: bool
+) -> LeaseVerdict #effects(traps) {
+  if !live { return LeaseVerdict.not_live; }
+  if generation < 1 || req_gen != generation { return LeaseVerdict.stale_generation; }
+  if !fence_signaled { return LeaseVerdict.fence_unsignaled; }
+  if writers > 0 { return LeaseVerdict.writer_active; }
+  if readers < 0 || readers >= DESK_MAX_READERS { return LeaseVerdict.reader_limit; }
+  return LeaseVerdict.admit;
+}
+
+// Writer lease admission: requires exclusive access (0 readers, 0 writers), matching generation, and signaled fence.
+desk_lease_acquire_write :: (
+  live: bool,
+  generation: int,
+  req_gen: int,
+  readers: int,
+  writers: int,
+  fence_signaled: bool
+) -> LeaseVerdict #effects(traps) {
+  if !live { return LeaseVerdict.not_live; }
+  if generation < 1 || req_gen != generation { return LeaseVerdict.stale_generation; }
+  if !fence_signaled { return LeaseVerdict.fence_unsignaled; }
+  if writers > 0 { return LeaseVerdict.writer_active; }
+  if readers > 0 { return LeaseVerdict.reader_active; }
+  return LeaseVerdict.admit;
+}
+
+// Buffer retirement / requeue gate: only allowed when zero readers and zero writers hold a #lease.
+desk_lease_can_retire :: (live: bool, readers: int, writers: int) -> bool #effects(traps) {
+  return live && readers == 0 && writers == 0;
+}
+
+// Zero-copy invariant: DMABUF and virtio-gpu paths MUST NOT perform CPU pixel readback.
+desk_zero_copy_ok :: (origin: BufferOrigin, cpu_readbacks: int, gpu_handle: int, fence_signaled: bool) -> bool #effects(traps) {
+  if origin == BufferOrigin.shm {
+    return cpu_readbacks == 0;
+  }
+  return cpu_readbacks == 0 && gpu_handle >= 0 && fence_signaled;
+}
+
+// Valid Linux VT number for DRM master handoff (VT1..VT12).
+desk_vt_valid :: (vt: int) -> bool #effects(traps) {
+  return vt >= DESK_VT_MIN && vt <= DESK_VT_MAX;
+}
+
+// DRM master VT-switch state machine: leaving drops master and clears every held key (0 stuck keys);
+// returning reacquires master cleanly with 0 stuck keys and resumes presentation/input.
+desk_vt_transition :: (state: VtState, ev: VtEvent, held_keys: int) -> VtOutcome #effects(traps) {
+  clamped := ifx held_keys > 0 then held_keys else 0; // mutant: equivalent — when held_keys == 0 both branches return 0
+  if ev == VtEvent.leave {
+    return VtOutcome.{
+      next_state = VtState.inactive,
+      drm_master = false,
+      can_present = false,
+      accept_input = false,
+      cleared_keys = clamped,
+      stuck_keys = 0
+    };
+  }
+  if state == VtState.inactive {
+    return VtOutcome.{
+      next_state = VtState.active,
+      drm_master = true,
+      can_present = true,
+      accept_input = true,
+      cleared_keys = clamped,
+      stuck_keys = 0
+    };
+  }
+  return VtOutcome.{
+    next_state = VtState.active,
+    drm_master = true,
+    can_present = true,
+    accept_input = true,
+    cleared_keys = 0,
+    stuck_keys = 0
+  };
+}
+
+#test "per-head buffer sizing exceeds legacy 3840x2160 cap up to 7680x4320" {
+  #assert desk_buffer_admit(1, 1, 4, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.admit;
+  #assert desk_buffer_admit(5120, 2160, 20480, 0, DESK_FMT_XR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.admit;
+  #assert desk_buffer_admit(7680, 4320, 65536, 4294967295, DESK_FMT_AB24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.admit;
+  #assert desk_buffer_admit(1920, 1080, 7680, 0, DESK_FMT_XB24, 0, false, BufferOrigin.shm) == BufferVerdict.admit;
+  #assert desk_buffer_admit(0, 1, 4, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_dimensions;
+  #assert desk_buffer_admit(7681, 1, 30724, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_dimensions;
+  #assert desk_buffer_admit(1, 0, 4, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_dimensions;
+  #assert desk_buffer_admit(1, 4321, 4, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_dimensions;
+}
+
+#test "stride offset format flags and modifier rules fail closed" {
+  #assert desk_buffer_admit(2, 1, 7, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_stride_or_offset;
+  #assert desk_buffer_admit(2, 1, 8, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.admit;
+  #assert desk_buffer_admit(1, 1, 65537, 0, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_stride_or_offset;
+  #assert desk_buffer_admit(1, 1, 4, -1, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_stride_or_offset;
+  #assert desk_buffer_admit(1, 1, 4, 4294967296, DESK_FMT_AR24, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_stride_or_offset;
+  #assert desk_buffer_admit(1, 1, 4, 0, 0, 0, true, BufferOrigin.dmabuf) == BufferVerdict.bad_format_or_flags;
+  #assert desk_buffer_admit(1, 1, 4, 0, DESK_FMT_AR24, 1, true, BufferOrigin.dmabuf) == BufferVerdict.bad_format_or_flags;
+  #assert desk_buffer_admit(1, 1, 4, 0, DESK_FMT_AR24, 0, false, BufferOrigin.dmabuf) == BufferVerdict.unadvertised_modifier;
+  #assert desk_buffer_admit(1, 1, 4, 0, DESK_FMT_AR24, 0, false, BufferOrigin.virtio_gpu) == BufferVerdict.unadvertised_modifier;
+}
+
+#test "plane admission and virtio-gpu cross-domain admission" {
+  #assert desk_plane_admit(false, false, 0, 0) == BufferVerdict.admit;
+  #assert desk_plane_admit(false, false, 3, 42) == BufferVerdict.admit;
+  #assert desk_plane_admit(true, false, 0, 0) == BufferVerdict.bad_plane;
+  #assert desk_plane_admit(false, true, 0, 0) == BufferVerdict.bad_plane;
+  #assert desk_plane_admit(false, false, -1, 0) == BufferVerdict.bad_plane;
+  #assert desk_plane_admit(false, false, 4, 0) == BufferVerdict.bad_plane;
+  #assert desk_plane_admit(false, false, 0, -1) == BufferVerdict.bad_plane;
+
+  #assert desk_virtio_gpu_admit(1, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, 0) == BufferVerdict.admit;
+  #assert desk_virtio_gpu_admit(1, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, 63) == BufferVerdict.admit;
+  #assert desk_virtio_gpu_admit(0, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, 0) == BufferVerdict.bad_guest_origin;
+  #assert desk_virtio_gpu_admit(1, 0, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, 0) == BufferVerdict.bad_guest_origin;
+  #assert desk_virtio_gpu_admit(1, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, -1) == BufferVerdict.guest_quota_exceeded;
+  #assert desk_virtio_gpu_admit(1, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, true, 64) == BufferVerdict.guest_quota_exceeded;
+  #assert desk_virtio_gpu_admit(1, 1, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, false, 0) == BufferVerdict.unadvertised_modifier;
+}
+
+#test "per-head display admission bounds" {
+  #assert desk_head_admit(1, 1, 1000, 0);
+  #assert desk_head_admit(2560, 1440, 144000, 0);
+  #assert desk_head_admit(7680, 4320, 1000000, 7);
+  #assert !desk_head_admit(2560, 1440, 60000, -1);
+  #assert !desk_head_admit(2560, 1440, 60000, 8);
+  #assert !desk_head_admit(0, 1440, 60000, 0);
+  #assert !desk_head_admit(7681, 1440, 60000, 0);
+  #assert !desk_head_admit(2560, 0, 60000, 0);
+  #assert !desk_head_admit(2560, 4321, 60000, 0);
+  #assert !desk_head_admit(2560, 1440, 999, 0);
+  #assert !desk_head_admit(2560, 1440, 1000001, 0);
+}
+
+#test "reader/writer generation lease accounting and zero-copy invariant" {
+  #assert desk_lease_acquire_read(true, 1, 1, 0, 0, true) == LeaseVerdict.admit;
+  #assert desk_lease_acquire_read(true, 5, 5, 15, 0, true) == LeaseVerdict.admit;
+  #assert desk_lease_acquire_read(false, 1, 1, 0, 0, true) == LeaseVerdict.not_live;
+  #assert desk_lease_acquire_read(true, 0, 0, 0, 0, true) == LeaseVerdict.stale_generation;
+  #assert desk_lease_acquire_read(true, 2, 1, 0, 0, true) == LeaseVerdict.stale_generation;
+  #assert desk_lease_acquire_read(true, 1, 1, 0, 0, false) == LeaseVerdict.fence_unsignaled;
+  #assert desk_lease_acquire_read(true, 1, 1, 0, 1, true) == LeaseVerdict.writer_active;
+  #assert desk_lease_acquire_read(true, 1, 1, -1, 0, true) == LeaseVerdict.reader_limit;
+  #assert desk_lease_acquire_read(true, 1, 1, 16, 0, true) == LeaseVerdict.reader_limit;
+
+  #assert desk_lease_acquire_write(true, 1, 1, 0, 0, true) == LeaseVerdict.admit;
+  #assert desk_lease_acquire_write(false, 1, 1, 0, 0, true) == LeaseVerdict.not_live;
+  #assert desk_lease_acquire_write(true, 0, 0, 0, 0, true) == LeaseVerdict.stale_generation;
+  #assert desk_lease_acquire_write(true, 2, 1, 0, 0, true) == LeaseVerdict.stale_generation;
+  #assert desk_lease_acquire_write(true, 1, 1, 0, 0, false) == LeaseVerdict.fence_unsignaled;
+  #assert desk_lease_acquire_write(true, 1, 1, 0, 1, true) == LeaseVerdict.writer_active;
+  #assert desk_lease_acquire_write(true, 1, 1, 1, 0, true) == LeaseVerdict.reader_active;
+
+  #assert desk_lease_can_retire(true, 0, 0);
+  #assert !desk_lease_can_retire(false, 0, 0);
+  #assert !desk_lease_can_retire(true, 1, 0);
+  #assert !desk_lease_can_retire(true, 0, 1);
+
+  #assert desk_zero_copy_ok(BufferOrigin.dmabuf, 0, 0, true);
+  #assert desk_zero_copy_ok(BufferOrigin.virtio_gpu, 0, 5, true);
+  #assert !desk_zero_copy_ok(BufferOrigin.dmabuf, 1, 0, true);
+  #assert !desk_zero_copy_ok(BufferOrigin.dmabuf, 0, -1, true);
+  #assert !desk_zero_copy_ok(BufferOrigin.dmabuf, 0, 0, false);
+  #assert desk_zero_copy_ok(BufferOrigin.shm, 0, -1, false);
+  #assert !desk_zero_copy_ok(BufferOrigin.shm, 1, 0, true);
+}
+
+#test "VT switch state machine drops/reacquires DRM master with zero stuck keys" {
+  #assert desk_vt_valid(1) && desk_vt_valid(6) && desk_vt_valid(12);
+  #assert !desk_vt_valid(0) && !desk_vt_valid(13);
+
+  out_leave := desk_vt_transition(VtState.active, VtEvent.leave, 3);
+  #assert out_leave.next_state == VtState.inactive && !out_leave.drm_master;
+  #assert !out_leave.can_present && !out_leave.accept_input;
+  #assert out_leave.cleared_keys == 3 && out_leave.stuck_keys == 0;
+
+  out_leave_neg := desk_vt_transition(VtState.active, VtEvent.leave, -2);
+  #assert out_leave_neg.cleared_keys == 0 && out_leave_neg.stuck_keys == 0;
+
+  out_enter := desk_vt_transition(VtState.inactive, VtEvent.enter, 2);
+  #assert out_enter.next_state == VtState.active && out_enter.drm_master;
+  #assert out_enter.can_present && out_enter.accept_input;
+  #assert out_enter.cleared_keys == 2 && out_enter.stuck_keys == 0;
+
+  out_active := desk_vt_transition(VtState.active, VtEvent.enter, 1);
+  #assert out_active.next_state == VtState.active && out_active.drm_master;
+  #assert out_active.can_present && out_active.accept_input;
+  #assert out_active.cleared_keys == 0 && out_active.stuck_keys == 0;
+}
+
+#forall "VT transitions never leave stuck keys" held: 0..<5, leaving: 0..<2, inactive: 0..<2 {
+  st := ifx inactive == 1 then VtState.inactive else VtState.active;
+  ev := ifx leaving == 1 then VtEvent.leave else VtEvent.enter;
+  o := desk_vt_transition(st, ev, held);
+  #assert o.stuck_keys == 0;
+  if ev == VtEvent.leave {
+    #assert !o.drm_master && !o.can_present && !o.accept_input && o.cleared_keys == held;
+  } else {
+    #assert o.drm_master && o.can_present && o.accept_input;
+  }
+}
+
+#test "policy constants pinned" {
+  #assert DESK_FMT_AR24 == 875713089 && DESK_FMT_XR24 == 875713112;
+  #assert DESK_FMT_AB24 == 875708993 && DESK_FMT_XB24 == 875709016;
+  #assert DESK_HEAD_MAX_W == 7680 && DESK_HEAD_MAX_H == 4320 && DESK_MAX_HEADS == 8;
+  #assert DESK_MAX_STRIDE == 65536 && DESK_MAX_OFFSET == 4294967295 && DESK_MAX_PLANES == 4;
+  #assert DESK_MAX_READERS == 16 && DESK_MAX_GUEST_BUFS == 64;
+  #assert DESK_VT_MIN == 1 && DESK_VT_MAX == 12;
+}

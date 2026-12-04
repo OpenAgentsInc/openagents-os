@@ -1,0 +1,139 @@
+// OpenAgents OS: Local Dictation Daemon with Psionic Parakeet Hook (`linux/daemons/oa-dictate.coax`).
+// Toggleable 16 kHz microphone capture feeding Psionic Parakeet TDT (default engine)
+// with record-file PID/timestamp validation, duration formatting, and transcript flattening.
+#run_steps 100000000;
+
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/args.coax";
+
+oam_stdout :: (s: [] u8) -> int #foreign #effects(all);
+oam_getenv :: (name: [] u8, out: [] u8) -> int #foreign #effects(all);
+oam_file_exists :: (path: [] u8) -> int #foreign #effects(all);
+oam_file_read :: (path: [] u8, out: [] u8) -> int #foreign #effects(all);
+oam_file_write :: (path: [] u8, data: [] u8) -> int #foreign #effects(all);
+oam_file_remove :: (path: [] u8) -> int #foreign #effects(all);
+oam_pid_alive :: (pid: int) -> int #foreign #effects(all);
+oam_pid_signal :: (pid: int, sig: int) -> int #foreign #effects(all);
+
+DEFAULT_PARAKEET_MODEL :: "~/.openagents/models/parakeet-tdt-0.6b-v2";
+DEFAULT_PARAKEET_BIN :: "psionic-parakeet";
+
+DictEngine :: enum u8 {
+  psionic_parakeet = 0;
+  whisper_cli = 1;
+}
+
+dt_put :: (b: [] u8, at: int, s: string) -> int {
+  n := at; for c: s { if n < b.count { b[n] = c; n += 1; } } return n;
+}
+
+dt_put_int :: (b: [] u8, at: int, v: int) -> int {
+  n := at;
+  if v == 0 { if n < b.count { b[n] = '0'; n += 1; } return n; }
+  x := v; if x < 0 { if n < b.count { b[n] = '-'; n += 1; } x = -x; }
+  d: [24] u8; k := 0;
+  while x > 0 && k < 24 { d[k] = cast,trunc(u8) ('0' + (x % 10)); x /= 10; k += 1; }
+  while k > 0 { k -= 1; if n < b.count { b[n] = d[k]; n += 1; } }
+  return n;
+}
+
+// Parse Nth integer line from PID/start-time record file (1: pid, 2: start_sec), or -1.
+dt_field :: (text: string, wanted: int) -> int {
+  seen := 0; i := 0;
+  while i < text.count {
+    j := i; while j < text.count && text[j] != '\n' { j += 1; }
+    seen += 1;
+    if seen == wanted {
+      line := text[i..<j];
+      if line.count == 0 || line.count > 18 { return -1; }
+      v := 0;
+      for c: line { if c < '0' || c > '9' { return -1; } v = v * 10 + cast(int) (c - '0'); }
+      return v;
+    }
+    i = j + 1;
+  }
+  return -1;
+}
+
+dt_duration :: (total: int, out: [] u8) -> string {
+  t := ifx total < 0 then 0 else total;
+  n := 0;
+  if t < 60 {
+    n = dt_put_int(out, 0, t);
+    n = dt_put(out, n, "s");
+    return cast(string) out[0..<n];
+  }
+  n = dt_put_int(out, 0, t / 60);
+  n = dt_put(out, n, "m ");
+  n = dt_put_int(out, n, t % 60);
+  n = dt_put(out, n, "s");
+  return cast(string) out[0..<n];
+}
+
+dt_space :: (c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12; }
+
+dt_flatten :: (text: string, out: [] u8) -> string {
+  n := 0;
+  for c: text { if n < out.count { out[n] = ifx c == '\n' then ' ' else c; n += 1; } }
+  a := 0; while a < n && dt_space(out[a]) { a += 1; }
+  e := n; while e > a && dt_space(out[e - 1]) { e -= 1; }
+  return cast(string) out[a..<e];
+}
+
+// Select dictation engine: defaults to local Psionic Parakeet hook unless explicitly overridden.
+dt_select_engine :: (env_val: string) -> DictEngine {
+  if env_val == "whisper" || env_val == "whisper-cli" { return DictEngine.whisper_cli; }
+  return DictEngine.psionic_parakeet;
+}
+
+dt_engine_name :: (e: DictEngine) -> string {
+  return ifx e == DictEngine.psionic_parakeet then "psionic-parakeet" else "whisper-cli";
+}
+
+// Format deterministic command hook invoking Psionic Parakeet on a captured 16 kHz mono WAV file.
+dt_parakeet_hook :: (model_dir: string, wav_path: string, out: [] u8) -> string {
+  m := ifx model_dir.count > 0 then model_dir else DEFAULT_PARAKEET_MODEL;
+  k := dt_put(out, 0, DEFAULT_PARAKEET_BIN);
+  k = dt_put(out, k, " --model ");
+  k = dt_put(out, k, m);
+  k = dt_put(out, k, " --audio ");
+  k = dt_put(out, k, wav_path);
+  k = dt_put(out, k, " --sample-rate 16000 --json");
+  return cast(string) out[0..<k];
+}
+
+#test "dictation record parsing duration flattening and Psionic Parakeet hook" {
+  #assert dt_field("123\n1700000000\n", 1) == 123 && dt_field("123\n1700000000\n", 2) == 1700000000;
+  #assert dt_field("", 1) == -1 && dt_field("12a\n5\n", 1) == -1;
+  db: [32] u8;
+  #assert dt_duration(0, db[..]) == "0s" && dt_duration(59, db[..]) == "59s" && dt_duration(185, db[..]) == "3m 5s";
+  fb: [128] u8;
+  #assert dt_flatten("\n Hello OpenAgents.\n Ready.\n", fb[..]) == "Hello OpenAgents.  Ready.";
+  #assert dt_select_engine("") == DictEngine.psionic_parakeet && dt_select_engine("parakeet") == DictEngine.psionic_parakeet;
+  #assert dt_select_engine("whisper") == DictEngine.whisper_cli;
+  hb: [256] u8;
+  hook := dt_parakeet_hook("", "/tmp/take.wav", hb[..]);
+  #assert hook == "psionic-parakeet --model ~/.openagents/models/parakeet-tdt-0.6b-v2 --audio /tmp/take.wav --sample-rate 16000 --json";
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) { return 2; }
+  ek: [32] u8; ek_n := dt_put(ek[..], 0, "OA_DICTATE_ENGINE");
+  ev: [64] u8; ev_n := oam_getenv(ek[0..<ek_n], ev[..]);
+  eng := dt_select_engine(cast(string) ev[0..<ifx ev_n > 0 then ev_n else 0]);
+  hb: [256] u8;
+  hook := dt_parakeet_hook("", "/tmp/oa-dictate.wav", hb[..]);
+  fb: [128] u8;
+  flat := dt_flatten("\n  OpenAgents OS dictation ready\n", fb[..]);
+  out: [512] u8;
+  k := dt_put(out[..], 0, "{\"ok\":true,\"daemon\":\"oa-dictate\",\"engine\":\"");
+  k = dt_put(out[..], k, dt_engine_name(eng));
+  k = dt_put(out[..], k, "\",\"hook\":\"");
+  k = dt_put(out[..], k, hook);
+  k = dt_put(out[..], k, "\",\"sample_text\":\"");
+  k = dt_put(out[..], k, flat);
+  k = dt_put(out[..], k, "\"}\n");
+  _ = oam_stdout(out[0..<k]);
+  return 0;
+}

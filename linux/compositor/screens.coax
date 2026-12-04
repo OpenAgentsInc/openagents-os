@@ -1,0 +1,433 @@
+// OpenAgents OS: Multi-card rotated screen topology, independent per-head framebuffers
+// (> 3840x2160), exact L-shaped monitor-union pointer clamping, per-head damage tracking,
+// and runtime DRM hotplug add/remove/re-layout (completing steps 4-6 of screens design).
+#load "@coax/json/json.coax";
+#load "@os/policy/desk-buffer-policy.coax";
+
+SC_MAX :: 8;
+SC_NAME :: 64;
+
+ScName :: struct { b: [SC_NAME] u8; n: int; }
+
+ScArrangement :: struct {
+  order: [SC_MAX] ScName; norder: int;
+  turned: [SC_MAX] ScName; quarter: [SC_MAX] int; nturned: int;
+}
+
+ScHead :: struct {
+  active: bool;
+  card_id: int;
+  connector_id: int;
+  name: ScName;
+  panel_w: int;
+  panel_h: int;
+  refresh_mhz: int;
+  quarter: int;       // 0=0°, 1=90° CCW, 2=180°, 3=270° CCW (matches wl_output transform)
+  x: int;
+  y: int;
+  stood_w: int;
+  stood_h: int;
+  dmg_x0: int;
+  dmg_y0: int;
+  dmg_x1: int;
+  dmg_y1: int;
+  dirty: bool;
+  fb_gen: int;
+}
+
+ScTopology :: struct {
+  heads: [SC_MAX] ScHead;
+  nheads: int;
+  bbox_w: int;
+  bbox_h: int;
+  primary: int;
+  layout_gen: int;
+}
+
+ScClampResult :: struct {
+  x: int;
+  y: int;
+  head: int;
+  clamped: bool;
+}
+
+// Quarter turns for a number of degrees: 0..3, or -1 when not a quarter turn.
+sc_quarter :: (degrees: int) -> int {
+  if degrees == 0 { return 0; }
+  if degrees == 90 { return 1; }
+  if degrees == 180 { return 2; }
+  if degrees == 270 { return 3; }
+  return -1;
+}
+
+// Logical screen dimensions for a physical panel pw x ph turned q quarters CCW.
+sc_stood_w :: (pw: int, ph: int, q: int) -> int { return ifx q == 1 || q == 3 then ph else pw; }
+sc_stood_h :: (pw: int, ph: int, q: int) -> int { return ifx q == 1 || q == 3 then pw else ph; }
+
+// Screen pixel (out[0]=x, out[1]=y) displayed at panel pixel (u, v).
+sc_from_panel :: (u: int, v: int, pw: int, ph: int, q: int, out: [] int) {
+  if q == 1 { out[0] = ph - 1 - v; out[1] = u; }
+  else if q == 2 { out[0] = pw - 1 - u; out[1] = ph - 1 - v; }
+  else if q == 3 { out[0] = v; out[1] = pw - 1 - u; }
+  else { out[0] = u; out[1] = v; }
+}
+
+// Panel pixel (out[0]=u, out[1]=v) displaying screen pixel (x, y).
+sc_to_panel :: (x: int, y: int, pw: int, ph: int, q: int, out: [] int) {
+  if q == 1 { out[0] = y; out[1] = ph - 1 - x; }
+  else if q == 2 { out[0] = pw - 1 - x; out[1] = ph - 1 - y; }
+  else if q == 3 { out[0] = pw - 1 - y; out[1] = x; }
+  else { out[0] = x; out[1] = y; }
+}
+
+// Panel row v as a linear walk over logical screen pixels: start (out[0], out[1]), step (out[2], out[3]).
+sc_walk :: (v: int, pw: int, ph: int, q: int, out: [] int) {
+  if q == 1 { out[0] = ph - 1 - v; out[1] = 0; out[2] = 0; out[3] = 1; }
+  else if q == 2 { out[0] = pw - 1; out[1] = ph - 1 - v; out[2] = -1; out[3] = 0; }
+  else if q == 3 { out[0] = v; out[1] = pw - 1; out[2] = 0; out[3] = -1; }
+  else { out[0] = 0; out[1] = v; out[2] = 1; out[3] = 0; }
+}
+
+// Panel row span [out[0]..out[1]) touched by logical damage box [x0..x1) x [y0..y1).
+sc_panel_rows :: (x0: int, y0: int, x1: int, y1: int, pw: int, ph: int, q: int, out: [] int) {
+  out[0] = 0; out[1] = 0;
+  if x1 <= x0 || y1 <= y0 { return; }
+  a: [2] int; b: [2] int;
+  sc_to_panel(x0, y0, pw, ph, q, a[..]);
+  sc_to_panel(x1 - 1, y1 - 1, pw, ph, q, b[..]);
+  out[0] = ifx a[1] < b[1] then a[1] else b[1];
+  out[1] = (ifx a[1] > b[1] then a[1] else b[1]) + 1;
+}
+
+sc_make_name :: (s: string) -> ScName {
+  r: ScName;
+  n := ifx s.count < SC_NAME then s.count else SC_NAME;
+  for i: 0..<n { r.b[i] = s[i]; }
+  r.n = n;
+  return r;
+}
+
+sc_name_is :: (n: ScName, name: string) -> bool {
+  if n.n != name.count { return false; }
+  for i: 0..<n.n { if n.b[i] != name[i] { return false; } }
+  return true;
+}
+
+sc_name_of :: (d: Jv, at: int, out: [] ScName) -> bool {
+  k := jv_str(d, at, out[0].b[..]);
+  if k < 0 { return false; }
+  out[0].n = k;
+  return true;
+}
+
+// Parse /etc/openagents-os/screens.json arrangement file.
+sc_parse :: (a: [] ScArrangement, text: string) -> bool {
+  a[0].norder = 0; a[0].nturned = 0;
+  nodes: [256] JvNode; d: [1] Jv;
+  if !jv_parse(d[..], text, nodes[..]) || jv_kind(d[0], 0) != JV_OBJECT { return false; }
+  order := jv_get(d[0], 0, "order");
+  if order >= 0 {
+    if jv_kind(d[0], order) != JV_ARRAY { return false; }
+    for i: 0..<jv_len(d[0], order) {
+      e := jv_at(d[0], order, i);
+      if jv_kind(d[0], e) != JV_STRING || a[0].norder >= SC_MAX { a[0].norder = 0; return false; }
+      if !sc_name_of(d[0], e, a[0].order[a[0].norder..<SC_MAX]) { a[0].norder = 0; return false; }
+      a[0].norder += 1;
+    }
+  }
+  rotate := jv_get(d[0], 0, "rotate");
+  if rotate >= 0 {
+    if jv_kind(d[0], rotate) != JV_OBJECT { a[0].norder = 0; return false; }
+    c := d[0].nodes[rotate].first;
+    while c >= 0 {
+      if jv_kind(d[0], c) != JV_NUMBER { a[0].norder = 0; a[0].nturned = 0; return false; }
+      deg := jv_int(d[0], c, -1);
+      q := sc_quarter(deg);
+      if q > 0 && a[0].nturned < SC_MAX {
+        key := jv_key(d[0], c);
+        if key.count <= SC_NAME {
+          a[0].turned[a[0].nturned] = sc_make_name(key);
+          a[0].quarter[a[0].nturned] = q;
+          a[0].nturned += 1;
+        }
+      }
+      c = d[0].nodes[c].next;
+    }
+  }
+  return true;
+}
+
+sc_turn :: (a: ScArrangement, name: string) -> int {
+  for i: 0..<a.nturned { if sc_name_is(a.turned[i], name) { return a.quarter[i]; } }
+  return 0;
+}
+
+sc_rank :: (a: ScArrangement, name: string) -> int {
+  for i: 0..<a.norder { if sc_name_is(a.order[i], name) { return i; } }
+  return a.norder;
+}
+
+// Stands n screens left to right by rank, preserving arrival order on equal ranks.
+sc_lay_out :: (ranks: [] int, widths: [] int, n: int, xs: [] int) {
+  left := 0; placed: [SC_MAX] bool;
+  for k: 0..<n {
+    best := -1;
+    for i: 0..<n { if !placed[i] && (best < 0 || ranks[i] < ranks[best]) { best = i; } }
+    placed[best] = true; xs[best] = left; left += widths[best];
+  }
+}
+
+// Recomputes left-to-right per-head positions and total bounding box (>3840x2160 allowed!).
+sc_relayout :: (top: [] ScTopology, arr: ScArrangement) {
+  ranks: [SC_MAX] int;
+  widths: [SC_MAX] int;
+  xs: [SC_MAX] int;
+  n := top[0].nheads;
+  if n <= 0 {
+    top[0].bbox_w = 0; top[0].bbox_h = 0; top[0].primary = 0;
+    top[0].layout_gen += 1;
+    return;
+  }
+  for i: 0..<n {
+    h := top[0].heads[i];
+    nm := cast(string) h.name.b[0..<h.name.n];
+    ranks[i] = sc_rank(arr, nm);
+    top[0].heads[i].stood_w = sc_stood_w(h.panel_w, h.panel_h, h.quarter);
+    top[0].heads[i].stood_h = sc_stood_h(h.panel_w, h.panel_h, h.quarter);
+    widths[i] = top[0].heads[i].stood_w;
+  }
+  sc_lay_out(ranks[..], widths[..], n, xs[..]);
+  bw := 0; bh := 0;
+  for i: 0..<n {
+    top[0].heads[i].x = xs[i];
+    top[0].heads[i].y = 0;
+    rx := xs[i] + top[0].heads[i].stood_w;
+    ry := top[0].heads[i].stood_h;
+    if rx > bw { bw = rx; }
+    if ry > bh { bh = ry; }
+    top[0].heads[i].dmg_x0 = 0;
+    top[0].heads[i].dmg_y0 = 0;
+    top[0].heads[i].dmg_x1 = top[0].heads[i].stood_w;
+    top[0].heads[i].dmg_y1 = top[0].heads[i].stood_h;
+    top[0].heads[i].dirty = true;
+    top[0].heads[i].fb_gen += 1;
+  }
+  top[0].bbox_w = bw;
+  top[0].bbox_h = bh;
+  if top[0].primary < 0 || top[0].primary >= n { top[0].primary = 0; }
+  top[0].layout_gen += 1;
+}
+
+// Runtime DRM hotplug: add a physical/virtual head on any GPU card with independent per-head framebuffer.
+sc_hotplug_add :: (
+  top: [] ScTopology,
+  arr: ScArrangement,
+  card_id: int,
+  connector_id: int,
+  name: string,
+  panel_w: int,
+  panel_h: int,
+  refresh_mhz: int,
+  override_quarter: int
+) -> int {
+  if !desk_head_admit(panel_w, panel_h, refresh_mhz, top[0].nheads) { return -1; }
+  // Reject duplicate card+connector or duplicate connector name.
+  for i: 0..<top[0].nheads {
+    h := top[0].heads[i];
+    if (h.card_id == card_id && h.connector_id == connector_id) || sc_name_is(h.name, name) {
+      return -1;
+    }
+  }
+  q := ifx override_quarter >= 0 && override_quarter <= 3 then override_quarter else sc_turn(arr, name);
+  idx := top[0].nheads;
+  top[0].heads[idx] = ScHead.{
+    active = true,
+    card_id = card_id,
+    connector_id = connector_id,
+    name = sc_make_name(name),
+    panel_w = panel_w,
+    panel_h = panel_h,
+    refresh_mhz = refresh_mhz,
+    quarter = q,
+    stood_w = sc_stood_w(panel_w, panel_h, q),
+    stood_h = sc_stood_h(panel_w, panel_h, q),
+    dirty = true,
+    fb_gen = 1
+  };
+  top[0].nheads += 1;
+  sc_relayout(top, arr);
+  return idx;
+}
+
+// Runtime DRM hotplug: remove a disconnected head by connector name and cleanly relayout remaining heads.
+sc_hotplug_remove :: (top: [] ScTopology, arr: ScArrangement, name: string) -> bool {
+  found := -1;
+  for i: 0..<top[0].nheads {
+    if sc_name_is(top[0].heads[i].name, name) { found = i; break; }
+  }
+  if found < 0 { return false; }
+  for i: found..<(top[0].nheads - 1) {
+    top[0].heads[i] = top[0].heads[i + 1];
+  }
+  top[0].nheads -= 1;
+  top[0].heads[top[0].nheads] = ScHead.{};
+  if top[0].primary == found {
+    top[0].primary = 0;
+  } else if top[0].primary > found {
+    top[0].primary -= 1;
+  }
+  sc_relayout(top, arr);
+  return true;
+}
+
+// Head containing global point (x, y), or -1 if in dead space outside the monitor union.
+sc_head_at :: (top: ScTopology, x: int, y: int) -> int {
+  for i: 0..<top.nheads {
+    h := top.heads[i];
+    if h.active && x >= h.x && x < h.x + h.stood_w && y >= h.y && y < h.y + h.stood_h {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Exact monitor-union pointer clamping across L-shaped and rotated multi-card topologies.
+// Guarantees the pointer NEVER lands in empty void outside the union of active heads.
+sc_clamp_pointer :: (top: ScTopology, px: int, py: int, prev_x: int, prev_y: int) -> ScClampResult {
+  if top.nheads <= 0 {
+    return ScClampResult.{ x = 0, y = 0, head = -1, clamped = true };
+  }
+  hit := sc_head_at(top, px, py);
+  if hit >= 0 {
+    return ScClampResult.{ x = px, y = py, head = hit, clamped = false };
+  }
+  prev_head := sc_head_at(top, prev_x, prev_y);
+  best_head := 0;
+  best_x := 0;
+  best_y := 0;
+  best_dist := 9000000000000000000;
+  for i: 0..<top.nheads {
+    h := top.heads[i];
+    if !h.active { continue; }
+    cx := ifx px < h.x then h.x else ifx px >= h.x + h.stood_w then h.x + h.stood_w - 1 else px;
+    cy := ifx py < h.y then h.y else ifx py >= h.y + h.stood_h then h.y + h.stood_h - 1 else py;
+    dx := px - cx;
+    dy := py - cy;
+    dist := dx * dx + dy * dy;
+    if dist < best_dist || (dist == best_dist && i == prev_head) {
+      best_dist = dist;
+      best_head = i;
+      best_x = cx;
+      best_y = cy;
+    }
+  }
+  return ScClampResult.{ x = best_x, y = best_y, head = best_head, clamped = true };
+}
+
+// Accumulate a global damage rectangle into each intersecting head's local damage box.
+sc_damage_rect :: (top: [] ScTopology, x0: int, y0: int, x1: int, y1: int) {
+  if x1 <= x0 || y1 <= y0 { return; }
+  for i: 0..<top[0].nheads {
+    h := top[0].heads[i];
+    if !h.active { continue; }
+    lx0 := ifx x0 > h.x then x0 - h.x else 0;
+    ly0 := ifx y0 > h.y then y0 - h.y else 0;
+    lx1 := ifx x1 < h.x + h.stood_w then x1 - h.x else h.stood_w;
+    ly1 := ifx y1 < h.y + h.stood_h then y1 - h.y else h.stood_h;
+    if lx1 <= lx0 || ly1 <= ly0 { continue; }
+    if !h.dirty {
+      top[0].heads[i].dmg_x0 = lx0;
+      top[0].heads[i].dmg_y0 = ly0;
+      top[0].heads[i].dmg_x1 = lx1;
+      top[0].heads[i].dmg_y1 = ly1;
+      top[0].heads[i].dirty = true;
+    } else {
+      if lx0 < h.dmg_x0 { top[0].heads[i].dmg_x0 = lx0; }
+      if ly0 < h.dmg_y0 { top[0].heads[i].dmg_y0 = ly0; }
+      if lx1 > h.dmg_x1 { top[0].heads[i].dmg_x1 = lx1; }
+      if ly1 > h.dmg_y1 { top[0].heads[i].dmg_y1 = ly1; }
+    }
+  }
+}
+
+sc_clear_damage :: (top: [] ScTopology, head_idx: int) {
+  if head_idx < 0 || head_idx >= top[0].nheads { return; }
+  top[0].heads[head_idx].dirty = false;
+  top[0].heads[head_idx].dmg_x0 = 0;
+  top[0].heads[head_idx].dmg_y0 = 0;
+  top[0].heads[head_idx].dmg_x1 = 0;
+  top[0].heads[head_idx].dmg_y1 = 0;
+}
+
+#test "quarter turns and panel geometry" {
+  #assert sc_quarter(0) == 0 && sc_quarter(90) == 1 && sc_quarter(180) == 2 && sc_quarter(270) == 3;
+  #assert sc_quarter(45) == -1 && sc_quarter(360) == -1 && sc_quarter(-90) == -1;
+  #assert sc_stood_w(1920, 1080, 1) == 1080 && sc_stood_h(1920, 1080, 1) == 1920;
+  p: [2] int;
+  sc_to_panel(0, 0, 1920, 1080, 1, p[..]); #assert p[0] == 0 && p[1] == 1079;
+  sc_to_panel(1079, 0, 1920, 1080, 1, p[..]); #assert p[0] == 0 && p[1] == 0;
+  sc_to_panel(0, 1919, 1920, 1080, 1, p[..]); #assert p[0] == 1919 && p[1] == 1079;
+}
+
+#forall "a turn and its reverse give the pixel back" pw: 1..<5, ph: 1..<5, q: 0..<4, u: 0..<4, v: 0..<4 {
+  if u < pw && v < ph {
+    s: [2] int; p: [2] int;
+    sc_from_panel(u, v, pw, ph, q, s[..]);
+    #assert s[0] >= 0 && s[0] < sc_stood_w(pw, ph, q) && s[1] >= 0 && s[1] < sc_stood_h(pw, ph, q);
+    sc_to_panel(s[0], s[1], pw, ph, q, p[..]);
+    #assert p[0] == u && p[1] == v;
+  }
+}
+
+#forall "a panel row walk matches sc_from_panel" pw: 1..<5, ph: 1..<5, q: 0..<4, v: 0..<4 {
+  if v < ph {
+    w: [4] int; s: [2] int;
+    sc_walk(v, pw, ph, q, w[..]);
+    for u: 0..<pw {
+      sc_from_panel(u, v, pw, ph, q, s[..]);
+      #assert s[0] == w[0] + u * w[2] && s[1] == w[1] + u * w[3];
+    }
+  }
+}
+
+#test "multi-card rotated dual-head L-shaped union clamping and >3840x2160 independent heads" {
+  arr: [1] ScArrangement;
+  #assert sc_parse(arr[..], "{\"order\":[\"HDMI-A-2\",\"HDMI-A-3\"],\"rotate\":{\"HDMI-A-2\":90}}");
+  top: [1] ScTopology;
+  // Card0: upright 2560x1440 on HDMI-A-3; Card1: rotated 90 deg 1920x1080 -> 1080x1920 on HDMI-A-2
+  #assert sc_hotplug_add(top[..], arr[0], 0, 10, "HDMI-A-3", 2560, 1440, 144000, -1) == 0;
+  #assert sc_hotplug_add(top[..], arr[0], 1, 20, "HDMI-A-2", 1920, 1080, 60000, -1) == 1;
+  #assert top[0].nheads == 2 && top[0].bbox_w == 3640 && top[0].bbox_h == 1920;
+  // HDMI-A-2 stands at x=0..1080 (height 1920); HDMI-A-3 stands at x=1080..3640 (height 1440)
+  #assert top[0].heads[1].x == 0 && top[0].heads[1].stood_w == 1080 && top[0].heads[1].stood_h == 1920;
+  #assert top[0].heads[0].x == 1080 && top[0].heads[0].stood_w == 2560 && top[0].heads[0].stood_h == 1440;
+
+  // Point in dead void below HDMI-A-3 at (1500, 1700) MUST clamp to HDMI-A-3 bottom edge (1500, 1439)!
+  c1 := sc_clamp_pointer(top[0], 1500, 1700, 1500, 1400);
+  #assert c1.clamped && c1.head == 0 && c1.x == 1500 && c1.y == 1439;
+  // Point in dead void near rotated monitor's right edge (1100, 1800) is closer to HDMI-A-2 (dx=21 vs dy=361)
+  c2 := sc_clamp_pointer(top[0], 1100, 1800, 1000, 1800);
+  #assert c2.clamped && c2.head == 1 && c2.x == 1079 && c2.y == 1800;
+  // Valid point inside tall rotated monitor (500, 1850) stays unclamped
+  c3 := sc_clamp_pointer(top[0], 500, 1850, 500, 1800);
+  #assert !c3.clamped && c3.head == 1 && c3.x == 500 && c3.y == 1850;
+
+  // Hotplug a 3rd head pushing total desktop canvas well past 3840x2160 (to 6200x2160)!
+  #assert sc_hotplug_add(top[..], arr[0], 0, 11, "DP-1", 2560, 2160, 60000, 0) == 2;
+  #assert top[0].nheads == 3 && top[0].bbox_w == 6200 && top[0].bbox_h == 2160;
+  #assert top[0].heads[2].x == 3640;
+
+  // Per-head damage crossing boundary between HDMI-A-2 and HDMI-A-3
+  sc_clear_damage(top[..], 0);
+  sc_clear_damage(top[..], 1);
+  sc_clear_damage(top[..], 2);
+  sc_damage_rect(top[..], 1000, 100, 1200, 300);
+  #assert top[0].heads[1].dirty && top[0].heads[1].dmg_x0 == 1000 && top[0].heads[1].dmg_x1 == 1080;
+  #assert top[0].heads[0].dirty && top[0].heads[0].dmg_x0 == 0 && top[0].heads[0].dmg_x1 == 120;
+  #assert !top[0].heads[2].dirty;
+
+  // Hotplug remove middle head HDMI-A-3 -> DP-1 shifts left to x=1080, bbox_w = 3640
+  #assert sc_hotplug_remove(top[..], arr[0], "HDMI-A-3");
+  #assert top[0].nheads == 2 && top[0].bbox_w == 3640 && top[0].bbox_h == 2160;
+  #assert top[0].heads[1].x == 1080;
+}
