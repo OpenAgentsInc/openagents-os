@@ -1,0 +1,105 @@
+// OpenAgents OS: CPU power & boost ceiling daemon (oa-cpu-limits).
+// Applies core/policy/cpu-limits-policy.coax (#authority) to Intel RAPL
+// package zones under /sys/class/powercap (skipping subzones like
+// intel-rapl:0:1 and intel-rapl-mmio) and intel_pstate/max_perf_pct.
+//   oa-cpu-limits [--sysfs DIR] [--root DIR] [--dry-run]
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/args.coax";
+#load "@os/policy/cpu-limits-policy.coax";
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) {
+    tool_errln("usage: oa-cpu-limits [--sysfs DIR] [--root DIR] [--dry-run]");
+    return 2;
+  }
+  if args_has(a[..], "--help") || args_has(a[..], "-h") {
+    print("usage: oa-cpu-limits [--sysfs DIR] [--root DIR] [--dry-run]\n");
+    return 0;
+  }
+  b: [5] [1024] u8;
+  sysfs := args_value(a[..], "--sysfs", "");
+  if sysfs.count == 0 {
+    root := args_value(a[..], "--root", "");
+    sysfs = ifx root.count > 0 then fs_join(root, "sys", b[4][..]) else "/sys";
+  }
+  dry := args_has(a[..], "--dry-run");
+
+  zones := fs_join(sysfs, "class/powercap", b[0][..]);
+  l: [1] FsList;
+  n := fs_list(zones, l[..]);
+  applied := 0;
+  for i: 0..<ifx n > 0 then n else 0 {
+    name := fs_entry(l[..], i);
+    if !cl_package(name) { continue; }
+    dir := fs_join(zones, name, b[1][..]);
+    if !fs_exists(fs_join(dir, "name", b[2][..])) { continue; }
+    for c: 0..<CL_CONSTRAINTS {
+      if !cl_constraint(c) { continue; }
+      lb: [64] u8;
+      limit := fs_join(dir, cl_limit_name(c, lb[..]), b[2][..]);
+      if !fs_exists(limit) { continue; }
+      if cl_put(limit, cl_ceiling_text(), dry) {
+        applied += 1;
+      } else {
+        now: [64] u8;
+        print("constraint % on % is locked; leaving it at %\n", c, name, cl_text(limit, now[..]));
+      }
+    }
+  }
+  print("power ceiling 125 W applied to % constraint(s)%\n", applied, ifx dry then " (dry run)" else "");
+
+  pstate := fs_join(sysfs, "devices/system/cpu/intel_pstate/max_perf_pct", b[3][..]);
+  if fs_exists(pstate) {
+    if cl_put(pstate, cl_perf_text(), dry) {
+      if dry {
+        print("max_perf_pct set to % (dry run)\n", cl_perf_text());
+      } else {
+        now: [64] u8;
+        print("max_perf_pct set to %\n", cl_text(pstate, now[..]));
+      }
+    } else {
+      now: [64] u8;
+      print("max_perf_pct is locked; leaving it at %\n", cl_text(pstate, now[..]));
+    }
+  } else {
+    print("intel_pstate is not in use; no frequency ceiling applied\n");
+  }
+  return 0;
+}
+
+// Writes text to a sysfs file (a dry run prints exact target & current value without writing).
+cl_put :: (path: string, text: string, dry: bool) -> bool {
+  if dry {
+    now: [64] u8;
+    print("would write % to % (now %)\n", text, path, cl_text(path, now[..]));
+    return true;
+  }
+  return fs_write(path, text);
+}
+
+// Reads a small sysfs text file without trailing whitespace/newline, or "" if unreadable.
+cl_text :: (path: string, out: [] u8) -> string {
+  m := fs_read(path, out);
+  if m <= 0 { return ""; }
+  while m > 0 && (out[m - 1] == '\n' || out[m - 1] == '\r' || out[m - 1] == ' ') { m -= 1; }
+  return cast(string) out[0..<m];
+}
+
+// Builds "constraint_<c>_power_limit_uw".
+cl_limit_name :: (c: int, out: [] u8) -> string {
+  t := "constraint_";
+  for i: 0..<t.count { out[i] = t[i]; }
+  out[t.count] = cast,trunc(u8) ('0' + c);
+  r := "_power_limit_uw";
+  for i: 0..<r.count { out[t.count + 1 + i] = r[i]; }
+  return cast(string) out[0..<t.count + 1 + r.count];
+}
+
+#test "constraint file name builder" {
+  b: [64] u8;
+  #assert cl_limit_name(0, b[..]) == "constraint_0_power_limit_uw";
+  #assert cl_limit_name(1, b[..]) == "constraint_1_power_limit_uw";
+}

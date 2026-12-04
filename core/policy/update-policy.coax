@@ -1,0 +1,323 @@
+// OpenAgents OS: Transactional self-update policy (#authority).
+// Enforces single-run locking, >= 40 GiB disk floor, skip of already-installed
+// or previously rejected commits, atomic all-or-nothing multi-program switch,
+// pre-switch trial rejection, post-switch atomic rollback + rejection, and
+// bounded generation pruning preserving pinned/referenced builds.
+#authority;
+
+UP_FLOOR_GB_DEFAULT :: 40;
+UP_KEEP_DEFAULT :: 5;
+UP_KIB_PER_GIB :: 1048576;
+
+UP_SKIP_LOCKED :: 1;
+UP_REFUSE_SPACE :: 2;
+UP_SKIP_INSTALLED :: 3;
+UP_SKIP_REJECTED :: 4;
+UP_BUILD :: 5;
+
+UP_KEEP :: 1;      // build/check failed or empty set: no switch, not rejected
+UP_REJECT :: 2;    // pre-switch trial failed: no switch, commit rejected
+UP_COMMIT :: 3;    // all programs switched in and passed post-switch check
+UP_ROLLBACK :: 4;  // post-switch check failed: atomic rollback, commit rejected
+
+// True iff non-empty commit appears as a line in a newline-separated ledger.
+up_commit_in_ledger :: (commit: string, ledger: string) -> bool #effects(reads, traps) {
+  if commit.count == 0 { return false; }
+  s := 0;
+  while s < ledger.count { // mutant: equivalent — commit.count > 0 so an empty slice at s == ledger.count never matches and exits next step
+    e := s;
+    while e < ledger.count && ledger[e] != '\n' { e += 1; }
+    a := s;
+    b := e;
+    while a < b && (ledger[a] == ' ' || ledger[a] == '\r') { a += 1; }
+    while b > a && (ledger[b - 1] == ' ' || ledger[b - 1] == '\r') { b -= 1; }
+    if b - a == commit.count && ledger[a..<b] == commit { return true; }
+    s = e + 1;
+  }
+  return false;
+}
+
+// Admission before staging/building: single-run lock, >= 40 GiB disk floor,
+// already-installed skip, and rejected-commit ledger skip.
+up_start :: (
+  locked: bool,
+  free_gb: int,
+  floor_gb: int,
+  commit: string,
+  installed: string,
+  rejected_ledger: string,
+  all_present: bool
+) -> int #effects(reads, traps) {
+  if locked { return UP_SKIP_LOCKED; }
+  eff_floor := ifx floor_gb > UP_FLOOR_GB_DEFAULT then floor_gb else UP_FLOOR_GB_DEFAULT; // mutant: equivalent — at floor_gb == UP_FLOOR_GB_DEFAULT both branches yield 40
+  if free_gb < eff_floor { return UP_REFUSE_SPACE; }
+  if commit.count > 0 && commit == installed && all_present { return UP_SKIP_INSTALLED; }
+  if up_commit_in_ledger(commit, rejected_ledger) { return UP_SKIP_REJECTED; }
+  return UP_BUILD;
+}
+
+// Per-program stage results for one transactional update commit.
+UpProgram :: struct { built: bool; checked: bool; trial: bool; after: bool; }
+
+// Atomic switch gate: switch in all programs together iff non-empty and every
+// program built, passed checks, and passed its pre-switch trial.
+up_switches :: (p: [] UpProgram) -> bool #effects(reads, traps) {
+  if p.count == 0 { return false; }
+  for q: p { if !q.built || !q.checked || !q.trial { return false; } }
+  return true;
+}
+
+// Commit-wide verdict across all programs in the transaction.
+up_verdict :: (p: [] UpProgram) -> int #effects(reads, traps) {
+  if p.count == 0 { return UP_KEEP; }
+  for q: p { if !q.built || !q.checked { return UP_KEEP; } }
+  for q: p { if !q.trial { return UP_REJECT; } }
+  for q: p { if !q.after { return UP_ROLLBACK; } }
+  return UP_COMMIT;
+}
+
+up_rejects :: (verdict: int) -> bool #effects(computes) {
+  return verdict == UP_REJECT || verdict == UP_ROLLBACK;
+}
+
+up_rolls_back :: (verdict: int) -> bool #effects(computes) {
+  return verdict == UP_ROLLBACK;
+}
+
+// Bounded generation pruning: keeps the newest `keep` builds (ties preserve
+// lower index) plus every build named in `pinned`. Fails closed (prunes 0) if
+// `keep < 1` or `out.count < b.count`.
+UpBuild :: struct { name: [64] u8; nn: int; time: int; }
+
+up_eq :: (s: string, b: [] UpBuild, i: int) -> bool #effects(reads, traps) {
+  for k: 0..<s.count { if s[k] != b[i].name[k] { return false; } }
+  return true;
+}
+
+up_prune :: (b: [] UpBuild, keep: int, pinned: [] string, out: [] bool) -> int #effects(reads, writes, traps) {
+  if keep < 1 || out.count < b.count {
+    for i: 0..<out.count { out[i] = false; }
+    return 0;
+  }
+  n := 0;
+  for i: 0..<b.count {
+    newer := 0;
+    for j: 0..<b.count {
+      if b[j].time > b[i].time || (b[j].time == b[i].time && j < i) { newer += 1; }
+    }
+    nm := b[i];
+    held := false;
+    for s: pinned {
+      if s.count == nm.nn && up_eq(s, b, i) { held = true; }
+    }
+    out[i] = newer >= keep && !held;
+    if out[i] { n += 1; }
+  }
+  return n;
+}
+
+// Parse POSIX `df -Pk <dir>` output (1024-byte blocks) into whole GiB, or -1.
+// Locates the first `<digits>%` capacity field on line 1 and converts the
+// immediately preceding integer Available field (KiB / 1048576).
+up_free_gb :: (df: string) -> int #effects(reads, traps) {
+  nl := -1;
+  for i: 0..<df.count {
+    if df[i] == '\n' { nl = i; break; }
+  }
+  if nl < 0 { return -1; }
+  end := df.count;
+  for i: nl + 1..<df.count {
+    if df[i] == '\n' { end = i; break; }
+  }
+  prev_ok := false;
+  prev_val: int;
+  i := nl + 1;
+  while true {
+    while i < end && (df[i] == ' ' || df[i] == '\t') { i += 1; }
+    if i == end { break; }
+    ts := i;
+    while i < end && df[i] != ' ' && df[i] != '\t' { i += 1; }
+    te := i;
+    if df[te - 1] == '%' {
+      if te - ts < 2 { return -1; }
+      for k: ts..<te - 1 {
+        if df[k] < '0' || df[k] > '9' { return -1; }
+      }
+      if !prev_ok { return -1; }
+      return prev_val / UP_KIB_PER_GIB;
+    }
+    ok := te - ts <= 15;
+    v := 0;
+    for k: ts..<te {
+      if df[k] < '0' || df[k] > '9' { ok = false; break; }
+      v = v * 10 + cast(int) (df[k] - '0');
+    }
+    prev_ok = ok;
+    prev_val = v;
+  }
+  return -1;
+}
+
+#test "start admission enforces lock, 40 GiB floor, installed, and rejected ledger" {
+  // lock always skips first, even with low disk
+  #assert up_start(true, 0, 40, "a", "a", "a", true) == UP_SKIP_LOCKED;
+  // disk floor enforces at least 40 GiB even if caller passes smaller floor
+  #assert up_start(false, 39, 40, "a", "", "", true) == UP_REFUSE_SPACE;
+  #assert up_start(false, 39, 0, "a", "", "", true) == UP_REFUSE_SPACE;
+  #assert up_start(false, -1, 40, "a", "", "", true) == UP_REFUSE_SPACE;
+  #assert up_start(false, 40, 40, "a", "", "", true) == UP_BUILD;
+  #assert up_start(false, 40, 10, "a", "", "", true) == UP_BUILD;
+  // caller can request a higher floor above 40 GiB
+  #assert up_start(false, 40, 41, "a", "", "", true) == UP_REFUSE_SPACE;
+  #assert up_start(false, 41, 41, "a", "", "", true) == UP_BUILD;
+  #assert up_start(false, 59, 60, "a", "", "", true) == UP_REFUSE_SPACE;
+  #assert up_start(false, 60, 60, "a", "", "", true) == UP_BUILD;
+  // already installed skipped iff all_present and commit non-empty (including 1-byte commit)
+  #assert up_start(false, 80, 40, "a", "a", "", true) == UP_SKIP_INSTALLED;
+  #assert up_start(false, 80, 40, "abc", "abc", "", true) == UP_SKIP_INSTALLED;
+  #assert up_start(false, 80, 40, "abc", "abc", "", false) == UP_BUILD;
+  #assert up_start(false, 80, 40, "", "", "", true) == UP_BUILD;
+  // rejected commit skipped whether single entry or multiline ledger
+  #assert up_start(false, 80, 40, "bad2", "good", "bad1\n bad2 \r\nbad3\n", true) == UP_SKIP_REJECTED;
+  #assert up_start(false, 80, 40, "bad3", "good", "bad1\nbad2\nbad3", true) == UP_SKIP_REJECTED;
+  #assert up_start(false, 80, 40, "bad", "good", "bad1\nbad2\n", true) == UP_BUILD;
+  #assert up_start(false, 80, 40, "bad1x", "good", "bad1\n", true) == UP_BUILD;
+  #assert up_start(false, 80, 40, "", "good", "\n \n", true) == UP_BUILD;
+}
+
+#test "ledger matching trims spaces and carriage returns without partial matches" {
+  #assert up_commit_in_ledger("deadbeef", "deadbeef");
+  #assert up_commit_in_ledger("deadbeef", "  deadbeef  \r\n");
+  #assert up_commit_in_ledger("lead", "\rlead\n");
+  #assert up_commit_in_ledger("a", "\na");
+  #assert up_commit_in_ledger("c2", "c1\nc2\nc3");
+  #assert up_commit_in_ledger("c1", "c1\nc2");
+  #assert !up_commit_in_ledger("c", "c1\nc2");
+  #assert !up_commit_in_ledger("", "");
+  #assert !up_commit_in_ledger("", "  \n");
+  #assert !up_commit_in_ledger("deadbeef", "deadbeee\n");
+  #assert !up_commit_in_ledger("a", "b");
+  #assert !up_commit_in_ledger("a", "   ");
+}
+
+#test "atomic verdict, switch, rollback, and rejection across programs" {
+  empty: [1] UpProgram;
+  #assert !up_switches(empty[0..<0]) && up_verdict(empty[0..<0]) == UP_KEEP;
+
+  p: [2] UpProgram;
+  p[0] = UpProgram.{ built = true, checked = true, trial = true, after = true };
+  p[1] = p[0];
+  #assert up_verdict(p[..]) == UP_COMMIT && up_switches(p[..]);
+  #assert !up_rejects(UP_COMMIT) && !up_rolls_back(UP_COMMIT);
+
+  // post-switch check failure rolls back all programs and rejects
+  p[1].after = false;
+  #assert up_verdict(p[..]) == UP_ROLLBACK && up_switches(p[..]);
+  #assert up_rejects(UP_ROLLBACK) && up_rolls_back(UP_ROLLBACK);
+
+  // pre-switch trial failure prevents switch and rejects
+  p[1].trial = false;
+  #assert up_verdict(p[..]) == UP_REJECT && !up_switches(p[..]);
+  #assert up_rejects(UP_REJECT) && !up_rolls_back(UP_REJECT);
+
+  // check failure keeps current install without rejection
+  p[1].trial = true;
+  p[0].checked = false;
+  #assert up_verdict(p[..]) == UP_KEEP && !up_switches(p[..]);
+  #assert !up_rejects(UP_KEEP) && !up_rolls_back(UP_KEEP);
+
+  // build failure keeps current install without rejection
+  p[0].checked = true;
+  p[0].built = false;
+  p[1].after = true;
+  #assert up_verdict(p[..]) == UP_KEEP && !up_switches(p[..]);
+}
+
+#forall "verdict never commits or rolls back unless every program passed trial" b0: 0..<2, c0: 0..<2, t0: 0..<2, a0: 0..<2, t1: 0..<2, a1: 0..<2 {
+  p: [2] UpProgram;
+  p[0] = UpProgram.{ built = b0 == 1, checked = c0 == 1, trial = t0 == 1, after = a0 == 1 };
+  p[1] = UpProgram.{ built = true, checked = true, trial = t1 == 1, after = a1 == 1 };
+  v := up_verdict(p[..]);
+  sw := up_switches(p[..]);
+  if !sw {
+    #assert v == UP_KEEP || v == UP_REJECT;
+  } else {
+    #assert v == UP_COMMIT || v == UP_ROLLBACK;
+  }
+}
+
+#test "bounded pruning keeps newest N generations and pinned builds" {
+  b: [4] UpBuild;
+  for i: 0..<4 {
+    b[i].name[0] = cast,trunc(u8) ('a' + i);
+    b[i].name[1] = '1';
+    b[i].nn = 2;
+    b[i].time = 10 * i;
+  }
+  out: [4] bool;
+  pinned: [1] string;
+  pinned[0] = "a1";
+  // keep 2 newest (c1, d1) + pinned a1 -> only b1 pruned
+  #assert up_prune(b[..], 2, pinned[..], out[..]) == 1;
+  #assert !out[0] && out[1] && !out[2] && !out[3];
+
+  // non-matching pinned same length does not pin
+  pinned[0] = "a2";
+  #assert up_prune(b[..], 2, pinned[..], out[..]) == 2;
+  #assert out[0] && out[1] && !out[2] && !out[3];
+
+  // keep 1 without pins leaves only newest (d1)
+  #assert up_prune(b[..], 1, pinned[0..<0], out[..]) == 3;
+  #assert out[0] && out[1] && out[2] && !out[3];
+
+  // keep > count prunes 0
+  #assert up_prune(b[..], 9, pinned[0..<0], out[..]) == 0;
+  #assert !out[0] && !out[1] && !out[2] && !out[3];
+
+  // tie-breaking keeps lower index
+  b[0].time = 99;
+  #assert up_prune(b[..], 1, pinned[0..<0], out[..]) == 3 && !out[0] && out[3];
+  b[1].time = 99;
+  #assert up_prune(b[..], 1, pinned[0..<0], out[..]) == 3 && !out[0] && out[1];
+
+  // invalid keep (< 1) or short out fails closed and clears out
+  out[0] = true;
+  out[1] = true;
+  #assert up_prune(b[..], 0, pinned[0..<0], out[..]) == 0 && !out[0] && !out[1];
+  out[0] = true;
+  #assert up_prune(b[..], 2, pinned[0..<0], out[0..<2]) == 0 && !out[0] && !out[1];
+}
+
+#test "df -Pk free space parser handles macOS/Linux output and rejects malformed input" {
+  #assert up_free_gb("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/nvme0n1p2 982347228 535711944 396661116 58% /\n") == 378;
+  #assert up_free_gb("Filesystem\t1024-blocks\tUsed\tAvailable\tCapacity\tMounted on\n/dev/disk3s5\t1948404040\t1832285108\t41943040\t97%\t/System/Volumes/Data") == 40;
+  #assert up_free_gb("\n41943040 50%") == 40;
+  #assert up_free_gb("Header\n/dev/x 100 60 40894464 60% /\n") == 39;
+  #assert up_free_gb("Header\n/dev/x 100 60 0 0% /\n") == 0;
+  #assert up_free_gb("Header\n/dev/x 100 60 999999999999999 9% /\n") == 953674316;
+  // malformed: line 2 must not be read when line 1 has no %, missing prev before %, no trailing newline
+  #assert up_free_gb("H\n/dev/x 100\n/dev/y 41943040 50% /\n") == -1;
+  #assert up_free_gb("H\n\n/dev/y 41943040 50% /\n") == -1;
+  #assert up_free_gb("99999999\n50%\n") == -1;
+  #assert up_free_gb("H\n50% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 41943040") == -1;
+  #assert up_free_gb("Header\n/dev/x   ") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 1000000000000000 9% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 41943040 % /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 41943040 /% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 41943040 :% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 4194304/ 50% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 4194304: 50% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 - 50% /\n") == -1;
+  #assert up_free_gb("Header\n/dev/x 100 60 41943040   \n") == -1;
+  #assert up_free_gb("Header\n") == -1;
+  #assert up_free_gb("X41943040 50%") == -1;
+  #assert up_free_gb("Header") == -1;
+  #assert up_free_gb("") == -1;
+}
+
+#test "policy constants are pinned and distinct" {
+  #assert UP_FLOOR_GB_DEFAULT == 40 && UP_KEEP_DEFAULT == 5 && UP_KIB_PER_GIB == 1048576;
+  #assert UP_SKIP_LOCKED == 1 && UP_REFUSE_SPACE == 2 && UP_SKIP_INSTALLED == 3 && UP_SKIP_REJECTED == 4 && UP_BUILD == 5;
+  #assert UP_KEEP == 1 && UP_REJECT == 2 && UP_COMMIT == 3 && UP_ROLLBACK == 4;
+}

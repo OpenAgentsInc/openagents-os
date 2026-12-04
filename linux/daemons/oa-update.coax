@@ -1,0 +1,636 @@
+// OpenAgents OS: Transactional self-update daemon (oa-update).
+// Enforces core/policy/update-policy.coax (#authority):
+//   - Single-run exclusive lockfile (skips on contention, never queues)
+//   - Free-space floor (>= 40 GiB) checked via POSIX `df -Pk`
+//   - Skips commits already installed (when all live links exist) or in rejected ledger
+//   - Stages/builds all programs, runs checks + pre-switch trials
+//   - Atomically switches all bin/ symlinks together via rename
+//   - Runs post-switch health checks; rolls back all programs atomically on failure
+//   - Records trial/post-switch failures durably in the rejected-commit ledger
+//   - Bounded pruning keeping newest N generations + installed/prior/pinned builds
+//
+// Usage:
+//   oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR]
+//             [--manifest FILE] [--coax PATH] [--df PATH]
+//             [--floor-gb N] [--keep N]
+//
+// Manifest format (<state>/programs or --manifest FILE):
+//   program NAME copy [SRC_PATH_OR_REL_TO_CANDIDATE]
+//   program NAME build SRC [NATIVE.c...] [-- CC-ARG...]
+//   check-cmd NAME CMD [ARG...]       ({bin}, {commit}, {state}, {tmp})
+//   trial NAME [ARG...]               runs {bin} ARG...
+//   trial-cmd NAME CMD [ARG...]       runs CMD ARG...
+//   after NAME [ARG...]               runs {bin} ARG... after switch
+//   after-cmd NAME CMD [ARG...]       runs CMD ARG... after switch
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/sys/proc.coax";
+#load "@os/policy/update-policy.coax";
+
+UP_PROGS :: 16;
+UP_PINNED_MAX :: 32;
+
+UpProg :: struct {
+  name: string;
+  is_copy: bool;
+  src: string;
+  natives: [16] string; nn: int;
+  cc: [32] string; ncc: int;
+  check_args: [24] string; ncheck: int;
+  trial_args: [24] string; nt: int; trial_external: bool;
+  after_args: [24] string; na: int; after_external: bool;
+}
+
+UpOut :: struct { b: [8388608] u8; }
+
+up_cat :: (out: [] u8, a: string, b: string) -> string {
+  n := 0;
+  for c: a { if n < out.count { out[n] = c; n += 1; } }
+  for c: b { if n < out.count { out[n] = c; n += 1; } }
+  return cast(string) out[0..<n];
+}
+
+up_cat3 :: (out: [] u8, a: string, b: string, c: string) -> string {
+  t: [4096] u8;
+  return up_cat(out, up_cat(t[..], a, b), c);
+}
+
+up_trim :: (s: string) -> string {
+  a := 0;
+  e := s.count;
+  while a < e && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+  while e > a && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n') { e -= 1; }
+  return s[a..<e];
+}
+
+up_num :: (n: int, out: [] u8) -> string {
+  d: [24] u8;
+  k := 0;
+  v := n;
+  while true {
+    d[k] = cast,trunc(u8) ('0' + v % 10);
+    k += 1;
+    v = v / 10;
+    if v == 0 { break; }
+  }
+  for i: 0..<k { out[i] = d[k - 1 - i]; }
+  return cast(string) out[0..<k];
+}
+
+up_parse_num :: (s: string, fallback: int) -> int {
+  if s.count == 0 { return fallback; }
+  v := 0;
+  for c: s {
+    if c < '0' || c > '9' { return fallback; }
+    v = v * 10 + cast(int) (c - '0');
+  }
+  return v;
+}
+
+// Replace placeholders {bin}, {tmp}, {state}, {commit} inside a single token.
+up_subst :: (tok: string, bin: string, tmp: string, state: string, commit: string, out: [] u8) -> string {
+  n := 0;
+  i := 0;
+  while i < tok.count {
+    rep := "";
+    adv := 0;
+    if i + 5 <= tok.count && tok[i..<i + 5] == "{bin}" { rep = bin; adv = 5; }
+    else if i + 5 <= tok.count && tok[i..<i + 5] == "{tmp}" { rep = tmp; adv = 5; }
+    else if i + 7 <= tok.count && tok[i..<i + 7] == "{state}" { rep = state; adv = 7; }
+    else if i + 8 <= tok.count && tok[i..<i + 8] == "{commit}" { rep = commit; adv = 8; }
+    if adv > 0 {
+      for c: rep { if n < out.count { out[n] = c; n += 1; } }
+      i += adv;
+    } else {
+      if n < out.count { out[n] = tok[i]; n += 1; }
+      i += 1;
+    }
+  }
+  return cast(string) out[0..<n];
+}
+
+// Run argv (in dir when given) with stdin closed, bounded by timeout_ms.
+// Returns exit status (0 on success), or -1 on start/timeout/overflow failure.
+up_run :: (argv: [] string, dir: string, timeout_ms: int, out: [] u8, out_n: [] int) -> int {
+  out_n[0] = 0;
+  h := proc_new();
+  if h < 0 { return -1; }
+  ok := argv.count > 0;
+  for a: argv { ok = ok && proc_arg(h, a); }
+  if dir.count > 0 { ok = ok && proc_cwd(h, dir); }
+  if !ok || proc_start(h) != 0 { done := proc_release(h); return -1; }
+  c := proc_close_stdin(h);
+  deadline := proc_deadline(timeout_ms, proc_now_ms());
+  line: [65536] u8;
+  late := false;
+  cut := false;
+  while true {
+    n := proc_line(h, proc_left(deadline, proc_now_ms()), line[..]);
+    if n == PROC_EOF || n == PROC_ERROR { break; }
+    if n == PROC_TIMEOUT { late = true; break; }
+    if n == PROC_TOO_LONG { cut = true; continue; }
+    if out_n[0] + n + 1 > out.count { cut = true; continue; }
+    for i: 0..<n { out[out_n[0]] = line[i]; out_n[0] += 1; }
+    out[out_n[0]] = '\n'; out_n[0] += 1;
+  }
+  if late { k := proc_kill(h, PROC_SIGKILL); }
+  status := proc_wait(h, ifx late then 2000 else proc_left(deadline, proc_now_ms()));
+  if status == PROC_RUNNING {
+    late = true;
+    k := proc_kill(h, PROC_SIGKILL);
+    status = proc_wait(h, 2000);
+  }
+  if status != 0 || late {
+    e: [2048] u8;
+    t := proc_stderr(h, e[..]);
+    if t.count > 0 {
+      tool_err(t);
+      if t[t.count - 1] != '\n' { tool_errln(""); }
+    }
+  }
+  done := proc_release(h);
+  if late || cut { return -1; }
+  return status;
+}
+
+up_run_ok :: (argv: [] string, dir: string, timeout_ms: int) -> bool {
+  o: [65536] u8;
+  n: [1] int;
+  return up_run(argv, dir, timeout_ms, o[..], n[..]) == 0;
+}
+
+// Parse manifest text into p[]; returns count or -1 on syntax error.
+up_programs :: (text: string, p: [] UpProg) -> int {
+  np := 0;
+  st := 0;
+  ln := 0;
+  for e: 0..<text.count + 1 {
+    if e < text.count && text[e] != '\n' { continue; }
+    line := text[st..<e];
+    if line.count > 0 && line[line.count - 1] == '\r' { line = line[0..<line.count - 1]; }
+    st = e + 1;
+    ln += 1;
+    w: [64] string;
+    nw := 0;
+    ws := 0;
+    for i: 0..<line.count + 1 {
+      if i == line.count || line[i] == ' ' || line[i] == '\t' {
+        if i > ws && nw < 64 { w[nw] = line[ws..<i]; nw += 1; }
+        ws = i + 1;
+      }
+    }
+    if nw == 0 || w[0][0] == '#' { continue; }
+    if w[0] == "program" && nw >= 3 && np < p.count {
+      if w[2] == "copy" {
+        src := ifx nw >= 4 then w[3] else w[1];
+        p[np] = UpProg.{ name = w[1], is_copy = true, src = src };
+        np += 1;
+      } else if w[2] == "build" && nw >= 4 {
+        p[np] = UpProg.{ name = w[1], is_copy = false, src = w[3] };
+        after := false;
+        for i: 4..<nw {
+          if w[i] == "--" { after = true; }
+          else if after { if p[np].ncc < 32 { p[np].cc[p[np].ncc] = w[i]; p[np].ncc += 1; } }
+          else if p[np].nn < 16 { p[np].natives[p[np].nn] = w[i]; p[np].nn += 1; }
+        }
+        np += 1;
+      } else {
+        nb: [24] u8;
+        tool_err("oa-update: invalid program line ");
+        tool_errln(up_num(ln, nb[..]));
+        return -1;
+      }
+    } else if (w[0] == "trial" || w[0] == "trial-cmd" || w[0] == "after" || w[0] == "after-cmd" || w[0] == "check-cmd") && nw >= 2 {
+      k := -1;
+      for i: 0..<np { if p[i].name == w[1] { k = i; } }
+      if k < 0 {
+        tool_errln("oa-update: directive names a program not declared above it");
+        return -1;
+      }
+      if w[0] == "check-cmd" {
+        if nw < 3 { tool_errln("oa-update: check-cmd requires a command"); return -1; }
+        for i: 2..<nw { if p[k].ncheck < 24 { p[k].check_args[p[k].ncheck] = w[i]; p[k].ncheck += 1; } }
+      } else if w[0] == "trial" {
+        p[k].trial_external = false;
+        for i: 2..<nw { if p[k].nt < 24 { p[k].trial_args[p[k].nt] = w[i]; p[k].nt += 1; } }
+      } else if w[0] == "trial-cmd" {
+        if nw < 3 { tool_errln("oa-update: trial-cmd requires a command"); return -1; }
+        p[k].trial_external = true;
+        for i: 2..<nw { if p[k].nt < 24 { p[k].trial_args[p[k].nt] = w[i]; p[k].nt += 1; } }
+      } else if w[0] == "after" {
+        p[k].after_external = false;
+        for i: 2..<nw { if p[k].na < 24 { p[k].after_args[p[k].na] = w[i]; p[k].na += 1; } }
+      } else if w[0] == "after-cmd" {
+        if nw < 3 { tool_errln("oa-update: after-cmd requires a command"); return -1; }
+        p[k].after_external = true;
+        for i: 2..<nw { if p[k].na < 24 { p[k].after_args[p[k].na] = w[i]; p[k].na += 1; } }
+      }
+    } else {
+      nb: [24] u8;
+      tool_err("oa-update: line ");
+      tool_err(up_num(ln, nb[..]));
+      tool_errln(" of the manifest cannot be parsed");
+      return -1;
+    }
+  }
+  return np;
+}
+
+// Stage a copy-mode binary from candidate dir (or absolute path) into dest.
+up_stage_copy :: (candidate: string, q: UpProg, dest: string) -> bool {
+  sb: [4096] u8;
+  src := q.src;
+  if (src.count == 0 || src[0] != '/') && candidate.count > 0 {
+    src = fs_join(candidate, src, sb[..]);
+  }
+  if src.count == 0 || !fs_exists(src) {
+    tool_err("oa-update: missing candidate binary: ");
+    tool_errln(src);
+    return false;
+  }
+  cp := [5] string.["install", "-m", "0755", src, dest];
+  return up_run_ok(cp[..], "", 30000);
+}
+
+// Compile a Coax program from checkout into dest using coax c --release --library + cc.
+up_build_coax :: (co: string, coax: string, q: UpProg, work: string, dest: string, big: [] UpOut) -> bool {
+  if co.count == 0 || coax.count == 0 {
+    tool_errln("oa-update: build-mode program requires --checkout and --coax");
+    return false;
+  }
+  b: [8] [4096] u8;
+  n: [1] int;
+  src := up_cat3(b[0][..], co, "/", q.src);
+  a: [5] string;
+  a[0] = coax; a[1] = "c"; a[2] = src; a[3] = "--release"; a[4] = "--library";
+  if up_run(a[..], co, 600000, big[0].b[..], n[..]) != 0 {
+    tool_errln("oa-update: Coax compilation failed");
+    return false;
+  }
+  csrc := up_cat3(b[1][..], work, "/", up_cat(b[7][..], q.name, ".c"));
+  if !fs_write(csrc, cast(string) big[0].b[0..<n[0]]) { return false; }
+
+  cc: [96] string;
+  e: [128] u8;
+  ccname := proc_getenv("CC", e[..]);
+  if ccname.count == 0 { ccname = "cc"; }
+  plat := up_cat(b[2][..], co, "/coax/platform");
+  inc1 := up_cat(b[3][..], "-I", work);
+  inc2 := up_cat(b[4][..], "-I", plat);
+  cc[0] = ccname; cc[1] = "-std=c11"; cc[2] = "-O2";
+  cc[3] = ifx tool_os() == TOOL_MAC then "-D_DARWIN_C_SOURCE" else "-D_DEFAULT_SOURCE";
+  cc[4] = inc1; cc[5] = inc2; cc[6] = "-o"; cc[7] = dest; cc[8] = csrc;
+  k := 9;
+  nb: [16] [4096] u8;
+  cc[k] = up_cat(nb[0][..], plat, "/tool-native.c"); k += 1;
+  for i: 0..<q.nn { cc[k] = up_cat3(nb[i % 15 + 1][..], co, "/", q.natives[i]); k += 1; }
+  for i: 0..<q.ncc { cc[k] = q.cc[i]; k += 1; }
+  if tool_os() == TOOL_MAC {
+    cc[k] = "-framework"; k += 1; cc[k] = "Security"; k += 1;
+    cc[k] = "-framework"; k += 1; cc[k] = "CoreFoundation"; k += 1;
+  } else {
+    cc[k] = "-lpthread"; k += 1;
+  }
+  cc[k] = "-lm"; k += 1;
+  if up_run(cc[0..<k], co, 600000, big[0].b[..], n[..]) != 0 {
+    tool_errln("oa-update: C link failed");
+    return false;
+  }
+  return true;
+}
+
+// Run a check/trial/after invocation against bin with a fresh {tmp} directory.
+up_exec_hook :: (args: [] string, external: bool, bin: string, state: string, commit: string) -> bool {
+  if args.count == 0 {
+    if external { return true; }
+    // Bare `trial NAME` with no args executes `bin` with no args.
+    argv := [1] string.[bin];
+    return up_run_ok(argv[..], "", 30000);
+  }
+  tb: [4096] u8;
+  tmp := fs_temp("oa-update-hook-", tb[..]);
+  if tmp.count == 0 { return false; }
+  argv: [25] string;
+  sb: [24] [4096] u8;
+  argc := 0;
+  if !external {
+    argv[0] = bin;
+    argc = 1;
+  }
+  for i: 0..<args.count {
+    argv[argc] = up_subst(args[i], bin, tmp, state, commit, sb[i][..]);
+    argc += 1;
+  }
+  ok := up_run_ok(argv[0..<argc], "", 30000);
+  r := fs_remove(tmp);
+  return ok;
+}
+
+// Atomically point bindir/name -> target using symlink + rename.
+up_link :: (bindir: string, name: string, target: string) -> bool {
+  b: [3] [4096] u8;
+  next := up_cat3(b[0][..], bindir, "/", up_cat(b[1][..], name, ".next"));
+  a := [4] string.["ln", "-sfn", target, next];
+  if !up_run_ok(a[..], "", 10000) { return false; }
+  return fs_rename(next, up_cat3(b[2][..], bindir, "/", name));
+}
+
+// Prune old generations under vers, keeping newest `keep` plus commit, before, and <state>/pinned.
+up_prune_builds :: (vers: string, keep: int, commit: string, before: string, pinned_path: string) {
+  l: [1] FsList;
+  n := fs_list(vers, l[..]);
+  if n <= 0 { return; }
+  bs: [64] UpBuild;
+  k := 0;
+  for i: 0..<n {
+    if k >= 64 { break; }
+    e := fs_entry(l[..], i);
+    if e.count == 0 || e.count > 64 { continue; }
+    pb: [4096] u8;
+    full := up_cat3(pb[..], vers, "/", e);
+    for j: 0..<e.count { bs[k].name[j] = e[j]; }
+    bs[k].nn = e.count;
+    bs[k].time = fs_mtime_ns(full);
+    k += 1;
+  }
+  pinned: [UP_PINNED_MAX] string;
+  npin := 0;
+  if commit.count > 0 { pinned[npin] = commit; npin += 1; }
+  if before.count > 0 && before != commit { pinned[npin] = before; npin += 1; }
+  pin_buf: [8192] u8;
+  pn := fs_read(pinned_path, pin_buf[..]);
+  if pn > 0 {
+    pt := cast(string) pin_buf[0..<pn];
+    s := 0;
+    while s < pt.count && npin < UP_PINNED_MAX {
+      e := s;
+      while e < pt.count && pt[e] != '\n' { e += 1; }
+      t := up_trim(pt[s..<e]);
+      if t.count > 0 { pinned[npin] = t; npin += 1; }
+      s = e + 1;
+    }
+  }
+  out: [64] bool;
+  m := up_prune(bs[0..<k], keep, pinned[0..<npin], out[..]);
+  if m <= 0 { return; }
+  for i: 0..<k {
+    if !out[i] { continue; }
+    pb: [4096] u8;
+    dir := up_cat3(pb[..], vers, "/", cast(string) bs[i].name[0..<bs[i].nn]);
+    r := fs_remove(dir);
+  }
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) {
+    tool_errln("usage: oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR] [--manifest FILE] [--coax PATH] [--df PATH] [--floor-gb N] [--keep N]");
+    return 2;
+  }
+  if args_has(a[..], "--help") || args_has(a[..], "-h") {
+    print("usage: oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR] [--manifest FILE] [--coax PATH] [--df PATH] [--floor-gb N] [--keep N]\n");
+    return 0;
+  }
+  hb: [1024] u8;
+  home := proc_getenv("HOME", hb[..]);
+  rb: [4096] u8;
+  state := args_value(a[..], "--state", "");
+  if state.count == 0 { state = args_value(a[..], "--root", ""); }
+  if state.count == 0 {
+    state = ifx home.count > 0 then up_cat(rb[..], home, "/.openagents/update") else "/var/lib/openagents-os/update";
+  }
+  if !fs_mkdir(state) {
+    tool_err("oa-update: cannot create state directory: ");
+    tool_errln(state);
+    return 1;
+  }
+  lb: [4096] u8;
+  lock := up_cat(lb[..], state, "/lock");
+  floor_gb := up_parse_num(args_value(a[..], "--floor-gb", "40"), UP_FLOOR_GB_DEFAULT);
+  if !fs_try_lock(lock) {
+    // Policy enforces single-run skip on lock contention (never queue).
+    step := up_start(true, 0, floor_gb, "", "", "", false);
+    if step == UP_SKIP_LOCKED {
+      print("Another update holds the lock (%). This run is skipped.\n", lock);
+    }
+    return 0;
+  }
+  code := up_once(a[..], state, floor_gb);
+  u := fs_unlock();
+  return code;
+}
+
+up_once :: (a: [] Args, state: string, floor_gb: int) -> int {
+  b: [28] [4096] u8;
+  n: [1] int;
+  o: [65536] u8;
+
+  keep := up_parse_num(args_value(a, "--keep", "5"), UP_KEEP_DEFAULT);
+  df_cmd := args_value(a, "--df", "df");
+  checkout := args_value(a, "--checkout", "");
+  candidate := args_value(a, "--candidate", "");
+  coax := args_value(a, "--coax", "");
+  if coax.count == 0 && checkout.count > 0 {
+    coax = up_cat(b[0][..], checkout, "/coax/bin/coax");
+  }
+
+  // 1. Free-space floor (>= 40 GiB) checked via POSIX `df -Pk`.
+  df_argv := [3] string.[df_cmd, "-Pk", state];
+  free_gb := ifx up_run(df_argv[..], "", 10000, o[..], n[..]) == 0 then up_free_gb(cast(string) o[0..<n[0]]) else -1;
+  if free_gb < 0 {
+    print("Could not read free disk space under %. Refusing update.\n", state);
+    return 1;
+  }
+  if up_start(false, free_gb, floor_gb, "", "", "", false) == UP_REFUSE_SPACE {
+    eff_floor := ifx floor_gb > UP_FLOOR_GB_DEFAULT then floor_gb else UP_FLOOR_GB_DEFAULT;
+    print("Refusing update: only % GiB free under %, floor is % GiB.\n", free_gb, state, eff_floor);
+    return 1;
+  }
+
+  // 2. Target commit ID.
+  commit := up_trim(args_value(a, "--commit", ""));
+  cm_buf: [256] u8;
+  if commit.count == 0 && checkout.count > 0 {
+    rp := [5] string.["git", "-C", checkout, "rev-parse", "HEAD"];
+    if up_run(rp[..], "", 30000, o[..], n[..]) == 0 {
+      m := up_trim(cast(string) o[0..<n[0]]);
+      for i: 0..<m.count { if i < cm_buf.count { cm_buf[i] = m[i]; } }
+      commit = cast(string) cm_buf[0..<ifx m.count < cm_buf.count then m.count else cm_buf.count];
+    }
+  }
+  if commit.count == 0 {
+    tool_errln("oa-update: missing target commit (pass --commit ID or --checkout DIR)");
+    return 1;
+  }
+
+  // 3. Load program manifest.
+  manifest := args_value(a, "--manifest", up_cat(b[1][..], state, "/programs"));
+  pt: [65536] u8;
+  pn := fs_read(manifest, pt[..]);
+  if pn <= 0 {
+    tool_err("oa-update: cannot read manifest: ");
+    tool_errln(manifest);
+    return 1;
+  }
+  p: [UP_PROGS] UpProg;
+  np := up_programs(cast(string) pt[0..<pn], p[..]);
+  if np <= 0 { return 1; }
+
+  // 4. Read installed commit & rejected ledger; check live links.
+  installed_path := up_cat(b[2][..], state, "/installed");
+  rejected_path := up_cat(b[3][..], state, "/rejected");
+  pinned_path := up_cat(b[4][..], state, "/pinned");
+  ib: [256] u8;
+  ik := fs_read(installed_path, ib[..]);
+  installed := ifx ik > 0 then up_trim(cast(string) ib[0..<ik]) else "";
+  jb: [65536] u8;
+  jk := fs_read(rejected_path, jb[..]);
+  rejected := ifx jk > 0 then cast(string) jb[0..<jk] else "";
+
+  bindir := up_cat(b[5][..], state, "/bin");
+  r := fs_mkdir(bindir);
+  all_present := true;
+  for i: 0..<np {
+    if !fs_exists(up_cat3(b[6][..], bindir, "/", p[i].name)) { all_present = false; }
+  }
+
+  step := up_start(false, free_gb, floor_gb, commit, installed, rejected, all_present);
+  if step == UP_SKIP_INSTALLED {
+    print("Commit % is already installed. Skipping.\n", commit);
+    return 0;
+  }
+  if step == UP_SKIP_REJECTED {
+    print("Commit % is in the rejected ledger. Skipping.\n", commit);
+    return 0;
+  }
+
+  // 5. Stage/build, check, and run pre-switch trial for every program.
+  vers := up_cat(b[7][..], state, "/versions");
+  r = fs_mkdir(vers);
+  here := up_cat3(b[8][..], vers, "/", commit);
+  r = fs_mkdir(here);
+  work := up_cat(b[9][..], state, "/work");
+  r = fs_mkdir(work);
+
+  big: [1] UpOut;
+  st: [UP_PROGS] UpProgram;
+  for i: 0..<np {
+    dest := up_cat3(b[10][..], here, "/", p[i].name);
+    if p[i].is_copy {
+      st[i].built = up_stage_copy(candidate, p[i], dest);
+    } else {
+      st[i].built = up_build_coax(checkout, coax, p[i], work, dest, big[..]);
+    }
+    if !st[i].built {
+      print("Program % failed to stage/build.\n", p[i].name);
+      continue;
+    }
+
+    if p[i].ncheck > 0 {
+      st[i].checked = up_exec_hook(p[i].check_args[0..<p[i].ncheck], true, dest, state, commit);
+    } else if !p[i].is_copy {
+      t := [3] string.[coax, "test", up_cat3(b[11][..], checkout, "/", p[i].src)];
+      st[i].checked = up_run(t[..], checkout, 600000, big[0].b[..], n[..]) == 0;
+    } else {
+      st[i].checked = true;
+    }
+    if !st[i].checked {
+      print("Program % failed checks.\n", p[i].name);
+      continue;
+    }
+
+    if p[i].nt > 0 {
+      st[i].trial = up_exec_hook(p[i].trial_args[0..<p[i].nt], p[i].trial_external, dest, state, commit);
+    } else {
+      st[i].trial = true;
+    }
+    if !st[i].trial {
+      print("Program % failed pre-switch trial.\n", p[i].name);
+    }
+  }
+
+  // 6. Atomic multi-program switch iff every program built, checked, and passed trial.
+  if up_switches(st[0..<np]) {
+    switched_all := true;
+    for i: 0..<np {
+      if !up_link(bindir, p[i].name, up_cat3(b[12][..], here, "/", p[i].name)) {
+        switched_all = false;
+      }
+    }
+    for i: 0..<np {
+      if !switched_all {
+        st[i].after = false;
+        continue;
+      }
+      live := up_cat3(b[13][..], bindir, "/", p[i].name);
+      if p[i].na > 0 {
+        st[i].after = up_exec_hook(p[i].after_args[0..<p[i].na], p[i].after_external, live, state, commit);
+      } else if p[i].nt > 0 {
+        st[i].after = up_exec_hook(p[i].trial_args[0..<p[i].nt], p[i].trial_external, live, state, commit);
+      } else {
+        st[i].after = true;
+      }
+      if !st[i].after {
+        print("Program % failed post-switch check.\n", p[i].name);
+      }
+    }
+  }
+
+  // 7. Commit, rollback, or reject according to #authority verdict.
+  v := up_verdict(st[0..<np]);
+  if v == UP_COMMIT {
+    w := fs_replace_durable(installed_path, up_cat(b[14][..], commit, "\n"));
+    up_prune_builds(vers, keep, commit, installed, pinned_path);
+    print("Update committed: % (% program(s) active).\n", commit, np);
+    return 0;
+  }
+
+  if up_rolls_back(v) {
+    for i: 0..<np {
+      before := ifx installed.count > 0 then up_cat(b[15][..], up_cat3(b[16][..], vers, "/", installed), up_cat(b[17][..], "/", p[i].name)) else "";
+      if before.count > 0 && fs_exists(before) {
+        ok := up_link(bindir, p[i].name, before);
+      } else {
+        ok := fs_remove(up_cat3(b[18][..], bindir, "/", p[i].name));
+      }
+    }
+  }
+
+  if up_rejects(v) {
+    if !up_commit_in_ledger(commit, rejected) {
+      w := fs_append_durable(rejected_path, up_cat(b[19][..], commit, "\n"));
+    }
+    if commit != installed {
+      rm := fs_remove(here);
+    }
+    if up_rolls_back(v) {
+      print("Post-switch check failed for %; rolled back all % program(s) to % and rejected commit.\n",
+        commit, np, ifx installed.count > 0 then installed else "(none)");
+    } else {
+      print("Pre-switch trial failed for %; no programs switched; rejected commit.\n", commit);
+    }
+    return 1;
+  }
+
+  print("Build or check failed for %; installed version unchanged.\n", commit);
+  return 1;
+}
+
+#test "placeholder substitution replaces bin, tmp, state, and commit" {
+  out: [256] u8;
+  #assert up_subst("{bin}", "/a/b", "/t", "/s", "c1", out[..]) == "/a/b";
+  #assert up_subst("--dir={tmp}/x", "/a/b", "/t", "/s", "c1", out[..]) == "--dir=/t/x";
+  #assert up_subst("{state}:{commit}", "/a/b", "/t", "/s", "c1", out[..]) == "/s:c1";
+}
+
+#test "manifest parser loads copy and build entries with trial and after hooks" {
+  m := "# comment\nprogram a copy bin/a\ntrial a --self-test {tmp}\nafter-cmd a /bin/check {bin} {commit}\nprogram b build src/b.coax shims/s.c -- -O2\n";
+  p: [UP_PROGS] UpProg;
+  n := up_programs(m, p[..]);
+  #assert n == 2 && p[0].name == "a" && p[0].is_copy && p[0].src == "bin/a";
+  #assert p[0].nt == 2 && !p[0].trial_external && p[0].trial_args[0] == "--self-test";
+  #assert p[0].na == 3 && p[0].after_external && p[0].after_args[0] == "/bin/check";
+  #assert p[1].name == "b" && !p[1].is_copy && p[1].src == "src/b.coax" && p[1].nn == 1 && p[1].ncc == 1;
+}

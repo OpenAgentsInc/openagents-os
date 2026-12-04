@@ -1,0 +1,202 @@
+// OpenAgents OS: GPU power ceiling daemon (oa-gpu-limits).
+// Applies core/policy/gpu-limits-policy.coax (#authority): 100% of card default
+// during interactive use, 70% during idle Pylon serving, and refuses to modify
+// the card on malformed telemetry or targets below card minimum.
+//   oa-gpu-limits [--serving 0|1] [--serving-file PATH] [--dry-run]
+//                 [--smi PATH] [--read-file PATH] [--gpu INDEX]
+#import "Basic";
+#load "@coax/sys/tool.coax";
+#load "@coax/sys/fs.coax";
+#load "@coax/sys/args.coax";
+#load "@coax/sys/proc.coax";
+#load "@os/policy/gpu-limits-policy.coax";
+
+GL_DEFAULT_SERVING_FILE :: "/run/openagents-os/serving";
+
+// Parse one nvidia-smi CSV row ("320.00, 320.00, 150.00, 350.00":
+// current limit, default, min, max) into whole watts in out[0..4].
+gl_row :: (row: string, out: [] int) -> bool {
+  if out.count < 4 { return false; }
+  end := row.count;
+  for k: 0..<row.count {
+    if row[k] == '\n' { end = k; break; }
+  }
+  while end > 0 && (row[end - 1] == '\r' || row[end - 1] == ' ') { end -= 1; }
+  n := 0;
+  i := 0;
+  while i < end && n < 4 {
+    while i < end && row[i] == ' ' { i += 1; }
+    if i >= end || row[i] < '0' || row[i] > '9' { return false; }
+    v := 0;
+    digits := 0;
+    while i < end && row[i] >= '0' && row[i] <= '9' {
+      if digits >= 9 { return false; }
+      v = v * 10 + cast(int) (row[i] - '0');
+      i += 1;
+      digits += 1;
+    }
+    if i < end && row[i] == '.' {
+      i += 1;
+      frac := 0;
+      while i < end && row[i] >= '0' && row[i] <= '9' { i += 1; frac += 1; }
+      if frac == 0 { return false; }
+    }
+    out[n] = v;
+    n += 1;
+    while i < end && row[i] == ' ' { i += 1; }
+    if n < 4 {
+      if i >= end || row[i] != ',' { return false; }
+      i += 1;
+    } else if i < end {
+      return false;
+    }
+  }
+  return n == 4;
+}
+
+// Parse boolean flag/file value: 1 for true, 0 for false, -1 for invalid.
+gl_parse_bool :: (s: string) -> int {
+  a := 0;
+  b := s.count;
+  while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+  while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1; }
+  t := s[a..<b];
+  if t == "1" || t == "true" || t == "on" { return 1; }
+  if t == "0" || t == "false" || t == "off" { return 0; }
+  return -1;
+}
+
+gl_text :: (n: int, out: [] u8) -> string {
+  d: [24] u8;
+  k := 0;
+  v := n;
+  while true {
+    d[k] = cast,trunc(u8) ('0' + v % 10);
+    k += 1;
+    v = v / 10;
+    if v == 0 { break; }
+  }
+  for i: 0..<k { out[i] = d[k - 1 - i]; }
+  return cast(string) out[0..<k];
+}
+
+gl_cat :: (a: string, b: string, out: [] u8) -> string {
+  if a.count + b.count > out.count { return ""; }
+  for i: 0..<a.count { out[i] = a[i]; }
+  for i: 0..<b.count { out[a.count + i] = b[i]; }
+  return cast(string) out[0..<a.count + b.count];
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) {
+    tool_errln("usage: oa-gpu-limits [--serving 0|1] [--serving-file PATH] [--dry-run] [--smi PATH] [--read-file PATH] [--gpu INDEX]");
+    return 2;
+  }
+  if args_has(a[..], "--help") || args_has(a[..], "-h") {
+    print("usage: oa-gpu-limits [--serving 0|1] [--serving-file PATH] [--dry-run] [--smi PATH] [--read-file PATH] [--gpu INDEX]\n");
+    return 0;
+  }
+
+  smi := args_value(a[..], "--smi", "nvidia-smi");
+  read_file := args_value(a[..], "--read-file", "");
+  serving_file := args_value(a[..], "--serving-file", GL_DEFAULT_SERVING_FILE);
+  gpu_idx := args_value(a[..], "--gpu", "0");
+  dry := args_has(a[..], "--dry-run");
+
+  // Resolve serving state: explicit --serving overrides serving-file.
+  serving := false;
+  si := args_find(a[..], "--serving");
+  if si >= 0 {
+    next := args_at(a[..], si + 1);
+    if si + 1 >= args_count(a[..]) || (next.count > 0 && next[0] == '-') {
+      serving = true;
+    } else {
+      pv := gl_parse_bool(next);
+      if pv < 0 {
+        tool_errln("oa-gpu-limits: --serving expects 0 or 1");
+        return 2;
+      }
+      serving = pv == 1;
+    }
+  } else {
+    sb: [128] u8;
+    sn := fs_read(serving_file, sb[..]);
+    if sn > 0 {
+      pv := gl_parse_bool(cast(string) sb[0..<sn]);
+      if pv == 1 { serving = true; }
+    }
+  }
+
+  // Query telemetry from --read-file or nvidia-smi.
+  out: [4096] u8;
+  err: [2048] u8;
+  gpu_arg_buf: [64] u8;
+  gpu_arg := gl_cat("-i=", gpu_idx, gpu_arg_buf[..]);
+  telemetry := "";
+  if read_file.count > 0 {
+    rn := fs_read(read_file, out[..]);
+    if rn <= 0 {
+      print("refusing: could not read GPU telemetry file %; leaving the GPU alone\n", read_file);
+      return 0;
+    }
+    telemetry = cast(string) out[0..<rn];
+  } else {
+    argv := [4] string.[smi, "--query-gpu=power.limit,power.default_limit,power.min_limit,power.max_limit", "--format=csv,noheader,nounits", gpu_arg];
+    r := proc_run(argv[..], 20000, out[..], err[..]);
+    if r.started != 0 || r.status != 0 {
+      print("no NVIDIA card to limit (nvidia-smi did not answer); leaving the GPU alone\n");
+      return 0;
+    }
+    telemetry = cast(string) out[0..<r.out_n];
+  }
+
+  w: [4] int;
+  if !gl_row(telemetry, w[..]) {
+    print("refusing: malformed GPU telemetry; leaving the GPU alone\n");
+    return 0;
+  }
+
+  mode := ifx serving then "serving" else "interactive";
+  limit := gl_limit(serving, w[1], w[2], w[3]);
+  if limit <= 0 {
+    print("refusing: computed GPU power limit is 0 W (mode %, default % W, range %..% W); leaving the card alone\n", mode, w[1], w[2], w[3]);
+    return 0;
+  }
+
+  if dry || limit == w[0] {
+    print("GPU power limit % W (mode %, now % W, default % W, range %..% W)%\n",
+      limit, mode, w[0], w[1], w[2], w[3], ifx dry then ", dry run" else ", already set");
+    return 0;
+  }
+
+  b: [24] u8;
+  pl_buf: [48] u8;
+  pl := gl_cat("-pl=", gl_text(limit, b[..]), pl_buf[..]);
+  set := [3] string.[smi, gpu_arg, pl];
+  s := proc_run(set[..], 20000, out[..], err[..]);
+  if s.started != 0 || s.status != 0 {
+    print("GPU power limit % W was refused (needs root or valid nvidia-smi)\n", limit);
+    return 1;
+  }
+  print("GPU power limit % W applied (mode %, default % W)\n", limit, mode, w[1]);
+  return 0;
+}
+
+#test "nvidia-smi csv row parser" {
+  w: [4] int;
+  #assert gl_row("320.00, 320.00, 150.00, 350.00\n", w[..]) && w[0] == 320 && w[1] == 320 && w[2] == 150 && w[3] == 350;
+  #assert gl_row("224.00, 320.00, 150.00, 350.00\r\n", w[..]) && w[0] == 224 && w[1] == 320 && w[2] == 150 && w[3] == 350;
+  #assert !gl_row("[N/A], 320.00, 150.00, 350.00", w[..]);
+  #assert !gl_row("320.00, 320.00", w[..]);
+  #assert !gl_row("320.00, 320.00, 150.00, 350.00, 99.00", w[..]);
+  #assert !gl_row("320., 320.00, 150.00, 350.00", w[..]);
+  #assert !gl_row("320.00x, 1, 2, 3", w[..]);
+  #assert !gl_row("", w[..]);
+}
+
+#test "serving boolean parser" {
+  #assert gl_parse_bool("1") == 1 && gl_parse_bool(" true \n") == 1 && gl_parse_bool("on") == 1;
+  #assert gl_parse_bool("0") == 0 && gl_parse_bool(" false\r\n") == 0 && gl_parse_bool("off") == 0;
+  #assert gl_parse_bool("maybe") == -1 && gl_parse_bool("") == -1;
+}
