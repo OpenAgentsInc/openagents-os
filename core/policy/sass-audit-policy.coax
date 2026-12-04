@@ -1,0 +1,577 @@
+// OpenAgents OS: SM86 / SM89 SASS static scheduling & safety audit policy (#authority).
+// Decodes 128-bit NVIDIA Ampere (SM86) and Ada Lovelace (SM89) SASS instruction
+// slots and enforces fail-closed static safety over an entire kernel byte stream:
+//   - Valid target architecture (SM86 = 0x86 or SM89 = 0x89 only)
+//   - Non-empty, 16-byte-aligned, bounded kernel stream (<= 4 MiB)
+//   - No reserved scoreboard index 6 in write (wr) or read (rd) barrier fields
+//   - No illegal stall/yield combinations (hardware no-yield bit with stall 0 or 12..15)
+//   - Direct BRA targets stay 16-byte aligned and inside kernel bounds
+//   - At least one EXIT terminator instruction in the kernel
+//   - Control-flow-aware fixed-point check refusing XU/SFU write-barrier reassignment
+//     on scoreboards 0..5 before a matching wait-mask bit clears it
+#authority;
+
+SASS_ARCH_SM86 :: cast(u32) 0x86;
+SASS_ARCH_SM89 :: cast(u32) 0x89;
+SASS_INSN_BYTES :: 16;
+SASS_MAX_KERNEL_BYTES :: 4194304;
+
+// SM86/SM89 12-bit instruction opcodes (lo & 0xFFF).
+SASS_OP_NOP  :: cast(u16) 0x918;
+SASS_OP_BRA  :: cast(u16) 0x947;
+SASS_OP_EXIT :: cast(u16) 0x94d;
+SASS_OP_MUFU :: cast(u16) 0x308;
+SASS_OP_POPC :: cast(u16) 0x309;
+SASS_OP_F2I  :: cast(u16) 0x305;
+SASS_OP_I2FP :: cast(u16) 0x245;
+SASS_OP_I2IP :: cast(u16) 0x239;
+SASS_OP_F2FP :: cast(u16) 0x23e;
+
+SASS_BARRIER_RESERVED :: cast(u8) 6;
+SASS_BARRIER_NONE     :: cast(u8) 7;
+SASS_PRED_TRUE        :: cast(u8) 7;
+SASS_PRED_FALSE       :: cast(u8) 15;
+SASS_STALL_NOYIELD_MAX :: cast(u8) 11;
+SASS_REACHED_BIT      :: cast(u8) 0x40;
+
+// 21-bit schedule control word decoded from hi bits [61:41] (instruction bits [125:105]).
+// Note on bit 45 (instruction bit 109): hardware encodes 1 = no-yield, 0 = yield request.
+// `no_yield` carries the raw hardware bit; `yield_hint` carries the logical 1 - no_yield.
+SassCtrl :: struct {
+  stall: u8;
+  no_yield: u8;
+  yield_hint: u8;
+  wr: u8;
+  rd: u8;
+  wait: u8;
+  reuse: u8;
+}
+
+SassSlot :: struct {
+  opcode: u16;
+  guard: u8;
+  ctrl: SassCtrl;
+}
+
+SassError :: enum u8 {
+  none = 0;
+  invalid_arch = 1;
+  empty_kernel = 2;
+  unaligned_size = 3;
+  kernel_too_large = 4;
+  scratch_too_small = 5;
+  reserved_barrier = 6;
+  illegal_stall_yield = 7;
+  branch_out_of_bounds = 8;
+  branch_misaligned = 9;
+  xu_barrier_reuse = 10;
+  missing_exit = 11;
+}
+
+// Fail-closed zero default: ok == false.
+SassAuditResult :: struct {
+  ok: bool;
+  err: SassError;
+  fail_offset: int;
+  insn_count: int;
+}
+
+sass_arch_valid :: (arch: u32) -> bool #effects(computes) {
+  return arch == SASS_ARCH_SM86 || arch == SASS_ARCH_SM89;
+}
+
+sass_decode_ctrl :: (hi: u64) -> SassCtrl #effects(traps) {
+  ny := cast(u8)((hi >> 45) & 1);
+  return SassCtrl.{
+    stall = cast(u8)((hi >> 41) & 0xF),
+    no_yield = ny,
+    yield_hint = cast(u8)(1 - ny),
+    wr = cast(u8)((hi >> 46) & 0x7),
+    rd = cast(u8)((hi >> 49) & 0x7),
+    wait = cast(u8)((hi >> 52) & 0x3F),
+    reuse = cast(u8)((hi >> 58) & 0xF),
+  };
+}
+
+sass_decode_slot :: (lo: u64, hi: u64) -> SassSlot #effects(traps) {
+  return SassSlot.{
+    opcode = cast(u16)(lo & 0xFFF),
+    guard = cast(u8)((lo >> 12) & 0xF),
+    ctrl = sass_decode_ctrl(hi),
+  };
+}
+
+// Validate target architecture, stream length/alignment/bounds, and scratch capacity.
+sass_preflight :: (arch: u32, code_bytes: int, scratch_len: int) -> SassError #effects(traps) {
+  if !sass_arch_valid(arch) {
+    return SassError.invalid_arch;
+  }
+  if code_bytes <= 0 {
+    return SassError.empty_kernel;
+  }
+  if code_bytes > SASS_MAX_KERNEL_BYTES {
+    return SassError.kernel_too_large;
+  }
+  if (code_bytes & 15) != 0 {
+    return SassError.unaligned_size;
+  }
+  n := code_bytes / SASS_INSN_BYTES;
+  if scratch_len < n {
+    return SassError.scratch_too_small;
+  }
+  return SassError.none;
+}
+
+sass_is_xu_or_sfu :: (opcode: u16) -> bool #effects(computes) {
+  return opcode == SASS_OP_MUFU
+      || opcode == SASS_OP_POPC
+      || opcode == SASS_OP_F2I
+      || opcode == SASS_OP_I2FP
+      || opcode == SASS_OP_I2IP
+      || opcode == SASS_OP_F2FP;
+}
+
+// Decode signed 50-bit relative byte displacement for direct BRA (bits 32..81).
+sass_bra_displacement :: (lo: u64, hi: u64) -> s64 #effects(traps) {
+  raw := (lo >> 32) | ((hi & 0x3FFFF) << 32);
+  sign_bit := cast(u64)1 << 49;
+  if (raw & sign_bit) != 0 {
+    return cast(s64)raw - (cast(s64)1 << 50);
+  }
+  return cast(s64)raw;
+}
+
+// Little-endian 64-bit load from a kernel byte stream at byte offset `off`.
+sass_le64 :: (buf: [] const u8, off: int) -> u64 #effects(reads, traps) {
+  v: u64 = 0;
+  for i: 0..<8 {
+    v = v | (cast(u64)buf[off + i] << cast(u64)(i * 8));
+  }
+  return v;
+}
+
+// Single-slot static checks independent of control-flow reachability.
+sass_check_slot_static :: (pc: int, code_len: int, lo: u64, hi: u64) -> SassError #effects(traps) {
+  slot := sass_decode_slot(lo, hi);
+  if slot.ctrl.wr == SASS_BARRIER_RESERVED || slot.ctrl.rd == SASS_BARRIER_RESERVED {
+    return SassError.reserved_barrier;
+  }
+  if slot.ctrl.no_yield != 0 && (slot.ctrl.stall == 0 || slot.ctrl.stall > SASS_STALL_NOYIELD_MAX) {
+    return SassError.illegal_stall_yield;
+  }
+  if slot.opcode == SASS_OP_BRA && slot.guard != SASS_PRED_FALSE {
+    tgt := cast(s64)pc + SASS_INSN_BYTES + sass_bra_displacement(lo, hi);
+    if tgt < 0 || tgt >= cast(s64)code_len {
+      return SassError.branch_out_of_bounds;
+    }
+    if (tgt & 15) != 0 {
+      return SassError.branch_misaligned;
+    }
+  }
+  return SassError.none;
+}
+
+// Full fail-closed audit of an SM86/SM89 kernel byte stream.
+// `scratch` must provide at least `code.count / 16` bytes for CFG dataflow.
+sass_audit_kernel :: (arch: u32, code: [] const u8, scratch: [] u8) -> SassAuditResult #effects(reads, writes, traps) {
+  pre := sass_preflight(arch, code.count, scratch.count);
+  if pre != SassError.none {
+    n_err := ifx pre == SassError.scratch_too_small then code.count / SASS_INSN_BYTES else 0;
+    return SassAuditResult.{ ok = false, err = pre, fail_offset = 0, insn_count = n_err };
+  }
+  n := code.count / SASS_INSN_BYTES;
+
+  // Pass 1: validate every instruction slot statically and require at least one EXIT.
+  has_exit := false;
+  for i: 0..<n {
+    pc := i * SASS_INSN_BYTES;
+    lo := sass_le64(code, pc);
+    hi := sass_le64(code, pc + 8);
+    st_err := sass_check_slot_static(pc, code.count, lo, hi);
+    if st_err != SassError.none {
+      return SassAuditResult.{ ok = false, err = st_err, fail_offset = pc, insn_count = n };
+    }
+    if cast(u16)(lo & 0xFFF) == SASS_OP_EXIT {
+      has_exit = true;
+    }
+  }
+  if !has_exit {
+    return SassAuditResult.{ ok = false, err = SassError.missing_exit, fail_offset = 0, insn_count = n };
+  }
+
+  // Pass 2: CFG-aware fixed-point check for XU/SFU write-barrier reassignment before wait.
+  scratch[0] = SASS_REACHED_BIT;
+  for i: 1..<n {
+    scratch[i] = 0;
+  }
+
+  changed := true;
+  while changed {
+    changed = false;
+    for i: 0..<n {
+      st := scratch[i];
+      if (st & SASS_REACHED_BIT) == 0 {
+        continue;
+      }
+      pc := i * SASS_INSN_BYTES;
+      lo := sass_le64(code, pc);
+      hi := sass_le64(code, pc + 8);
+      slot := sass_decode_slot(lo, hi);
+
+      wait_mask := slot.ctrl.wait;
+      live := (st & 0x3F) & cast(u8)(0x3F ^ wait_mask);
+
+      if slot.guard != SASS_PRED_FALSE && slot.ctrl.wr != SASS_BARRIER_NONE {
+        bmask := cast(u8)(cast(u32)1 << cast(u32)slot.ctrl.wr);
+        if (live & bmask) != 0 {
+          return SassAuditResult.{ ok = false, err = SassError.xu_barrier_reuse, fail_offset = pc, insn_count = n };
+        }
+        if sass_is_xu_or_sfu(slot.opcode) {
+          live = live | bmask;
+        }
+      }
+
+      out_st := SASS_REACHED_BIT | live;
+      if slot.opcode == SASS_OP_BRA && slot.guard != SASS_PRED_FALSE {
+        ti := i + 1 + cast(int)(sass_bra_displacement(lo, hi) / SASS_INSN_BYTES);
+        merged := scratch[ti] | out_st;
+        if merged != scratch[ti] {
+          scratch[ti] = merged;
+          changed = true;
+        }
+      }
+
+      // Forward fallthrough i -> i+1 is processed in the same sweep, so only
+      // branch updates above can require an additional fixed-point pass.
+      uncond_term := (slot.opcode == SASS_OP_BRA || slot.opcode == SASS_OP_EXIT) && slot.guard == SASS_PRED_TRUE;
+      if !uncond_term && i + 1 < n {
+        scratch[i + 1] = scratch[i + 1] | out_st;
+      }
+    }
+  }
+
+  return SassAuditResult.{ ok = true, err = SassError.none, fail_offset = 0, insn_count = n };
+}
+
+// ---- Test helpers (pure; exercised only by #test / #forall) ----
+
+t_ctrl_hi :: (stall: u64, no_yield: u64, wr: u64, rd: u64, wait: u64, reuse: u64) -> u64 #effects(traps) {
+  return (stall << 41) | (no_yield << 45) | (wr << 46) | (rd << 49) | (wait << 52) | (reuse << 58);
+}
+
+t_put_insn :: (buf: [] u8, slot_idx: int, lo: u64, hi: u64) #effects(writes, traps) {
+  off := slot_idx * 16;
+  for i: 0..<8 {
+    buf[off + i] = cast,trunc(u8)((lo >> cast(u64)(i * 8)) & 0xFF);
+    buf[off + 8 + i] = cast,trunc(u8)((hi >> cast(u64)(i * 8)) & 0xFF);
+  }
+}
+
+t_bra_words :: (disp: s64, guard: u64, ctrl_hi: u64) -> [2] u64 #effects(traps) {
+  u := cast,trunc(u64)disp;
+  lo := cast(u64)SASS_OP_BRA | (guard << 12) | ((u & 0xFFFFFFFF) << 32);
+  hi := ((u >> 32) & 0x3FFFF) | cast(u64)0x03800000 | ctrl_hi;
+  return [2] u64.[lo, hi];
+}
+
+#test "control word and slot decoding match golden NVIDIA SM86/SM89 hardware words" {
+  // Golden CUDA 13.2 words from real ptxas sm_86 output:
+  // 1) NOP: lo=0x0000000000007918, hi=0x000fc00000000000 -> stall=0, no_yield=0 (yield=1), wr=7, rd=7, wait=0, reuse=0
+  s_nop := sass_decode_slot(0x0000000000007918, 0x000fc00000000000);
+  #assert s_nop.opcode == SASS_OP_NOP && s_nop.guard == 7;
+  #assert s_nop.ctrl.stall == 0 && s_nop.ctrl.no_yield == 0 && s_nop.ctrl.yield_hint == 1;
+  #assert s_nop.ctrl.wr == 7 && s_nop.ctrl.rd == 7 && s_nop.ctrl.wait == 0 && s_nop.ctrl.reuse == 0;
+
+  // 2) ISETP with reuse=1, wait=0x01, stall=2, no_yield=1, wr=7, rd=7: hi=0x041fe40003f04070
+  s_re := sass_decode_slot(0x0000003f0300780c, 0x041fe40003f04070);
+  #assert s_re.opcode == 0x80c && s_re.guard == 7;
+  #assert s_re.ctrl.stall == 2 && s_re.ctrl.no_yield == 1 && s_re.ctrl.yield_hint == 0;
+  #assert s_re.ctrl.wr == 7 && s_re.ctrl.rd == 7 && s_re.ctrl.wait == 1 && s_re.ctrl.reuse == 1;
+
+  // 3) All fields set to distinct non-trivial bit patterns
+  hi_all := t_ctrl_hi(11, 1, 5, 3, 0x2A, 0xD);
+  c_all := sass_decode_ctrl(hi_all);
+  #assert c_all.stall == 11 && c_all.no_yield == 1 && c_all.yield_hint == 0;
+  #assert c_all.wr == 5 && c_all.rd == 3 && c_all.wait == 0x2A && c_all.reuse == 0xD;
+
+  // 4) Guard field edge bits (0..15) and opcode high/low bits
+  s_g := sass_decode_slot(0xFFFF_FFFF_FFFF_F94D, hi_all);
+  #assert s_g.opcode == SASS_OP_EXIT && s_g.guard == 15;
+}
+
+#test "architecture, size, alignment, and scratch checks fail closed" {
+  buf: [32] u8;
+  scratch: [4] u8;
+  exit_hi := t_ctrl_hi(5, 1, 7, 7, 0, 0);
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_EXIT | (7 << 12), exit_hi);
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(0, 0, 7, 7, 0, 0));
+
+  // Valid SM86 and SM89
+  r86 := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<16], scratch[0..<1]);
+  #assert r86.ok && r86.err == SassError.none && r86.insn_count == 1 && r86.fail_offset == 0;
+  r89 := sass_audit_kernel(SASS_ARCH_SM89, buf[0..<32], scratch[0..<2]);
+  #assert r89.ok && r89.err == SassError.none && r89.insn_count == 2;
+
+  // Invalid architectures
+  #assert !sass_arch_valid(0x80) && !sass_arch_valid(0x90) && !sass_arch_valid(0);
+  ra := sass_audit_kernel(0x80, buf[0..<16], scratch[..]);
+  #assert !ra.ok && ra.err == SassError.invalid_arch && ra.insn_count == 0 && ra.fail_offset == 0;
+
+  // Empty stream
+  re := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<0], scratch[..]);
+  #assert !re.ok && re.err == SassError.empty_kernel && re.fail_offset == 0;
+
+  // Unaligned sizes (1..15, 17, 31)
+  ru1 := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<1], scratch[..]);
+  #assert !ru1.ok && ru1.err == SassError.unaligned_size;
+  ru15 := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<15], scratch[..]);
+  #assert !ru15.ok && ru15.err == SassError.unaligned_size;
+  ru17 := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<17], scratch[..]);
+  #assert !ru17.ok && ru17.err == SassError.unaligned_size;
+
+  // Scratch too small
+  rs := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<32], scratch[0..<1]);
+  #assert !rs.ok && rs.err == SassError.scratch_too_small && rs.insn_count == 2 && rs.fail_offset == 0;
+
+  // Missing EXIT
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 7, 7, 0, 0));
+  rm := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<16], scratch[..]);
+  #assert !rm.ok && rm.err == SassError.missing_exit && rm.insn_count == 1 && rm.fail_offset == 0;
+
+  // Dirty caller scratch is cleared internally; fallthrough at final slot n-1 does not overrun scratch
+  for i: 0..<4 { scratch[i] = 0xFF; }
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_EXIT | (0 << 12), exit_hi); // conditional EXIT falls through
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 0, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<32], scratch[0..<2]).ok;
+}
+
+#test "reserved scoreboard 6 and illegal stall/yield combinations are refused" {
+  buf: [32] u8;
+  scratch: [2] u8;
+  exit_lo := cast(u64)SASS_OP_EXIT | (7 << 12);
+  t_put_insn(buf[..], 1, exit_lo, t_ctrl_hi(5, 1, 7, 7, 0, 0));
+
+  // wr == 6 refused at slot 0
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 6, 7, 0, 0));
+  r_wr6 := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r_wr6.ok && r_wr6.err == SassError.reserved_barrier && r_wr6.fail_offset == 0;
+
+  // rd == 6 refused at slot 1
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 5, 5, 0, 0));
+  t_put_insn(buf[..], 1, exit_lo, t_ctrl_hi(5, 1, 7, 6, 0, 0));
+  r_rd6 := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r_rd6.ok && r_rd6.err == SassError.reserved_barrier && r_rd6.fail_offset == 16;
+
+  // stall == 0 with no_yield == 1 -> illegal_stall_yield
+  t_put_insn(buf[..], 1, exit_lo, t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(0, 1, 7, 7, 0, 0));
+  r_sy0 := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r_sy0.ok && r_sy0.err == SassError.illegal_stall_yield && r_sy0.fail_offset == 0;
+
+  // stall == 12..15 with no_yield == 1 -> illegal_stall_yield
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(12, 1, 7, 7, 0, 0));
+  r_sy12 := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r_sy12.ok && r_sy12.err == SassError.illegal_stall_yield;
+
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(15, 1, 7, 7, 0, 0));
+  r_sy15 := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r_sy15.ok && r_sy15.err == SassError.illegal_stall_yield;
+
+  // stall == 11 with no_yield == 1 is legal; stall == 12..15 or 0 with no_yield == 0 (yield=1) is legal
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(11, 1, 7, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(12, 0, 7, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(0, 0, 7, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+}
+
+#test "direct BRA target bounds, negative displacement, and alignment are enforced" {
+  buf: [48] u8;
+  scratch: [3] u8;
+  ok_hi := t_ctrl_hi(5, 1, 7, 7, 0, 0);
+  exit_lo := cast(u64)SASS_OP_EXIT | (7 << 12);
+
+  // Slot 0: BRA +16 -> target = 0 + 16 + 16 = 32 (slot 2, valid!)
+  b_fwd := t_bra_words(16, 7, ok_hi);
+  t_put_insn(buf[..], 0, b_fwd[0], b_fwd[1]);
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_NOP | (7 << 12), ok_hi);
+  t_put_insn(buf[..], 2, exit_lo, ok_hi);
+  #assert sass_audit_kernel(SASS_ARCH_SM89, buf[..], scratch[..]).ok;
+
+  // Slot 2: self-loop BRA -16 -> target = 32 + 16 - 16 = 32 (valid, standard ptxas post-EXIT trap)
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), ok_hi);
+  t_put_insn(buf[..], 1, exit_lo, ok_hi);
+  b_self := t_bra_words(-16, 7, t_ctrl_hi(0, 0, 7, 7, 0, 0));
+  t_put_insn(buf[..], 2, b_self[0], b_self[1]);
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+
+  // Backward branch to slot 0 from slot 2: disp = -48 -> target = 32 + 16 - 48 = 0 (valid!)
+  b_zero := t_bra_words(-48, 0, ok_hi);
+  t_put_insn(buf[..], 2, b_zero[0], b_zero[1]);
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+
+  // Negative out-of-bounds: disp = -64 from slot 2 -> target = -16 -> branch_out_of_bounds
+  b_neg := t_bra_words(-64, 7, ok_hi);
+  t_put_insn(buf[..], 2, b_neg[0], b_neg[1]);
+  rn := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !rn.ok && rn.err == SassError.branch_out_of_bounds && rn.fail_offset == 32;
+
+  // Past end of kernel: disp = 0 from slot 2 -> target = 48 == code_len -> branch_out_of_bounds
+  b_past := t_bra_words(0, 7, ok_hi);
+  t_put_insn(buf[..], 2, b_past[0], b_past[1]);
+  rp := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !rp.ok && rp.err == SassError.branch_out_of_bounds && rp.fail_offset == 32;
+
+  // Misaligned target: disp = 4 from slot 0 -> target = 20 -> branch_misaligned
+  t_put_insn(buf[..], 2, exit_lo, ok_hi);
+  b_mis := t_bra_words(4, 7, ok_hi);
+  t_put_insn(buf[..], 0, b_mis[0], b_mis[1]);
+  rm := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !rm.ok && rm.err == SassError.branch_misaligned && rm.fail_offset == 0;
+
+  // Guard == 15 (@!PT never executes) skips branch target check
+  b_false := t_bra_words(-64, 15, ok_hi);
+  t_put_insn(buf[..], 0, b_false[0], b_false[1]);
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]).ok;
+}
+
+#test "CFG-aware XU/SFU write-barrier reuse catches adjacent, branched, and loop hazards" {
+  buf: [80] u8;
+  scratch: [5] u8;
+  exit_lo := cast(u64)SASS_OP_EXIT | (7 << 12);
+  ok_hi := t_ctrl_hi(4, 1, 7, 7, 0, 0);
+
+  // 1) Adjacent MUFU -> MUFU on same barrier wr=3 without wait -> xu_barrier_reuse at offset 16
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(4, 1, 3, 7, 0, 0));
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(4, 1, 3, 7, 0, 0));
+  t_put_insn(buf[..], 2, exit_lo, ok_hi);
+  r_adj := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]);
+  #assert !r_adj.ok && r_adj.err == SassError.xu_barrier_reuse && r_adj.fail_offset == 16;
+
+  // Waiting on bit 3 (wait = 1 << 3 = 8) on slot 1 clears it -> passes!
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(4, 1, 3, 7, 8, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).ok;
+
+  // Waiting on wrong barrier (wait = 4, bit 2) still fails!
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(4, 1, 3, 7, 4, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).err == SassError.xu_barrier_reuse;
+
+  // Different barrier wr=2 on slot 1 passes!
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_POPC | (7 << 12), t_ctrl_hi(4, 1, 2, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).ok;
+
+  // 2) Non-XU instruction (NOP) reusing active XU barrier wr=0 before wait -> refused!
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_POPC | (7 << 12), t_ctrl_hi(4, 1, 0, 7, 0, 0));
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(4, 1, 0, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).err == SassError.xu_barrier_reuse;
+
+  // Guard == 15 (@!PT) on slot 1 does not execute -> passes!
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_NOP | (15 << 12), t_ctrl_hi(4, 1, 0, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).ok;
+
+  // 3) Branch diamond: slot 0 @P0 BRA -> slot 3 (skipping wait at slot 2)
+  //    slot 0: F2I wr=1
+  //    slot 1: @P0 BRA +16 (to slot 3)
+  //    slot 2: NOP wait=0x2 (clears barrier 1 on fallthrough path)
+  //    slot 3: I2FP wr=1 (HAZARD on branch path from slot 1!)
+  //    slot 4: EXIT
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_F2I | (7 << 12), t_ctrl_hi(2, 1, 1, 7, 0, 0));
+  b_skip := t_bra_words(16, 0, t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  t_put_insn(buf[..], 1, b_skip[0], b_skip[1]);
+  t_put_insn(buf[..], 2, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 7, 7, 2, 0));
+  t_put_insn(buf[..], 3, cast(u64)SASS_OP_I2FP | (7 << 12), t_ctrl_hi(2, 1, 1, 7, 0, 0));
+  t_put_insn(buf[..], 4, exit_lo, ok_hi);
+  r_dia := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<80], scratch[0..<5]);
+  #assert !r_dia.ok && r_dia.err == SassError.xu_barrier_reuse && r_dia.fail_offset == 48;
+
+  // 4) Loop backedge:
+  //    slot 0: I2IP wr=4 (clean on first entry)
+  //    slot 1: @P0 BRA -32 (loops back to slot 0 WITHOUT waiting on barrier 4 -> HAZARD on iteration 2!)
+  //    slot 2: EXIT
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_I2IP | (7 << 12), t_ctrl_hi(2, 1, 4, 7, 0, 0));
+  b_loop := t_bra_words(-32, 0, t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  t_put_insn(buf[..], 1, b_loop[0], b_loop[1]);
+  t_put_insn(buf[..], 2, exit_lo, ok_hi);
+  r_loop := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]);
+  #assert !r_loop.ok && r_loop.err == SassError.xu_barrier_reuse && r_loop.fail_offset == 0;
+
+  // Adding wait=16 (bit 4) on the loop branch clears barrier 4 before looping back -> passes!
+  b_loop_ok := t_bra_words(-32, 0, t_ctrl_hi(5, 1, 7, 7, 16, 0));
+  t_put_insn(buf[..], 1, b_loop_ok[0], b_loop_ok[1]);
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]).ok;
+
+  // 5) Unconditional EXIT stops fallthrough so unreachable dead slots after EXIT do not trigger CFG hazard.
+  t_put_insn(buf[..], 0, cast(u64)SASS_OP_F2FP | (7 << 12), t_ctrl_hi(2, 1, 5, 7, 0, 0));
+  t_put_insn(buf[..], 1, exit_lo, ok_hi);
+  t_put_insn(buf[..], 2, cast(u64)SASS_OP_F2FP | (7 << 12), t_ctrl_hi(2, 1, 5, 7, 0, 0));
+  t_put_insn(buf[..], 3, cast(u64)SASS_OP_F2FP | (7 << 12), t_ctrl_hi(2, 1, 5, 7, 0, 0));
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<64], scratch[0..<4]).ok;
+
+  // Conditional @P0 EXIT DOES fall through to slot 2 -> catches hazard at slot 2!
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_EXIT | (0 << 12), ok_hi);
+  r_cexit := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<48], scratch[0..<3]);
+  #assert !r_cexit.ok && r_cexit.err == SassError.xu_barrier_reuse && r_cexit.fail_offset == 32;
+
+  // Unconditional BRA at slot 1 jumping over unreachable slots 2..3 to slot 4 (EXIT) -> passes!
+  b_over := t_bra_words(32, 7, ok_hi);
+  t_put_insn(buf[..], 1, b_over[0], b_over[1]);
+  t_put_insn(buf[..], 2, cast(u64)SASS_OP_F2FP | (7 << 12), t_ctrl_hi(2, 1, 5, 7, 0, 0));
+  t_put_insn(buf[..], 3, cast(u64)SASS_OP_F2FP | (7 << 12), t_ctrl_hi(2, 1, 5, 7, 0, 0));
+  t_put_insn(buf[..], 4, exit_lo, ok_hi);
+  #assert sass_audit_kernel(SASS_ARCH_SM86, buf[0..<80], scratch[0..<5]).ok;
+
+  // 6) Pure branch-only multi-pass CFG reachability (requires branch `changed = true` to reach slot 1 & 2)
+  //    slot 0: BRA +32 (to slot 3, unconditional — no fallthrough!)
+  //    slot 1: MUFU wr=2 (not visited in pass 1)
+  //    slot 2: MUFU wr=2 (HAZARD reached only on pass 2!)
+  //    slot 3: BRA -48 (to slot 1, unconditional — no fallthrough!)
+  //    slot 4: EXIT
+  b_to3 := t_bra_words(32, 7, ok_hi);
+  b_to1 := t_bra_words(-48, 7, ok_hi);
+  t_put_insn(buf[..], 0, b_to3[0], b_to3[1]);
+  t_put_insn(buf[..], 1, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(2, 1, 2, 7, 0, 0));
+  t_put_insn(buf[..], 2, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(2, 1, 2, 7, 0, 0));
+  t_put_insn(buf[..], 3, b_to1[0], b_to1[1]);
+  t_put_insn(buf[..], 4, exit_lo, ok_hi);
+  r_mp := sass_audit_kernel(SASS_ARCH_SM86, buf[0..<80], scratch[0..<5]);
+  #assert !r_mp.ok && r_mp.err == SassError.xu_barrier_reuse && r_mp.fail_offset == 32;
+}
+
+#forall "all six XU/SFU opcodes trigger reuse refusal across all six barriers" op_i: 0..<6, bar: 0..<6 {
+  ops := [6] u16.[SASS_OP_MUFU, SASS_OP_POPC, SASS_OP_F2I, SASS_OP_I2FP, SASS_OP_I2IP, SASS_OP_F2FP];
+  #assert sass_is_xu_or_sfu(ops[op_i]);
+  buf: [48] u8;
+  scratch: [3] u8;
+  t_put_insn(buf[..], 0, cast(u64)ops[op_i] | (7 << 12), t_ctrl_hi(2, 1, cast(u64)bar, 7, 0, 0));
+  t_put_insn(buf[..], 1, cast(u64)ops[op_i] | (7 << 12), t_ctrl_hi(2, 1, cast(u64)bar, 7, 0, 0));
+  t_put_insn(buf[..], 2, cast(u64)SASS_OP_EXIT | (7 << 12), t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  r := sass_audit_kernel(SASS_ARCH_SM86, buf[..], scratch[..]);
+  #assert !r.ok && r.err == SassError.xu_barrier_reuse && r.fail_offset == 16;
+}
+
+#test "non-XU opcodes, constants, and kernel_too_large boundary are pinned" {
+  #assert !sass_is_xu_or_sfu(SASS_OP_NOP) && !sass_is_xu_or_sfu(SASS_OP_BRA) && !sass_is_xu_or_sfu(SASS_OP_EXIT);
+  #assert !sass_is_xu_or_sfu(0x210) && !sass_is_xu_or_sfu(0x224);
+  z: SassAuditResult;
+  #assert !z.ok && z.err == SassError.none;
+  #assert SASS_ARCH_SM86 == 0x86 && SASS_ARCH_SM89 == 0x89;
+  #assert SASS_INSN_BYTES == 16 && SASS_MAX_KERNEL_BYTES == 4194304;
+  #assert SASS_BARRIER_RESERVED == 6 && SASS_BARRIER_NONE == 7;
+  #assert SASS_PRED_TRUE == 7 && SASS_PRED_FALSE == 15;
+  #assert SASS_STALL_NOYIELD_MAX == 11 && SASS_REACHED_BIT == 0x40;
+  // Preflight covers kernel_too_large (+1 and +16) and negative/zero size without forging giant buffers
+  #assert sass_preflight(SASS_ARCH_SM86, SASS_MAX_KERNEL_BYTES, 262144) == SassError.none;
+  #assert sass_preflight(SASS_ARCH_SM86, SASS_MAX_KERNEL_BYTES + 1, 300000) == SassError.kernel_too_large;
+  #assert sass_preflight(SASS_ARCH_SM86, SASS_MAX_KERNEL_BYTES + 16, 300000) == SassError.kernel_too_large;
+  #assert sass_preflight(SASS_ARCH_SM86, -16, 16) == SassError.empty_kernel;
+  #assert sass_preflight(SASS_ARCH_SM86, 0, 16) == SassError.empty_kernel;
+  // Also test sass_le64 byte order explicitly
+  le := [8] u8.[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+  #assert sass_le64(le[..], 0) == 0xEFCDAB8967452301;
+  // Also test large positive and negative 50-bit BRA displacement
+  w_pos := t_bra_words(0x123456780, 7, 0);
+  #assert sass_bra_displacement(w_pos[0], w_pos[1]) == 0x123456780;
+  w_neg := t_bra_words(-0x123456780, 7, 0);
+  #assert sass_bra_displacement(w_neg[0], w_neg[1]) == -0x123456780;
+}

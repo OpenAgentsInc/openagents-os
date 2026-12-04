@@ -1,0 +1,23 @@
+// OpenAgents OS — M2 Bare-Metal GPU 256-Thread Smoke Kernel (pure Coax CUDA).
+// Computes out[tid] = tid * 3 + base across a 256-thread workgroup.
+// Compiled offline via `./coax/bin/coax cuda bare/tools/smoke_kernel.coax --release`
+// into SM86/SM89 CUBINs and packed into `smoke-sm86.coaxgpu` / `smoke-sm89.coaxgpu`.
+
+SMOKE_THREADS :: 256;
+
+oa_smoke_256 :: (item: int, base: u32, out: [] u32) #export_c #effects(all) {
+  for thread: 0..<SMOKE_THREADS {
+    idx := item * SMOKE_THREADS + thread;
+    if idx < out.count {
+      out[idx] = cast(u32)thread * 3 + base;
+    }
+  }
+}
+
+#test "oa_smoke_256 computes tid * 3 + base across all 256 threads" {
+  buf: [256] u32;
+  oa_smoke_256(0, 42, buf[..]);
+  for i: 0..<256 {
+    #assert buf[i] == cast(u32)i * 3 + 42;
+  }
+}

@@ -1,0 +1,391 @@
+// OpenAgents OS: Versioned `.coaxgpu` v1 binary kernel pack format.
+// Pure Coax encoder, parser, SHA-256 verifier, and `#authority` SASS audit gate.
+//
+// Binary Layout (little-endian):
+//   Header (32 bytes, offset 0):
+//     [0..8]   magic         = "CXGPU1\0\0"
+//     [8..12]  version       = 1 (u32)
+//     [12..16] arch          = 0x86 (SM86) or 0x89 (SM89) (u32)
+//     [16..20] kernel_count  = N (u32, 1..=256)
+//     [20..24] entry_size    = 128 (u32)
+//     [24..32] total_bytes   = exact file byte length (u64)
+//   Directory (N * 128 bytes, offset 32):
+//     [0..64]  name[64]            (NUL-padded ASCII symbol name, name[63] == 0)
+//     [64..72] code_offset         (u64, 128-byte aligned file offset)
+//     [72..80] code_bytes          (u64, > 0, 16-byte aligned, <= SASS_MAX_KERNEL_BYTES)
+//     [80..84] num_regs            (u32)
+//     [84..88] shmem_bytes         (u32)
+//     [88..92] cbuf0_param_bytes   (u32)
+//     [92..96] reserved            (u32, 0)
+//     [96..128] sha256[32]         (SHA-256 of raw SASS bytes at code_offset..+code_bytes)
+//   Payload:
+//     128-byte-aligned raw SASS `.text` blobs (zero-padded between sections).
+#load "@coax/crypto/sha256.coax";
+#load "@os/policy/sass-audit-policy.coax";
+
+COAXGPU_VERSION      :: cast(u32) 1;
+COAXGPU_HEADER_BYTES :: 32;
+COAXGPU_ENTRY_BYTES  :: 128;
+COAXGPU_BLOB_ALIGN   :: 128;
+COAXGPU_NAME_MAX     :: 64;
+COAXGPU_MAX_KERNELS  :: 256;
+
+COAXGPU_ERR_HEADER   :: -1;
+COAXGPU_ERR_ENTRY    :: -2;
+COAXGPU_ERR_SHA256   :: -3;
+COAXGPU_ERR_SASS     :: -4;
+COAXGPU_ERR_OVERLAP  :: -5;
+
+CoaxGpuHeader :: struct {
+  version: u32;
+  arch: u32;
+  kernel_count: u32;
+  entry_size: u32;
+  total_bytes: u64;
+}
+
+CoaxGpuEntry :: struct {
+  name: [64] u8;
+  name_len: int;
+  code_offset: u64;
+  code_bytes: u64;
+  num_regs: u32;
+  shmem_bytes: u32;
+  cbuf0_param_bytes: u32;
+  sha256: [32] u8;
+}
+
+CoaxGpuKernelInput :: struct {
+  name: [64] u8;
+  name_len: int;
+  src_offset: int;
+  code_bytes: int;
+  num_regs: u32;
+  shmem_bytes: u32;
+  cbuf0_param_bytes: u32;
+}
+
+cxg_align_up :: (v: int, align: int) -> int #effects(traps) {
+  rem := v % align;
+  if rem == 0 { return v; }
+  return v + (align - rem);
+}
+
+cxg_put_u32 :: (out: [] u8, off: int, v: u32) #effects(writes, traps) {
+  out[off + 0] = cast,trunc(u8)(v & 0xFF);
+  out[off + 1] = cast,trunc(u8)((v >> 8) & 0xFF);
+  out[off + 2] = cast,trunc(u8)((v >> 16) & 0xFF);
+  out[off + 3] = cast,trunc(u8)((v >> 24) & 0xFF);
+}
+
+cxg_put_u64 :: (out: [] u8, off: int, v: u64) #effects(writes, traps) {
+  for i: 0..<8 {
+    out[off + i] = cast,trunc(u8)((v >> cast(u64)(i * 8)) & 0xFF);
+  }
+}
+
+cxg_get_u32 :: (buf: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  return cast(u32)buf[off + 0]
+       | (cast(u32)buf[off + 1] << 8)
+       | (cast(u32)buf[off + 2] << 16)
+       | (cast(u32)buf[off + 3] << 24);
+}
+
+cxg_get_u64 :: (buf: [] const u8, off: int) -> u64 #effects(reads, traps) {
+  v: u64 = 0;
+  for i: 0..<8 {
+    v = v | (cast(u64)buf[off + i] << cast(u64)(i * 8));
+  }
+  return v;
+}
+
+// Compute SHA-256 of an arbitrarily large read-only byte slice via @coax/crypto/sha256.coax.
+coaxgpu_sha256 :: (data: [] const u8, out32: [] u8) -> bool #effects(all) {
+  if out32.count < 32 { return false; }
+  state: [112] u8;
+  if sha256_init(state[..]) != SHA_OK { return false; }
+  chunk: [4096] u8;
+  at := 0;
+  while at < data.count {
+    take := ifx data.count - at < 4096 then data.count - at else 4096;
+    for i: 0..<take {
+      chunk[i] = data[at + i];
+    }
+    if sha256_update_checked(state[..], chunk[0..<take], false) != SHA_OK {
+      return false;
+    }
+    at += take;
+  }
+  return sha256_final_checked(state[..], out32[0..<32], false) == SHA_OK;
+}
+
+// Compute exact encoded `.coaxgpu` byte size for `inputs`, or -1 if invalid.
+coaxgpu_layout_size :: (inputs: [] const CoaxGpuKernelInput) -> int #effects(reads, traps) {
+  if inputs.count < 1 || inputs.count > COAXGPU_MAX_KERNELS { return -1; }
+  pos := COAXGPU_HEADER_BYTES + inputs.count * COAXGPU_ENTRY_BYTES;
+  for k: 0..<inputs.count {
+    inp := inputs[k];
+    if inp.name_len < 1 || inp.name_len >= COAXGPU_NAME_MAX { return -1; }
+    if inp.src_offset < 0 || inp.code_bytes <= 0 || (inp.code_bytes & 15) != 0 || inp.code_bytes > SASS_MAX_KERNEL_BYTES {
+      return -1;
+    }
+    pos = cxg_align_up(pos, COAXGPU_BLOB_ALIGN);
+    pos += inp.code_bytes;
+  }
+  return pos;
+}
+
+// Encode a `.coaxgpu` v1 bundle into `out`. Returns total written bytes, or -1 on error.
+coaxgpu_encode :: (
+  arch: u32,
+  src_blob: [] const u8,
+  inputs: [] const CoaxGpuKernelInput,
+  out: [] u8
+) -> int #effects(all) {
+  if !sass_arch_valid(arch) { return -1; }
+  total := coaxgpu_layout_size(inputs);
+  if total < 0 || out.count < total { return -1; }
+
+  // Zero-fill header, directory, and alignment padding cleanly.
+  for i: 0..<total { out[i] = 0; }
+
+  // Magic "CXGPU1\0\0"
+  out[0] = 'C'; out[1] = 'X'; out[2] = 'G'; out[3] = 'P';
+  out[4] = 'U'; out[5] = '1'; out[6] = 0;   out[7] = 0;
+  cxg_put_u32(out, 8, COAXGPU_VERSION);
+  cxg_put_u32(out, 12, arch);
+  cxg_put_u32(out, 16, cast(u32)inputs.count);
+  cxg_put_u32(out, 20, cast(u32)COAXGPU_ENTRY_BYTES);
+  cxg_put_u64(out, 24, cast(u64)total);
+
+  blob_pos := COAXGPU_HEADER_BYTES + inputs.count * COAXGPU_ENTRY_BYTES;
+  for k: 0..<inputs.count {
+    inp := inputs[k];
+    if inp.src_offset + inp.code_bytes > src_blob.count { return -1; }
+    blob_pos = cxg_align_up(blob_pos, COAXGPU_BLOB_ALIGN);
+
+    // Copy raw SASS bytes into payload.
+    for i: 0..<inp.code_bytes {
+      out[blob_pos + i] = src_blob[inp.src_offset + i];
+    }
+
+    // Hash raw SASS bytes.
+    digest: [32] u8;
+    if !coaxgpu_sha256(src_blob[inp.src_offset..<inp.src_offset + inp.code_bytes], digest[..]) {
+      return -1;
+    }
+
+    // Write 128-byte directory entry.
+    eoff := COAXGPU_HEADER_BYTES + k * COAXGPU_ENTRY_BYTES;
+    for i: 0..<inp.name_len {
+      if inp.name[i] == 0 { return -1; }
+      out[eoff + i] = inp.name[i];
+    }
+    cxg_put_u64(out, eoff + 64, cast(u64)blob_pos);
+    cxg_put_u64(out, eoff + 72, cast(u64)inp.code_bytes);
+    cxg_put_u32(out, eoff + 80, inp.num_regs);
+    cxg_put_u32(out, eoff + 84, inp.shmem_bytes);
+    cxg_put_u32(out, eoff + 88, inp.cbuf0_param_bytes);
+    cxg_put_u32(out, eoff + 92, 0);
+    for i: 0..<32 {
+      out[eoff + 96 + i] = digest[i];
+    }
+
+    blob_pos += inp.code_bytes;
+  }
+
+  return total;
+}
+
+// Parse and validate `.coaxgpu` v1 file header.
+coaxgpu_parse_header :: (bundle: [] const u8, out_hdr: [] CoaxGpuHeader) -> bool #effects(reads, writes, traps) {
+  if out_hdr.count < 1 || bundle.count < COAXGPU_HEADER_BYTES { return false; }
+  if bundle[0] != 'C' || bundle[1] != 'X' || bundle[2] != 'G' || bundle[3] != 'P'
+  || bundle[4] != 'U' || bundle[5] != '1' || bundle[6] != 0   || bundle[7] != 0 {
+    return false;
+  }
+  ver := cxg_get_u32(bundle, 8);
+  arch := cxg_get_u32(bundle, 12);
+  kcount := cxg_get_u32(bundle, 16);
+  esize := cxg_get_u32(bundle, 20);
+  total := cxg_get_u64(bundle, 24);
+
+  if ver != COAXGPU_VERSION || !sass_arch_valid(arch) { return false; }
+  if kcount < 1 || kcount > COAXGPU_MAX_KERNELS { return false; }
+  if esize != cast(u32)COAXGPU_ENTRY_BYTES { return false; }
+  if total != cast(u64)bundle.count { return false; }
+  dir_end := cast(u64)COAXGPU_HEADER_BYTES + cast(u64)kcount * cast(u64)COAXGPU_ENTRY_BYTES;
+  if dir_end > total { return false; }
+
+  out_hdr[0] = CoaxGpuHeader.{
+    version = ver,
+    arch = arch,
+    kernel_count = kcount,
+    entry_size = esize,
+    total_bytes = total,
+  };
+  return true;
+}
+
+// Parse and structurally validate directory entry `index`.
+coaxgpu_parse_entry :: (
+  bundle: [] const u8,
+  hdr: CoaxGpuHeader,
+  index: int,
+  out_ent: [] CoaxGpuEntry
+) -> bool #effects(reads, writes, traps) {
+  if out_ent.count < 1 || index < 0 || cast(u32)index >= hdr.kernel_count { return false; }
+  eoff := COAXGPU_HEADER_BYTES + index * COAXGPU_ENTRY_BYTES;
+  if eoff + COAXGPU_ENTRY_BYTES > bundle.count { return false; }
+
+  ent: CoaxGpuEntry;
+  nlen := 0;
+  saw_nul := false;
+  for i: 0..<COAXGPU_NAME_MAX {
+    b := bundle[eoff + i];
+    ent.name[i] = b;
+    if !saw_nul {
+      if b == 0 {
+        saw_nul = true;
+      } else {
+        nlen += 1;
+      }
+    } else if b != 0 {
+      return false;
+    }
+  }
+  if !saw_nul || nlen < 1 { return false; }
+  ent.name_len = nlen;
+
+  coff := cxg_get_u64(bundle, eoff + 64);
+  cbytes := cxg_get_u64(bundle, eoff + 72);
+  ent.num_regs = cxg_get_u32(bundle, eoff + 80);
+  ent.shmem_bytes = cxg_get_u32(bundle, eoff + 84);
+  ent.cbuf0_param_bytes = cxg_get_u32(bundle, eoff + 88);
+  reserved := cxg_get_u32(bundle, eoff + 92);
+  if reserved != 0 { return false; }
+
+  dir_end := cast(u64)COAXGPU_HEADER_BYTES + cast(u64)hdr.kernel_count * cast(u64)COAXGPU_ENTRY_BYTES;
+  if coff < dir_end || (coff & 127) != 0 { return false; }
+  if cbytes == 0 || (cbytes & 15) != 0 || cbytes > cast(u64)SASS_MAX_KERNEL_BYTES { return false; }
+  if coff > hdr.total_bytes || cbytes > hdr.total_bytes - coff { return false; }
+
+  ent.code_offset = coff;
+  ent.code_bytes = cbytes;
+  for i: 0..<32 {
+    ent.sha256[i] = bundle[eoff + 96 + i];
+  }
+  out_ent[0] = ent;
+  return true;
+}
+
+// Verify an entire `.coaxgpu` v1 bundle end-to-end:
+//   - Header & directory structure
+//   - Non-overlapping 128B-aligned blobs
+//   - SHA-256 digest of every kernel's SASS bytes
+//   - `#authority` SM86/SM89 SASS safety audit of every kernel
+// Returns `kernel_count` (> 0) on success, or a negative `COAXGPU_ERR_*` code.
+coaxgpu_verify_bundle :: (bundle: [] const u8, scratch: [] u8) -> int #effects(all) {
+  hdr: [1] CoaxGpuHeader;
+  if !coaxgpu_parse_header(bundle, hdr[..]) { return COAXGPU_ERR_HEADER; }
+  n := cast(int)hdr[0].kernel_count;
+  prev_end: u64 = 0;
+  for i: 0..<n {
+    ent: [1] CoaxGpuEntry;
+    if !coaxgpu_parse_entry(bundle, hdr[0], i, ent[..]) { return COAXGPU_ERR_ENTRY; }
+    if i > 0 && ent[0].code_offset < prev_end { return COAXGPU_ERR_OVERLAP; }
+    prev_end = ent[0].code_offset + ent[0].code_bytes;
+
+    off := cast(int)ent[0].code_offset;
+    nbytes := cast(int)ent[0].code_bytes;
+    code := bundle[off..<off + nbytes];
+
+    digest: [32] u8;
+    if !coaxgpu_sha256(code, digest[..]) { return COAXGPU_ERR_SHA256; }
+    for b: 0..<32 {
+      if digest[b] != ent[0].sha256[b] { return COAXGPU_ERR_SHA256; }
+    }
+
+    res := sass_audit_kernel(hdr[0].arch, code, scratch);
+    if !res.ok { return COAXGPU_ERR_SASS; }
+  }
+  return n;
+}
+
+// ---- Roundtrip & negative tests ----
+
+#test "coaxgpu v1 encode, parse, SHA-256, and SASS audit roundtrip cleanly" {
+  // Build two small valid SM86 kernels in a contiguous source buffer
+  src: [64] u8;
+  t_put_insn(src[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 7, 7, 0, 0));
+  t_put_insn(src[..], 1, cast(u64)SASS_OP_EXIT | (7 << 12), t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  t_put_insn(src[..], 2, cast(u64)SASS_OP_MUFU | (7 << 12), t_ctrl_hi(2, 1, 0, 7, 0, 0));
+  t_put_insn(src[..], 3, cast(u64)SASS_OP_EXIT | (7 << 12), t_ctrl_hi(5, 1, 7, 7, 1, 0));
+
+  inputs: [2] CoaxGpuKernelInput;
+  k0_name := "smoke_kernel";
+  for i: 0..<k0_name.count { inputs[0].name[i] = k0_name[i]; }
+  inputs[0].name_len = k0_name.count;
+  inputs[0].src_offset = 0;
+  inputs[0].code_bytes = 32;
+  inputs[0].num_regs = 12;
+  inputs[0].shmem_bytes = 256;
+  inputs[0].cbuf0_param_bytes = 16;
+
+  k1_name := "q4_copy_f32";
+  for i: 0..<k1_name.count { inputs[1].name[i] = k1_name[i]; }
+  inputs[1].name_len = k1_name.count;
+  inputs[1].src_offset = 32;
+  inputs[1].code_bytes = 32;
+  inputs[1].num_regs = 24;
+  inputs[1].shmem_bytes = 0;
+  inputs[1].cbuf0_param_bytes = 48;
+
+  need := coaxgpu_layout_size(inputs[..]);
+  // header(32) + 2*entry(256) = 288 -> align_up(288,128)=384 + 32 = 416 -> align_up(416,128)=512 + 32 = 544
+  #assert need == 544;
+
+  out: [640] u8;
+  written := coaxgpu_encode(SASS_ARCH_SM86, src[..], inputs[..], out[..]);
+  #assert written == 544;
+
+  hdr: [1] CoaxGpuHeader;
+  #assert coaxgpu_parse_header(out[0..<written], hdr[..]);
+  #assert hdr[0].version == 1 && hdr[0].arch == SASS_ARCH_SM86 && hdr[0].kernel_count == 2;
+  #assert hdr[0].entry_size == 128 && hdr[0].total_bytes == 544;
+
+  e0: [1] CoaxGpuEntry;
+  e1: [1] CoaxGpuEntry;
+  #assert coaxgpu_parse_entry(out[0..<written], hdr[0], 0, e0[..]);
+  #assert coaxgpu_parse_entry(out[0..<written], hdr[0], 1, e1[..]);
+  #assert e0[0].code_offset == 384 && e0[0].code_bytes == 32 && e0[0].num_regs == 12 && e0[0].shmem_bytes == 256 && e0[0].cbuf0_param_bytes == 16;
+  #assert e1[0].code_offset == 512 && e1[0].code_bytes == 32 && e1[0].num_regs == 24 && e1[0].shmem_bytes == 0 && e1[0].cbuf0_param_bytes == 48;
+  #assert cast(string) e0[0].name[0..<e0[0].name_len] == "smoke_kernel";
+  #assert cast(string) e1[0].name[0..<e1[0].name_len] == "q4_copy_f32";
+
+  scratch: [8] u8;
+  #assert coaxgpu_verify_bundle(out[0..<written], scratch[..]) == 2;
+
+  // Flip 1 bit in payload -> SHA-256 verification MUST fail!
+  out[384] ^= 0x01;
+  #assert coaxgpu_verify_bundle(out[0..<written], scratch[..]) == COAXGPU_ERR_SHA256;
+  out[384] ^= 0x01;
+
+  // Truncate 1 byte -> header check MUST fail!
+  #assert coaxgpu_verify_bundle(out[0..<written - 1], scratch[..]) == COAXGPU_ERR_HEADER;
+
+  // Bad magic -> header check MUST fail!
+  out[0] = 'X';
+  #assert coaxgpu_verify_bundle(out[0..<written], scratch[..]) == COAXGPU_ERR_HEADER;
+  out[0] = 'C';
+
+  // Encode a bundle containing a hazardous kernel (reserved barrier 6) -> verify MUST refuse with COAXGPU_ERR_SASS!
+  bad_src: [32] u8;
+  t_put_insn(bad_src[..], 0, cast(u64)SASS_OP_NOP | (7 << 12), t_ctrl_hi(1, 1, 6, 7, 0, 0));
+  t_put_insn(bad_src[..], 1, cast(u64)SASS_OP_EXIT | (7 << 12), t_ctrl_hi(5, 1, 7, 7, 0, 0));
+  bad_in: [1] CoaxGpuKernelInput;
+  bad_in[0] = inputs[0];
+  bw := coaxgpu_encode(SASS_ARCH_SM89, bad_src[..], bad_in[..], out[..]);
+  #assert bw > 0;
+  #assert coaxgpu_verify_bundle(out[0..<bw], scratch[..]) == COAXGPU_ERR_SASS;
+}
