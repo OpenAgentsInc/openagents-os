@@ -7,7 +7,14 @@ One freestanding Coax OS core (`#authority` policies with zero surviving mutants
 1. **Profile A (`openagents-os-bare`) — Zero-Linux UEFI Bare-Metal GPU Appliance:** Boots straight from UEFI (`BOOTX64.EFI`) into Ring-0 Coax + bare-metal NVIDIA Ampere/Ada (`GA10x`/`AD10x`) GSP-RM driver + pure-Coax Psionic Qwen4 + cooperatively ticked live `#script` apps + Ring-0 LAN OpenAI/Nostr server.
 2. **Profile B (`openagents-os-linux`) — Immutable Multi-Domain Workstation & Build Host:** Declarative Coax `host.coax` compiled to JSON for a thin, frozen NixOS A/B `image.repart` appliance (users never touch Nix), pairing a small trusted host (Coax Wayland/Vulkan compositor, TPM2-sealed `oa-signer`, Coax `sched_ext` & BPF-LSM) with one ephemeral KVM microVM per untrusted agent or Pylon compute job.
 
-Full architecture, lineage, compiler prerequisites, and milestone gates: [docs/SPEC.md](docs/SPEC.md).
+## Documentation
+
+- [docs/SPEC.md](docs/SPEC.md) — Canonical architecture & implementation specification
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Dependency-ordered execution roadmap (M0–M7) and GitHub issue map
+- [docs/DUAL-BOOT-AND-MIGRATION.md](docs/DUAL-BOOT-AND-MIGRATION.md) — Zero-repartition dual-boot playbook (NixOS `specialisation`, ESP `bootctl set-oneshot`, remote VFIO GPU dev, cutover gates)
+- [docs/BARE-METAL-GPU.md](docs/BARE-METAL-GPU.md) — Profile A zero-Linux UEFI boot, NVIDIA `GA10x`/`AD10x` GSP-RM bring-up, `.coaxgpu` SASS packing & VRAM tiering
+- [docs/ISOLATION-AND-SIGNER.md](docs/ISOLATION-AND-SIGNER.md) — Profile B trust domains, TPM2 `oa-signer`, KVM microVM workrooms, Flue durable settlement, and `coax c --bpf`
+- [INVARIANTS.md](INVARIANTS.md) — Sixteen non-negotiable engineering invariants
 
 ## Quick Start
 
