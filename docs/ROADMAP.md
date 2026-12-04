@@ -82,9 +82,9 @@ flowchart TD
 
 ---
 
-## Recommended Starting Move
+## Recommended Starting Move & Current Status
 
-Kick off **#1 (M0 `--freestanding` + OVMF)** and **#2 + #4 (M1 `host.coax` dual-boot specialisation + `oa-signer`)** concurrently:
+All 13 epic issues and upstream `OpenAgentsInc/coax` compiler extensions (`--freestanding`, `--no-float`, scoped `#lease`, `coax c --bpf`) are implemented and verified on `main` (**19 `#authority` units, `4,068` mutants, `0` survived**):
 
-- **#1** unlocks the entire bare-metal GPU track (`#5` → `#7` → `#8`) while keeping zero risk to any workstation (tested first in QEMU/OVMF, then via VFIO over SSH).
-- **#2 + #4** deliver immediate security and dual-boot value on existing NixOS workstations without touching default boot entries.
+- **Closed end-to-end (9/13):** `#1`, `#2`, `#3`, `#4`, `#6`, `#9`, `#11`, `#12`, `#13`.
+- **Software, mutation, oracle, and QEMU/OVMF gates complete — awaiting physical hardware sign-off (4/13):** `#5`, `#7`, `#8`, `#10` (see [`NEEDS_OWNER.md`](../NEEDS_OWNER.md) for the exact physical RTX 4080/3090 silicon and dual-HDMI VT-switch sign-off checklist).
