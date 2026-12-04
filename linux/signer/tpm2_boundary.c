@@ -535,6 +535,11 @@ static int run_tpm2_cmd(char *const argv[], const char *tcti,
   return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
+static void tpm2_flush_transient(const char *tcti_str) {
+  char *cmd_flush[] = { "tpm2_flushcontext", "-t", NULL };
+  (void)run_tpm2_cmd(cmd_flush, tcti_str, NULL, 0, NULL, 0, NULL);
+}
+
 int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret) {
   char dir[4096], tcti_buf[512];
   if (copy_cpath(state_dir, dir, sizeof dir) != 0) return -1;
@@ -551,15 +556,18 @@ int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret
   if (snprintf(pub, sizeof pub, "%s/seal.pub", dir) >= (int)sizeof pub) return -1;
   if (snprintf(priv, sizeof priv, "%s/seal.priv", dir) >= (int)sizeof priv) return -1;
 
+  tpm2_flush_transient(tcti_str);
   char *cmd1[] = { "tpm2_createprimary", "-Q", "-C", "o", "-g", "sha256", "-G", "ecc", "-c", primary, NULL };
   if (run_tpm2_cmd(cmd1, tcti_str, NULL, 0, NULL, 0, NULL) != 0) {
     unlink(primary);
+    tpm2_flush_transient(tcti_str);
     return -1;
   }
 
   char *cmd2[] = { "tpm2_create", "-Q", "-C", primary, "-i", "-", "-u", pub, "-r", priv, NULL };
   int rc = run_tpm2_cmd(cmd2, tcti_str, secret.data, (size_t)secret.count, NULL, 0, NULL);
   unlink(primary);
+  tpm2_flush_transient(tcti_str);
   if (rc != 0) {
     unlink(pub);
     unlink(priv);
@@ -595,22 +603,27 @@ int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_
   if (pfd < 0) return perr;
   close(pfd);
 
+  tpm2_flush_transient(tcti_str);
   char *cmd1[] = { "tpm2_createprimary", "-Q", "-C", "o", "-g", "sha256", "-G", "ecc", "-c", primary, NULL };
   if (run_tpm2_cmd(cmd1, tcti_str, NULL, 0, NULL, 0, NULL) != 0) {
     unlink(primary);
+    tpm2_flush_transient(tcti_str);
     return -1;
   }
   char *cmd2[] = { "tpm2_load", "-Q", "-C", primary, "-u", pub, "-r", priv, "-c", load_ctx, NULL };
   if (run_tpm2_cmd(cmd2, tcti_str, NULL, 0, NULL, 0, NULL) != 0) {
     unlink(primary);
     unlink(load_ctx);
+    tpm2_flush_transient(tcti_str);
     return -1;
   }
+  tpm2_flush_transient(tcti_str);
   size_t got = 0;
   char *cmd3[] = { "tpm2_unseal", "-Q", "-c", load_ctx, NULL };
   int rc = run_tpm2_cmd(cmd3, tcti_str, NULL, 0, out_secret.data, (size_t)out_secret.count, &got);
   unlink(primary);
   unlink(load_ctx);
+  tpm2_flush_transient(tcti_str);
   if (rc != 0) {
     wipe_bytes(out_secret.data, (size_t)out_secret.count);
     return -1;
