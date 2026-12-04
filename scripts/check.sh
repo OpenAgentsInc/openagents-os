@@ -12,13 +12,22 @@ fi
 
 cd "$repo"
 
-for policy in core/policy/*.coax; do
+shopt -s nullglob
+
+for policy in core/policy/*.coax core/agent/*.coax; do
   echo "==> check: $policy"
   "$coax" check "$policy"
   echo "==> test: $policy"
   "$coax" test "$policy"
   echo "==> mutate: $policy"
   "$coax" mutate "$policy"
+done
+
+for unit in core/host/*.coax core/hal/*.coax; do
+  echo "==> check: $unit"
+  "$coax" check "$unit"
+  echo "==> test: $unit"
+  "$coax" test "$unit"
 done
 
 echo "ALL CHECKS & MUTATION GATES PASSED"
