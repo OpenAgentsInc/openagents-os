@@ -1,0 +1,222 @@
+// OpenAgents OS — M0 Bare-Metal UEFI Entry (Freestanding Coax)
+// Compiled with: ./coax/bin/coax c bare/boot/main.coax --freestanding --no-float
+// All hardware side effects live behind #foreign boundary shims in efi_entry.c.
+
+com1_putc :: (ch: u8) #foreign #effects(foreign);
+gop_put_pixel :: (x: u32, y: u32, rgb: u32) #foreign #effects(foreign);
+gop_get_pixel :: (x: u32, y: u32) -> u32 #foreign #effects(foreign);
+
+hex_nibble :: (n: u64) -> u8 #effects(traps) {
+  d := n & 0xF;
+  if d < 10 {
+    return cast(u8)(48 + d);
+  }
+  return cast(u8)(97 + (d - 10));
+}
+
+format_hex64 :: (v: u64, out: [] u8) -> int #effects(writes, traps) {
+  #assert out.count >= 18;
+  out[0] = '0';
+  out[1] = 'x';
+  for i: 0..<16 {
+    shift := cast(u64)((15 - i) * 4);
+    out[2 + i] = hex_nibble((v >> shift) & 0xF);
+  }
+  return 18;
+}
+
+format_dec64 :: (v: u64, out: [] u8) -> int #effects(writes, traps) {
+  #assert out.count >= 20;
+  if v == 0 {
+    out[0] = '0';
+    return 1;
+  }
+  tmp: [20] u8;
+  n := 0;
+  cur := v;
+  while cur > 0 {
+    digit := cur % 10;
+    tmp[n] = cast(u8)(48 + digit);
+    n += 1;
+    cur = cur / 10;
+  }
+  for i: 0..<n {
+    out[i] = tmp[n - 1 - i];
+  }
+  return n;
+}
+
+com1_puts :: (s: string) #effects(foreign, reads, traps) {
+  for i: 0..<s.count {
+    com1_putc(s[i]);
+  }
+}
+
+com1_put_bytes :: (buf: [] const u8, count: int) #effects(foreign, reads, traps) {
+  for i: 0..<count {
+    com1_putc(buf[i]);
+  }
+}
+
+com1_hex :: (v: u64) #effects(foreign, reads, writes, traps) {
+  buf: [18] u8;
+  n := format_hex64(v, buf[..]);
+  com1_put_bytes(buf[..], n);
+}
+
+com1_dec :: (v: u64) #effects(foreign, reads, writes, traps) {
+  buf: [20] u8;
+  n := format_dec64(v, buf[..]);
+  com1_put_bytes(buf[..], n);
+}
+
+test_pixel_color :: (x: u32, y: u32, rx: u32, ry: u32, rw: u32, rh: u32) -> u32 #effects(traps) {
+  if x == rx || y == ry || x == rx + rw - 1 || y == ry + rh - 1 {
+    return 0x00FFFFFF;
+  }
+  r := ((x - rx) * 4) & 0xFF;
+  g := ((y - ry) * 4) & 0xFF;
+  b := cast(u32)0x88;
+  return (r << 16) | (g << 8) | b;
+}
+
+bare_test_trap :: (idx: int) -> u8 #effects(traps) {
+  guard: [4] u8 = [4] u8.[0x4F, 0x41, 0x4F, 0x53];
+  return guard[idx];
+}
+
+oa_bare_main :: (
+  gop_w: u32,
+  gop_h: u32,
+  gop_stride: u32,
+  gop_fmt: u32,
+  gop_base: u64,
+  acpi_ok: u32,
+  mcfg_ok: u32,
+  pcie_funcs: u32,
+  cr3: u64,
+  ia32_pat: u64,
+  test_trap: u32
+) -> u32 #export_c #effects(all) {
+  com1_puts("OPENAGENTS_OS_M0_BOOT\r\n");
+
+  com1_puts("GOP: ");
+  com1_dec(cast(u64)gop_w);
+  com1_puts("x");
+  com1_dec(cast(u64)gop_h);
+  com1_puts(" stride=");
+  com1_dec(cast(u64)gop_stride);
+  com1_puts(" fmt=");
+  com1_dec(cast(u64)gop_fmt);
+  com1_puts(" base=");
+  com1_hex(gop_base);
+  com1_puts("\r\n");
+
+  com1_puts("ACPI: rsdp_xsdt=");
+  if acpi_ok != 0 {
+    com1_puts("PASS");
+  } else {
+    com1_puts("NONE");
+  }
+  com1_puts(" mcfg=");
+  if mcfg_ok != 0 {
+    com1_puts("PASS");
+  } else {
+    com1_puts("NONE");
+  }
+  com1_puts(" pcie_funcs=");
+  com1_dec(cast(u64)pcie_funcs);
+  com1_puts("\r\n");
+
+  com1_puts("CPU: cr3=");
+  com1_hex(cr3);
+  com1_puts(" ia32_pat=");
+  com1_hex(ia32_pat);
+  com1_puts("\r\n");
+
+  if gop_base != 0 && gop_w >= 32 && gop_h >= 32 && gop_fmt != 3 {
+    rx: u32 = 16;
+    ry: u32 = 16;
+    rw: u32 = 64;
+    rh: u32 = 64;
+    if rx + rw > gop_w {
+      rw = gop_w - rx;
+    }
+    if ry + rh > gop_h {
+      rh = gop_h - ry;
+    }
+    for dy: 0..<cast(int)rh {
+      y := ry + cast(u32)dy;
+      for dx: 0..<cast(int)rw {
+        x := rx + cast(u32)dx;
+        gop_put_pixel(x, y, test_pixel_color(x, y, rx, ry, rw, rh));
+      }
+    }
+    matched: u32 = 0;
+    mismatched: u32 = 0;
+    for dy: 0..<cast(int)rh {
+      y := ry + cast(u32)dy;
+      for dx: 0..<cast(int)rw {
+        x := rx + cast(u32)dx;
+        want := test_pixel_color(x, y, rx, ry, rw, rh) & 0x00FFFFFF;
+        got := gop_get_pixel(x, y) & 0x00FFFFFF;
+        if got == want {
+          matched += 1;
+        } else {
+          mismatched += 1;
+        }
+      }
+    }
+    if matched > 0 && mismatched == 0 {
+      com1_puts("GOP_READBACK: PASS pixels=");
+      com1_dec(cast(u64)matched);
+      com1_puts("\r\n");
+    } else {
+      com1_puts("GOP_READBACK: FAIL matched=");
+      com1_dec(cast(u64)matched);
+      com1_puts(" mismatched=");
+      com1_dec(cast(u64)mismatched);
+      com1_puts("\r\n");
+    }
+  } else {
+    com1_puts("GOP_READBACK: SKIP\r\n");
+  }
+
+  if test_trap != 0 {
+    com1_puts("TRAP_SELFTEST: TRIGGER\r\n");
+    b := bare_test_trap(8);
+    return cast(u32)b;
+  }
+
+  com1_puts("OPENAGENTS_OS_M0_DONE\r\n");
+  return 0;
+}
+
+#test "format_hex64 formats 64-bit values cleanly" {
+  buf: [18] u8;
+  n := format_hex64(0x0007040600070406, buf[..]);
+  #assert n == 18;
+  #assert buf[0] == '0' && buf[1] == 'x';
+  #assert buf[2] == '0' && buf[5] == '7' && buf[17] == '6';
+  _ = format_hex64(0xDEADBEEFCAFEBABE, buf[..]);
+  #assert buf[2] == 'd' && buf[3] == 'e' && buf[16] == 'b' && buf[17] == 'e';
+}
+
+#test "format_dec64 formats zero and multi-digit values" {
+  buf: [20] u8;
+  n0 := format_dec64(0, buf[..]);
+  #assert n0 == 1 && buf[0] == '0';
+  n1 := format_dec64(1280, buf[..]);
+  #assert n1 == 4 && buf[0] == '1' && buf[1] == '2' && buf[2] == '8' && buf[3] == '0';
+}
+
+#test "test_pixel_color draws white border and gradient interior" {
+  #assert test_pixel_color(16, 16, 16, 16, 64, 64) == 0x00FFFFFF;
+  #assert test_pixel_color(79, 79, 16, 16, 64, 64) == 0x00FFFFFF;
+  #assert test_pixel_color(17, 17, 16, 16, 64, 64) == 0x00040488;
+}
+
+#test "bare_test_trap reads in-bounds guard bytes" {
+  #assert bare_test_trap(0) == 0x4F;
+  #assert bare_test_trap(3) == 0x53;
+}
