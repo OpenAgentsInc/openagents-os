@@ -1,0 +1,11 @@
+.DS_Store
+*.pyc
+__pycache__/
+build/
+out/
+*.iso
+*.img
+*.efi
+*.gguf
+*.coaxgpu
+*.cubin

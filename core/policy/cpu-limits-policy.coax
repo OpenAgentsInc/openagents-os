@@ -1,0 +1,45 @@
+// OpenAgents OS: CPU power & boost ceiling policy (#authority).
+// Limits Intel RAPL package zones (never subzones like intel-rapl:0:1 or mmio)
+// to 125 W on both short- and long-term constraints and caps intel_pstate boost
+// at 88%, preventing thermal/voltage faulting under sustained agent & build loads.
+#authority;
+
+CL_CEILING_UW :: 125000000;
+CL_MAX_PERF_PCT :: 88;
+CL_CONSTRAINTS :: 2;
+
+// True iff a /sys/class/powercap entry is a package zone: "intel-rapl:" followed
+// by one or more ASCII digits and no further colons.
+cl_package :: (name: string) -> bool #effects(reads, traps) {
+  p := "intel-rapl:";
+  if name.count <= p.count || name[0..<p.count] != p { return false; }
+  for i: p.count..<name.count {
+    if name[i] < '0' || name[i] > '9' { return false; }
+  }
+  return true;
+}
+
+#test "package zones, not subzones" {
+  #assert cl_package("intel-rapl:0") && cl_package("intel-rapl:12") && cl_package("intel-rapl:9");
+  #assert !cl_package("intel-rapl:0:1") && !cl_package("intel-rapl:") && !cl_package("intel-rapl");
+  #assert !cl_package("intel-rapl-mmio:0") && !cl_package("intel-rapl:a") && !cl_package("intel-rapl:0a");
+  #assert !cl_package("") && !cl_package("xintel-rapl:0");
+}
+
+// Long-term (0) and short-term (1) RAPL constraints only.
+cl_constraint :: (c: int) -> bool #effects(computes) {
+  return c >= 0 && c < CL_CONSTRAINTS;
+}
+
+#test "long and short term constraints only" {
+  #assert cl_constraint(0) && cl_constraint(1);
+  #assert !cl_constraint(2) && !cl_constraint(-1);
+}
+
+cl_ceiling_text :: () -> string #effects(computes) { return "125000000"; }
+cl_perf_text :: () -> string #effects(computes) { return "88"; }
+
+#test "written text matches constants" {
+  #assert cl_ceiling_text() == "125000000" && cl_perf_text() == "88";
+  #assert CL_CEILING_UW == 125000000 && CL_MAX_PERF_PCT == 88 && CL_CONSTRAINTS == 2;
+}

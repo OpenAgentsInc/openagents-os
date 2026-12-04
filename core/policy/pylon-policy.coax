@@ -1,0 +1,57 @@
+// OpenAgents OS: Idle Pylon compute-sharing schedule policy (#authority).
+//   - Off unless explicitly enabled by the owner (never serves by default).
+//   - Never runs while the owner is active: starts only after PYLON_IDLE_S away.
+//   - Stops immediately on any user input (0s grace period).
+//   - Enforces PYLON_REST_S cooldown after stop to prevent model-load thrashing.
+#authority;
+
+PYLON_IDLE_S :: 600;
+PYLON_REST_S :: 300;
+
+PYLON_KEEP :: 0;
+PYLON_START :: 1;
+PYLON_STOP :: 2;
+
+// Decide whether to keep state, start Pylon, or stop Pylon.
+// idle_s: seconds since last user input (-1 = session just started, not idle).
+// since_stop_s: seconds since last stop (-1 = never stopped).
+pylon_decide :: (allowed: bool, running: bool, idle_s: int, since_stop_s: int) -> int #effects(computes) {
+  if !allowed { return ifx running then PYLON_STOP else PYLON_KEEP; }
+  away := idle_s >= PYLON_IDLE_S;
+  if running { return ifx away then PYLON_KEEP else PYLON_STOP; }
+  if !away { return PYLON_KEEP; }
+  if since_stop_s >= 0 && since_stop_s < PYLON_REST_S { return PYLON_KEEP; }
+  return PYLON_START;
+}
+
+#test "off unless allowed and stops immediately if disabled" {
+  #assert pylon_decide(false, false, 100000, -1) == PYLON_KEEP;
+  #assert pylon_decide(false, true, 100000, -1) == PYLON_STOP;
+  #assert pylon_decide(false, true, 0, 0) == PYLON_STOP;
+}
+
+#test "starts only after ten minutes away" {
+  #assert pylon_decide(true, false, PYLON_IDLE_S - 1, -1) == PYLON_KEEP;
+  #assert pylon_decide(true, false, PYLON_IDLE_S, -1) == PYLON_START;
+  #assert pylon_decide(true, false, -1, -1) == PYLON_KEEP;
+  #assert pylon_decide(true, false, 0, -1) == PYLON_KEEP;
+}
+
+#test "user return stops immediately" {
+  #assert pylon_decide(true, true, 0, -1) == PYLON_STOP;
+  #assert pylon_decide(true, true, PYLON_IDLE_S - 1, 10) == PYLON_STOP;
+  #assert pylon_decide(true, true, PYLON_IDLE_S, -1) == PYLON_KEEP;
+  #assert pylon_decide(true, true, -1, -1) == PYLON_STOP;
+}
+
+#test "enforces rest cooldown after stop" {
+  #assert pylon_decide(true, false, PYLON_IDLE_S, PYLON_REST_S - 1) == PYLON_KEEP;
+  #assert pylon_decide(true, false, PYLON_IDLE_S, PYLON_REST_S) == PYLON_START;
+  #assert pylon_decide(true, false, PYLON_IDLE_S, 0) == PYLON_KEEP;
+  #assert pylon_decide(true, false, PYLON_IDLE_S * 10, -1) == PYLON_START;
+}
+
+#test "constants are distinct and pinned" {
+  #assert PYLON_IDLE_S == 600 && PYLON_REST_S == 300;
+  #assert PYLON_KEEP != PYLON_START && PYLON_START != PYLON_STOP && PYLON_KEEP != PYLON_STOP;
+}

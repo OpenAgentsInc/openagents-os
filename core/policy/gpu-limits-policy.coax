@@ -1,0 +1,40 @@
+// OpenAgents OS: GPU power ceiling policy (#authority).
+//   - Interactive / local session: 100% of card default power limit.
+//   - Idle Pylon serving: 70% of card default (high tok/s per watt, cool & quiet).
+//   - Invalid telemetry or computed watts below hardware min_w -> 0 (leave untouched).
+#authority;
+
+GL_SERVING_PERCENT :: 70;
+
+// Target power limit in whole watts, or 0 to leave the card unchanged.
+gl_limit :: (serving: bool, default_w: int, min_w: int, max_w: int) -> int #effects(traps) {
+  if min_w <= 0 || max_w < min_w || default_w < min_w || default_w > max_w { return 0; }
+  w := ifx serving then (default_w * GL_SERVING_PERCENT) / 100 else default_w;
+  if w < min_w { return 0; }
+  return w;
+}
+
+#test "interactive uses default; serving uses 70 percent" {
+  #assert gl_limit(false, 320, 150, 350) == 320 && gl_limit(true, 320, 150, 350) == 224;
+}
+
+#test "never sets below card minimum" {
+  #assert gl_limit(true, 200, 150, 350) == 0;
+  #assert gl_limit(true, 215, 150, 350) == 150;
+  #assert gl_limit(true, 216, 150, 350) == 151;
+  #assert gl_limit(false, 350, 150, 350) == 350;
+  #assert gl_limit(false, 150, 150, 150) == 150;
+  #assert gl_limit(false, 100, 1, 200) == 100;
+}
+
+#test "malformed telemetry leaves card untouched" {
+  #assert gl_limit(false, 320, 0, 350) == 0;
+  #assert gl_limit(false, 320, 400, 350) == 0;
+  #assert gl_limit(true, 100, 150, 350) == 0;
+  #assert gl_limit(false, 360, 150, 350) == 0;
+  #assert gl_limit(false, 320, -1, 350) == 0;
+}
+
+#test "serving share constant" {
+  #assert GL_SERVING_PERCENT == 70;
+}
