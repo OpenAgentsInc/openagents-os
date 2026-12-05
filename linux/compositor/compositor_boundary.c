@@ -1424,10 +1424,10 @@ static int64_t g_gpu_fb2_imports = 0;
 static int64_t g_gpu_direct_scanouts = 0;
 
 static const struct { uint32_t fmt; uint64_t mod; } g_gpu_fmts[4] = {
-  { 0x34325241u, 0x00ffffffffffffffULL }, /* AR24 DRM_FORMAT_MOD_INVALID (implicit) */
-  { 0x34325258u, 0x00ffffffffffffffULL }, /* XR24 DRM_FORMAT_MOD_INVALID (implicit) */
   { 0x34325241u, 0ULL },                  /* AR24 DRM_FORMAT_MOD_LINEAR */
   { 0x34325258u, 0ULL },                  /* XR24 DRM_FORMAT_MOD_LINEAR */
+  { 0x34325241u, 0x00ffffffffffffffULL }, /* AR24 DRM_FORMAT_MOD_INVALID (implicit) */
+  { 0x34325258u, 0x00ffffffffffffffULL }, /* XR24 DRM_FORMAT_MOD_INVALID (implicit) */
 };
 
 int64_t oa_gpu_open(coax_v_u8 node) {
@@ -1502,6 +1502,15 @@ static int oa_gpu_try_prime_on_fd(int drm_fd, int dmabuf_fd, int w, int h, int s
     if (oa_drm_ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB2, &f2) == 0 && f2.fb_id != 0) {
       *out_fb = f2.fb_id;
       break;
+    }
+    /* Retry without explicit modifiers if driver prefers implicit BO metadata. */
+    if (f2.flags != 0) {
+      f2.flags = 0;
+      f2.modifier[0] = 0;
+      if (oa_drm_ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB2, &f2) == 0 && f2.fb_id != 0) {
+        *out_fb = f2.fb_id;
+        break;
+      }
     }
   }
   return 1;
