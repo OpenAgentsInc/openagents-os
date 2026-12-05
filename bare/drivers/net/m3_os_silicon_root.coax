@@ -1,0 +1,6 @@
+// OpenAgents OS: Unified freestanding Ring-0 root for dual-mode BOOTX64_M3_OS.EFI.
+// Combines the M3 self-evolving OS (`m3_os_main.coax`) with the physical GA10x/AD10x
+// cold-boot GSP driver (`hw_bringup.coax`) in a single Coax compilation unit so shared
+// HAL / policy symbols are emitted exactly once with zero libc.
+#load "m3_os_main.coax";
+#load "../nvidia_gsp/hw_bringup.coax";

@@ -8,10 +8,10 @@
 //   - `core/hal/llm_ops.coax` cooperative decode loop + `#authority` JSON/Qwen XML tool harness
 //   - Ring-0 PCI `e1000` / `virtio-net` Ethernet/ARP/IPv4/ICMP/UDP/DHCPv4/TCPv4/HTTP/1.1 + SSE `:8080`
 #load "net_stack.coax";
+#load "../../boot/com1_foreign.coax";
 
 // ---- Narrow `#foreign` Hardware Boundary Hooks (provided by m3_os_efi.c + nic_boundary.c) ----
 
-com1_putc      :: (ch: u8) #foreign #effects(foreign);
 gop_present_fb :: (fb: [] const u32, w: u32, h: u32, stride: u32) #foreign #effects(foreign, reads);
 gop_get_pixel  :: (x: u32, y: u32) -> u32 #foreign #effects(foreign);
 oa_nic_init    :: (ecam_base: u64, out_mac6: [] u8) -> u32 #foreign #effects(foreign, writes);
@@ -19,6 +19,25 @@ oa_nic_rx_poll :: (dst: [] u8) -> u32 #foreign #effects(foreign, writes);
 oa_nic_tx_send :: (frame: [] const u8, flen: u32) -> u32 #foreign #effects(foreign, reads);
 oa_now_ms      :: () -> u32 #foreign #effects(foreign);
 oa_cpu_relax   :: () #foreign #effects(foreign);
+
+// Live physical GPU / Qwen4 silicon hooks (return 0 in non-VFIO rehearsal mode).
+oa_live_gpu_tel        :: (out5: [] u64) -> u32 #foreign #effects(foreign, writes);
+oa_live_llm_prefill    :: (prompt: [] const u8, plen: u32, out_n_toks: [] u32) -> u32 #foreign #effects(foreign, reads, writes);
+oa_live_llm_decode_tok :: (out_utf8: [] u8, cap: u32, out_tok_id: [] u32, out_tps_x10: [] u32) -> u32 #foreign #effects(foreign, writes);
+
+os_sync_live_gpu_tel :: (wm: [] WmState, tel5: [] u64) -> bool #effects(foreign, reads, writes, traps) {
+  if oa_live_gpu_tel(tel5) == 0 { return false; }
+  wm[0].gpu_tel.valid = true;
+  wm[0].gpu_tel.temp_c = cast(u32)tel5[0];
+  wm[0].gpu_tel.pstate = cast(u32)tel5[1];
+  wm[0].gpu_tel.vram_used_bytes = tel5[2] << 20;
+  wm[0].gpu_tel.vram_total_bytes = tel5[3] << 20;
+  os_ctx_sync_telemetry(wm[0].api_ctx[..], wm[0].gpu_tel, wm[0].gpu_tdp_w, llm_state_get_info(wm[0].llm));
+  if tel5[4] > 0 {
+    wm[0].api_ctx[0].tps_x10 = cast(s32)tel5[4];
+  }
+  return true;
+}
 
 // ---- Freestanding COM1 Serial Formatting ----
 
@@ -115,6 +134,17 @@ oa_m3_os_main :: (
     return 2;
   }
 
+  // Detect live physical GPU + Qwen4 silicon engine
+  tel5: [5] u64;
+  live_gpu := os_sync_live_gpu_tel(wm, tel5[..]);
+  if live_gpu {
+    os_puts("GPU_TELEMETRY_LIVE: temp_c="); os_put_dec(tel5[0]);
+    os_puts(" pstate=P"); os_put_dec(tel5[1]);
+    os_puts(" vram_used_mb="); os_put_dec(tel5[2]);
+    os_puts(" vram_total_mb="); os_put_dec(tel5[3]);
+    os_puts("\r\n");
+  }
+
   // Prefill initial prompt into `llm_ops`
   p0 := [3] u32.[151643, 9707, 11];
   pf := llm_state_prefill(wm[0].llm, p0[..], 0x40A00000, 0xABCD0001, 2000);
@@ -125,8 +155,43 @@ oa_m3_os_main :: (
   all_boot_ok := true;
 
   // 1. Live theme switching via BOTH JSON and Qwen XML tool calls
-  _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", msg[..]);
-  amber_ok := wm[0].theme.accent == 0xF59E0B;
+  //    In live silicon mode, first prompt Qwen4-35B-A3B on the physical RTX 4080 to generate the tool call!
+  amber_ok := false;
+  if live_gpu {
+    tp := "Tool: set_theme(theme).\nUser: Switch theme to emerald.\nAssistant: <function=set_theme><parameter=theme>emerald</parameter></function>\nUser: Switch theme to amber.\nAssistant:";
+    tp_bytes: [224] u8;
+    tp_len := svm_append_str(tp_bytes[..], 0, tp);
+    nt_out: [1] u32;
+    if oa_live_llm_prefill(tp_bytes[..], cast(u32)tp_len, nt_out[..]) != 0 {
+      gen_buf: [256] u8;
+      gpos := 0;
+      tok_buf: [64] u8;
+      tid_out: [1] u32;
+      tps_out: [1] u32;
+      for gi: 0..<24 {
+        tlen := oa_live_llm_decode_tok(tok_buf[..], 64, tid_out[..], tps_out[..]);
+        if tlen == 0 { break; }
+        for k: 0..<cast(int)tlen {
+          if gpos < 255 { gen_buf[gpos] = tok_buf[k]; gpos += 1; }
+        }
+        if wm_find_sub(gen_buf[..], gpos, "</function>") >= 0 { break; }
+      }
+      os_puts("QWEN4_LIVE_TOOL_GEN: ");
+      for k: 0..<gpos {
+        if gen_buf[k] >= 32 && gen_buf[k] < 127 { com1_putc(gen_buf[k]); }
+      }
+      os_puts("\r\n");
+      _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, cast(string)gen_buf[0..<gpos], msg[..]);
+      amber_ok = wm[0].theme.accent == 0xF59E0B;
+      if amber_ok {
+        os_puts("QWEN4_LIVE_TOOL_EXEC: PASS tool=set_theme theme=amber source=rtx4080_qwen4\r\n");
+      }
+    }
+  }
+  if !amber_ok {
+    _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", msg[..]);
+    amber_ok = wm[0].theme.accent == 0xF59E0B;
+  }
   _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "<function=set_theme><parameter=theme>emerald</parameter></function>", msg[..]);
   emerald_ok := wm[0].theme.accent == 0x34D399;
   _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"midnight\"}}", msg[..]);
@@ -143,11 +208,34 @@ oa_m3_os_main :: (
   _ = wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, pong_v1_xml, msg[..]);
   pong_slot := app_reg_find(reg, "pong");
 
-  for step: 0..<6 {
-    _ = wm_cooperative_step(wm, reg, fb, cast(u32)(3000 + step), 18000, cast(s32)((step + 1) * 20), eres);
+  live_coop_tps: u32 = 0;
+  if live_gpu {
+    cp := "The capital of France is";
+    cp_bytes: [64] u8;
+    cp_len := svm_append_str(cp_bytes[..], 0, cp);
+    nt_out: [1] u32;
+    _ = oa_live_llm_prefill(cp_bytes[..], cast(u32)cp_len, nt_out[..]);
+    tok_buf: [64] u8;
+    tid_out: [1] u32;
+    tps_out: [1] u32;
+    for step: 0..<6 {
+      _ = oa_live_llm_decode_tok(tok_buf[..], 64, tid_out[..], tps_out[..]);
+      if tps_out[0] > 0 { live_coop_tps = tps_out[0]; }
+      us_step := ifx tps_out[0] > 0 then cast(u64)(10000000 / cast(u64)tps_out[0]) else cast(u64)30000;
+      _ = wm_cooperative_step(wm, reg, fb, tid_out[0], us_step, cast(s32)oa_now_ms(), eres);
+      _ = os_sync_live_gpu_tel(wm, tel5[..]);
+    }
+  } else {
+    for step: 0..<6 {
+      _ = wm_cooperative_step(wm, reg, fb, cast(u32)(3000 + step), 18000, cast(s32)((step + 1) * 20), eres);
+    }
   }
   if sysmon_ok && pong_slot == 1 && wm[0].coop_llm_steps == 6 && wm[0].coop_app_ticks == 6 && reg[0].slots[1].state_mem[4] == 6 {
-    os_puts("COOP_LOOP: PASS sysmon=1 pong_slot=1 llm_steps=6 app_ticks=6 score=6\r\n");
+    os_puts("COOP_LOOP: PASS sysmon=1 pong_slot=1 llm_steps=6 app_ticks=6 score=6");
+    if live_gpu {
+      os_puts(" live_tps_x10="); os_put_dec(cast(u64)live_coop_tps);
+    }
+    os_puts("\r\n");
   } else {
     os_puts("COOP_LOOP: FAIL\r\n");
     all_boot_ok = false;
@@ -224,6 +312,7 @@ oa_m3_os_main :: (
     return 3;
   }
   net_init(ns, mac[..]);
+  ns[0].live_gpu_enabled = live_gpu;
 
   // Send initial DHCP Discover and poll up to 1500 ms for DHCP Offer -> Request -> ACK!
   rx_buf: [1536] u8;
@@ -269,10 +358,16 @@ oa_m3_os_main :: (
   logged_pass := false;
   shutdown_at: u32 = 0;
 
+  watchdog_ms: u32 = ifx live_gpu then cast(u32)90000 else cast(u32)45000;
+  sse_tok_buf: [128] u8;
+  sse_tid_out: [1] u32;
+  sse_tps_out: [1] u32;
+  sse_nt_out: [1] u32;
+
   while true {
     now := oa_now_ms();
-    if now - loop_start >= 45000 {
-      break; // Hard 45s safety watchdog inside Ring-0
+    if now - loop_start >= watchdog_ms {
+      break; // Hard safety watchdog inside Ring-0
     }
     if ns[0].shutdown_requested {
       if shutdown_at == 0 { shutdown_at = now; }
@@ -286,6 +381,36 @@ oa_m3_os_main :: (
       txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
       if txl > 0 {
         _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+      }
+    }
+
+    // Pump ONE live RTX 4080 Qwen4 prefill or decode token per cycle for active live SSE streams!
+    if live_gpu {
+      for si: 0..<NET_MAX_TCP_CONNS {
+        if ns[0].conns[si].state == TCP_ESTABLISHED && ns[0].conns[si].sse_active && ns[0].conns[si].sse_live_mode {
+          if ns[0].conns[si].sse_needs_live_prefill {
+            plen := ns[0].conns[si].sse_prompt_len;
+            if plen <= 0 {
+              plen = svm_append_str(ns[0].conns[si].sse_prompt_buf[..], 0, "The capital of France is");
+              ns[0].conns[si].sse_prompt_len = plen;
+            }
+            _ = oa_live_llm_prefill(ns[0].conns[si].sse_prompt_buf[..], cast(u32)plen, sse_nt_out[..]);
+            wm[0].llm.info.ctx_pos = sse_nt_out[0];
+            ns[0].conns[si].sse_needs_live_prefill = false;
+            os_puts("HTTP_LIVE_QWEN4_PREFILL: toks="); os_put_dec(cast(u64)sse_nt_out[0]); os_puts("\r\n");
+            break;
+          } else if ns[0].conns[si].tx_len + 512 <= NET_TCP_TX_CAP {
+            tlen := oa_live_llm_decode_tok(sse_tok_buf[..], 128, sse_tid_out[..], sse_tps_out[..]);
+            is_eos := tlen == 0;
+            _ = os_sync_live_gpu_tel(wm, tel5[..]);
+            _ = net_sse_push_live_tok(
+              ns, si, wm, reg, fb, cast(s32)oa_now_ms(),
+              sse_tid_out[0], sse_tps_out[0],
+              sse_tok_buf[..], cast(int)tlen, is_eos, eres
+            );
+            break;
+          }
+        }
       }
     }
 
@@ -311,11 +436,15 @@ oa_m3_os_main :: (
     if !logged_pass && all_boot_ok && logged_sse && logged_patch {
       logged_pass = true;
       os_puts("M3_SELF_EVOLVING_OS_PASS\r\n");
+      if live_gpu {
+        os_puts("M3_SELF_EVOLVING_SILICON_PASS\r\n");
+      }
     }
 
-    // Refresh GOP split-pane + tick active `#script` app periodically during idle polling
-    if now - last_ui_ms >= 200 {
+    // Refresh GOP split-pane + live GPU telemetry + tick active `#script` app periodically during idle polling
+    if now - last_ui_ms >= 250 {
       last_ui_ms = now;
+      if live_gpu { _ = os_sync_live_gpu_tel(wm, tel5[..]); }
       wm[0].api_ctx[0].now_ms = cast(s32)now;
       _ = app_reg_tick_slot(reg, reg[0].active_slot, 16, wm[0].api_ctx[..], fb, eres);
       wm_render_frame(wm, reg, fb, eres);

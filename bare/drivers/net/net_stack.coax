@@ -81,10 +81,15 @@ TcpConn :: struct {
   sse_total: int;
   sse_tool_len: int;
   sse_tool_buf: [512] u8;
+  sse_live_mode: bool;
+  sse_needs_live_prefill: bool;
+  sse_prompt_len: int;
+  sse_prompt_buf: [512] u8;
 }
 
 NetStack :: struct {
   initialized: bool;
+  live_gpu_enabled: bool;
   my_mac: [6] u8;
   my_ip: u32;
   gw_ip: u32;
@@ -577,14 +582,22 @@ net_try_handle_http :: (
 
   // 2. GET /health -> live JSON telemetry & Ring-0 status
   if method == "GET" && path == "/health" {
-    hb: [384] u8;
+    hb: [512] u8;
     p := 0;
-    p = svm_append_str(hb[..], p, "{\"status\":\"ok\",\"os\":\"openagents-os\",\"profile\":\"bare-ring0\",\"arch\":\"x86_64\",\"model\":\"qwen4-35b-a3b\",\"theme\":\"");
+    p = svm_append_str(hb[..], p, "{\"status\":\"ok\",\"os\":\"openagents-os\",\"profile\":\"bare-ring0\",\"arch\":\"x86_64\",\"model\":\"qwen4-35b-a3b\",\"live_gpu\":");
+    p = svm_append_str(hb[..], p, ifx ns[0].live_gpu_enabled then "true" else "false");
+    p = svm_append_str(hb[..], p, ",\"theme\":\"");
     p = svm_append_str(hb[..], p, cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
     p = svm_append_str(hb[..], p, "\",\"apps\":");
     p = svm_append_dec(hb[..], p, reg[0].slot_count);
     p = svm_append_str(hb[..], p, ",\"gpu_temp_c\":");
     p = svm_append_dec(hb[..], p, cast(int)wm[0].api_ctx[0].gpu_temp_c);
+    p = svm_append_str(hb[..], p, ",\"vram_used_mb\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].api_ctx[0].vram_used_mb);
+    p = svm_append_str(hb[..], p, ",\"vram_total_mb\":");
+    p = svm_append_dec(hb[..], p, cast(int)(wm[0].gpu_tel.vram_total_bytes >> 20));
+    p = svm_append_str(hb[..], p, ",\"tps_x10\":");
+    p = svm_append_dec(hb[..], p, cast(int)wm[0].api_ctx[0].tps_x10);
     p = svm_append_str(hb[..], p, ",\"ctx_pos\":");
     p = svm_append_dec(hb[..], p, cast(int)wm[0].llm.info.ctx_pos);
     p = svm_append_str(hb[..], p, ",\"web_ui_patches\":");
@@ -640,6 +653,13 @@ net_try_handle_http :: (
     ns[0].conns[slot].sse_mode = SSE_MODE_CHAT;
     ns[0].conns[slot].sse_total = 6;
     ns[0].conns[slot].sse_tool_len = 0;
+    ns[0].conns[slot].sse_live_mode = false;
+    ns[0].conns[slot].sse_needs_live_prefill = false;
+    ns[0].conns[slot].sse_prompt_len = net_extract_json_prompt(
+      ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)],
+      clen,
+      ns[0].conns[slot].sse_prompt_buf[..]
+    );
 
     if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "patch_web_ui") >= 0 {
       ns[0].conns[slot].sse_mode = SSE_MODE_PATCH_UI;
@@ -665,6 +685,11 @@ net_try_handle_http :: (
       tmsg: [256] u8;
       tn := wm_exec_tool_call(wm, reg, comp, scratch, wres, tc, "{\"name\":\"set_theme\",\"arguments\":{\"theme\":\"amber\"}}", tmsg[..]);
       ns[0].conns[slot].sse_tool_len = svm_append_str(ns[0].conns[slot].sse_tool_buf[..], 0, cast(string)tmsg[0..<tn]);
+    } else if ns[0].live_gpu_enabled {
+      // Physical GPU silicon mode: stream real Qwen4-35B-A3B tokens directly from RTX 4080 over SSE!
+      ns[0].conns[slot].sse_live_mode = true;
+      ns[0].conns[slot].sse_needs_live_prefill = true;
+      ns[0].conns[slot].sse_total = 16;
     }
     return true;
   }
@@ -681,6 +706,97 @@ net_try_handle_http :: (
   nf: [48] u8;
   nn := svm_append_str(nf[..], 0, "{\"error\":\"not_found\"}\n");
   net_queue_http_resp(ns, slot, "404 Not Found", "application/json", nf[..], nn);
+  return true;
+}
+
+// Extract the last `"content":"..."` or `"prompt":"..."` string from JSON request body.
+net_extract_json_prompt :: (body: [] const u8, blen: int, out: [] u8) -> int #effects(reads, writes, traps) {
+  key1 := "\"content\"";
+  key2 := "\"prompt\"";
+  found_pos := -1;
+  found_klen := 0;
+
+  if blen >= key1.count {
+    limit1 := blen - key1.count + 1;
+    for i: 0..<limit1 {
+      ok := true;
+      for j: 0..<key1.count {
+        if body[i + j] != key1[j] { ok = false; break; }
+      }
+      if ok { found_pos = i; found_klen = key1.count; }
+    }
+  }
+  if found_pos < 0 && blen >= key2.count {
+    limit2 := blen - key2.count + 1;
+    for i: 0..<limit2 {
+      ok := true;
+      for j: 0..<key2.count {
+        if body[i + j] != key2[j] { ok = false; break; }
+      }
+      if ok { found_pos = i; found_klen = key2.count; }
+    }
+  }
+  if found_pos < 0 { return 0; }
+
+  p := found_pos + found_klen;
+  while p < blen && (body[p] == ' ' || body[p] == '\t' || body[p] == ':') { p += 1; }
+  if p >= blen || body[p] != '"' { return 0; }
+  p += 1;
+  n := 0;
+  while p < blen && n < out.count {
+    ch := body[p];
+    if ch == '"' { break; }
+    if ch == '\\' && p + 1 < blen {
+      p += 1;
+      esc := body[p];
+      if esc == 'n' { out[n] = '\n'; }
+      else if esc == 'r' { out[n] = '\r'; }
+      else if esc == 't' { out[n] = '\t'; }
+      else { out[n] = esc; }
+      n += 1;
+      p += 1;
+    } else {
+      out[n] = ch;
+      n += 1;
+      p += 1;
+    }
+  }
+  return n;
+}
+
+// Push one real silicon-decoded Qwen4 token into an active live SSE connection and tick active `#script` app!
+net_sse_push_live_tok :: (
+  ns: [] NetStack,
+  slot: int,
+  wm: [] WmState,
+  reg: [] AppRegistry,
+  fb: [] u32,
+  now_ms: s32,
+  tok_id: u32,
+  tps_x10: u32,
+  tok_utf8: [] const u8,
+  tok_len: int,
+  is_eos: bool,
+  exec_res: [] SvmExecResult
+) -> bool #effects(reads, writes, traps) {
+  if !ns[0].conns[slot].sse_active || !ns[0].conns[slot].sse_live_mode { return false; }
+  if ns[0].conns[slot].tx_len + 512 > NET_TCP_TX_CAP { return false; }
+
+  if !is_eos && tok_len > 0 {
+    us_step := ifx tps_x10 > 0 then cast(u64)(10000000 / cast(u64)tps_x10) else cast(u64)30000;
+    _ = wm_cooperative_step(wm, reg, fb, tok_id, us_step, now_ms, exec_res);
+    wm[0].api_ctx[0].tps_x10 = cast(s32)tps_x10;
+    net_queue_sse_delta(ns, slot, cast(string)tok_utf8[0..<tok_len]);
+    wm[0].sse_tokens_sent += 1;
+    ns[0].conns[slot].sse_step += 1;
+  }
+
+  if is_eos || ns[0].conns[slot].sse_step >= ns[0].conns[slot].sse_total {
+    net_tx_append_str(ns, slot, "data: [DONE]\n\n");
+    ns[0].conns[slot].sse_active = false;
+    ns[0].conns[slot].sse_live_mode = false;
+    ns[0].sse_streams_done += 1;
+  }
   return true;
 }
 
@@ -766,8 +882,8 @@ net_poll_tx :: (
     st := ns[0].conns[i].state;
     if st == TCP_CLOSED { continue; }
 
-    // Advance one cooperative SSE token if active
-    if st == TCP_ESTABLISHED && ns[0].conns[i].sse_active {
+    // Advance one cooperative SSE token if active (non-live rehearsal mode; live GPU tokens are pushed by m3_os_main)
+    if st == TCP_ESTABLISHED && ns[0].conns[i].sse_active && !ns[0].conns[i].sse_live_mode {
       _ = net_sse_step_conn(ns, i, wm, reg, fb, cast(s32)now_ms, exec_res);
     }
 

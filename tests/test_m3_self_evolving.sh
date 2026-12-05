@@ -307,11 +307,11 @@ run_with_qemu() {
   echo "--- end serial log ---"
 }
 
-if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-  OVMF="$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
-  run_with_qemu "$(command -v qemu-system-x86_64)" "$OVMF"
+QEMU_FOUND="$(command -v qemu-system-x86_64 || ls /nix/store/*-qemu-*/bin/qemu-system-x86_64 2>/dev/null | head -n 1 || true)"
+OVMF="$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
+if [[ -n "$QEMU_FOUND" && -n "$OVMF" ]]; then
+  run_with_qemu "$QEMU_FOUND" "$OVMF"
 else
-  OVMF="$(ls /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
   timeout 65 nix-shell -p qemu OVMF --run "PORT=$PORT bash '$TD/remote_gate4.sh'"
 fi
 REMOTE_EOF
@@ -356,6 +356,153 @@ if grep -Eq 'M3_SELF_EVOLVING_OS_FAIL|COAX_OS_TRAP|CPU_EXCEPTION|EFI_M3OS_ENTRY:
 fi
 
 echo "PASS(Gate 4): live QEMU Q35 + OVMF Ring-0 e1000 HTTP/SSE + live patch_web_ui + 1280x800 GOP verified!"
+
+echo "================================================================"
+echo " Gate 5: Optional physical VFIO GPU live Qwen4-35B-A3B OS + SSE"
+echo "================================================================"
+if [[ "${OA_M3_OS_VFIO:-0}" == "1" ]]; then
+  VFIO_PCI="${OA_VFIO_PCI:-01:00.0}"
+  VFIO_AUDIO="${OA_VFIO_AUDIO:-01:00.1}"
+  VFIO_MEM="${OA_VFIO_MEM:-48G}"
+  VFIO_GSP="${OA_VFIO_GSP:-}"
+  VFIO_BOOTER="${OA_VFIO_BOOTER:-}"
+  VFIO_MODEL_IMG="${OA_VFIO_MODEL_IMG:-}"
+  VFIO_ARCH="${OA_VFIO_ARCH:-ad10x}"
+  VFIO_PORT=$((19080 + ($$ % 900)))
+  [[ -n "$VFIO_GSP" && -n "$VFIO_BOOTER" && -n "$VFIO_MODEL_IMG" ]] || {
+    echo "FAIL(Gate 5): OA_M3_OS_VFIO=1 requires OA_VFIO_GSP, OA_VFIO_BOOTER, and OA_VFIO_MODEL_IMG" >&2
+    exit 1
+  }
+  VFIO_OUT="$WORK/gate5.silicon.log"
+  cat > "$WORK/run_gate5_vfio.sh" <<'G5_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+TD="$(cd "$(dirname "$0")" && pwd -P)"
+printf 'CXGPU1' > "$TD/smoke.bin"
+bash "$TD/mk_vfio_esp.sh" \
+  --arch "$VFIO_ARCH" \
+  --efi "$TD/BOOTX64_M3_OS.EFI" \
+  --gsp "$VFIO_GSP" \
+  --booter "$VFIO_BOOTER" \
+  --smoke "$TD/smoke.bin" \
+  --out "$TD/esp.img" >/dev/null
+
+QEMU="$(command -v qemu-system-x86_64 2>/dev/null || true)"
+if [[ -z "$QEMU" ]]; then
+  for p in /nix/store/*-qemu-*/bin/qemu-system-x86_64; do
+    if [[ -x "$p" ]]; then QEMU="$p"; break; fi
+  done
+fi
+OVMF=""
+for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd; do
+  if [[ -f "$p" ]]; then OVMF="$p"; break; fi
+done
+[[ -n "$QEMU" && -n "$OVMF" ]] || { echo "FAIL(Gate 5): missing QEMU or OVMF" >&2; exit 1; }
+LOG="$TD/m3os_silicon.serial.log"
+: > "$LOG"
+QPID=""
+cleanup_v() {
+  if [[ -n "$QPID" ]]; then
+    sudo kill "$QPID" 2>/dev/null || true
+    sleep 0.3
+    sudo kill -9 "$QPID" 2>/dev/null || true
+    wait "$QPID" 2>/dev/null || true
+  fi
+}
+trap cleanup_v EXIT
+
+sudo timeout 180 "$QEMU" \
+  -machine q35,accel=kvm -cpu host -smp 4 -m "$VFIO_MEM" \
+  -fw_cfg opt/ovmf/X-PciMmio64Mb,string=65536 \
+  -display none -vga std -no-reboot -monitor none \
+  -serial "file:$LOG" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${VFIO_PORT}-:8080" \
+  -device "e1000,netdev=n0" \
+  -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
+  -drive "id=esp,if=none,format=raw,readonly=on,file=$TD/esp.img" \
+  -device virtio-blk-pci,drive=esp \
+  -drive "id=model,if=none,format=raw,readonly=on,file=$VFIO_MODEL_IMG" \
+  -device virtio-blk-pci,drive=model \
+  -device pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=0x6 \
+  -device "vfio-pci,host=$VFIO_PCI,bus=rp0,addr=0x0,multifunction=on,rombar=0" \
+  -device "vfio-pci,host=$VFIO_AUDIO,bus=rp0,addr=0x0.1" &
+QPID=$!
+
+READY=0
+for _ in $(seq 1 300); do
+  if grep -Fq "RING0_HTTP_READY" "$LOG" 2>/dev/null; then READY=1; break; fi
+  if ! sudo kill -0 "$QPID" 2>/dev/null; then break; fi
+  sleep 0.5
+done
+if [[ "$READY" -ne 1 ]]; then
+  echo "FAIL(Gate 5): did not reach RING0_HTTP_READY" >&2
+  cat "$LOG" >&2 || true
+  exit 1
+fi
+
+H1="$(timeout 10 curl -sf --max-time 8 "http://127.0.0.1:${VFIO_PORT}/health")"
+echo "HEALTH_BEFORE=$H1"
+grep -Fq '"live_gpu":true' <<<"$H1"
+
+SSE1="$(timeout 30 curl -sfN --max-time 25 -X POST "http://127.0.0.1:${VFIO_PORT}/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"The capital of France is"}]}')"
+echo "$SSE1"
+grep -Fq 'Paris' <<<"$SSE1"
+grep -Fq 'data: [DONE]' <<<"$SSE1"
+
+SSE2="$(timeout 15 curl -sfN --max-time 12 -X POST "http://127.0.0.1:${VFIO_PORT}/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"Please execute patch_web_ui now"}]}')"
+echo "$SSE2"
+grep -Fq 'OK: web_ui patched' <<<"$SSE2"
+
+UI_AFTER="$(timeout 10 curl -sf --max-time 8 "http://127.0.0.1:${VFIO_PORT}/")"
+grep -Fq 'OpenAgents OS Ring-0 (Live Self-Patched!)' <<<"$UI_AFTER"
+
+timeout 8 curl -sf --max-time 6 -X POST "http://127.0.0.1:${VFIO_PORT}/shutdown" >/dev/null || true
+for _ in $(seq 1 30); do
+  if ! sudo kill -0 "$QPID" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+cleanup_v
+QPID=""
+trap - EXIT
+cat "$LOG"
+G5_EOF
+  chmod +x "$WORK/run_gate5_vfio.sh"
+  cp "$BUILD_DIR/BOOTX64_M3_OS.EFI" "$WORK/BOOTX64_M3_OS.EFI"
+  cp "$ROOT/bare/drivers/nvidia_gsp/mk_vfio_esp.sh" "$WORK/mk_vfio_esp.sh"
+  if [[ -n "$QEMU_BIN" && -n "$OVMF_CODE_PATH" ]]; then
+    VFIO_PCI="$VFIO_PCI" VFIO_AUDIO="$VFIO_AUDIO" VFIO_MEM="$VFIO_MEM" \
+    VFIO_GSP="$VFIO_GSP" VFIO_BOOTER="$VFIO_BOOTER" VFIO_MODEL_IMG="$VFIO_MODEL_IMG" \
+    VFIO_ARCH="$VFIO_ARCH" VFIO_PORT="$VFIO_PORT" \
+      bash "$WORK/run_gate5_vfio.sh" | tee "$VFIO_OUT"
+  elif [[ -n "${QEMU_SSH_HOST:-}" ]]; then
+    COPYFILE_DISABLE=1 tar -C "$WORK" -cf - BOOTX64_M3_OS.EFI mk_vfio_esp.sh run_gate5_vfio.sh | \
+      timeout 210 ssh -o BatchMode=yes -o ConnectTimeout=10 "$QEMU_SSH_HOST" \
+        "VFIO_PCI=$(printf '%q' "$VFIO_PCI") VFIO_AUDIO=$(printf '%q' "$VFIO_AUDIO") VFIO_MEM=$(printf '%q' "$VFIO_MEM") VFIO_GSP=$(printf '%q' "$VFIO_GSP") VFIO_BOOTER=$(printf '%q' "$VFIO_BOOTER") VFIO_MODEL_IMG=$(printf '%q' "$VFIO_MODEL_IMG") VFIO_ARCH=$(printf '%q' "$VFIO_ARCH") VFIO_PORT=$(printf '%q' "$VFIO_PORT") bash -c '
+set -euo pipefail
+TD=\"\$(mktemp -d /tmp/oaos-m3os-vfio.XXXXXXXX)\"
+trap \"rm -rf \\\"\$TD\\\"\" EXIT
+tar -C \"\$TD\" -xf -
+bash \"\$TD/run_gate5_vfio.sh\"
+'" | tee "$VFIO_OUT"
+  else
+    echo "FAIL(Gate 5): QEMU/OVMF not found locally and QEMU_SSH_HOST is unset" >&2
+    exit 1
+  fi
+  for m in "OPENAGENTS_OS_M3_SILICON_BOOT" "GSP_INIT_DONE: RECEIVED FROM SILICON" "QWEN4_SILICON_MODEL:" "GPU_TELEMETRY_LIVE:" "GOP_SPLIT_PANE: PASS 1280x800 readback=OK" "HTTP_LIVE_QWEN4_PREFILL:" "M3_SELF_EVOLVING_SILICON_PASS"; do
+    if ! grep -Fq "$m" "$VFIO_OUT"; then
+      echo "FAIL(Gate 5): missing silicon OS marker: $m" >&2
+      exit 1
+    fi
+  done
+  echo "PASS(Gate 5): physical VFIO GPU live Qwen4-35B-A3B self-evolving OS + Ring-0 HTTP/SSE verified (M3_SELF_EVOLVING_SILICON_PASS)!"
+else
+  echo "SKIP(Gate 5): set OA_M3_OS_VFIO=1 (with OA_VFIO_GSP, OA_VFIO_BOOTER, OA_VFIO_MODEL_IMG) to run physical GPU silicon OS gate."
+fi
+
 echo "================================================================"
 echo " ALL M3 SELF-EVOLVING OS GATES PASSED"
 echo "================================================================"

@@ -47,7 +47,7 @@ COMMON_CFLAGS=(
 ELF_CFLAGS=(-target x86_64-unknown-none-elf "${COMMON_CFLAGS[@]}")
 WIN_CFLAGS=(-target x86_64-unknown-windows "${COMMON_CFLAGS[@]}" -mno-stack-arg-probe)
 
-ALLOWED_COAX_RE='^(coax_os_trap|com1_putc|gop_present_fb|gop_get_pixel|oa_nic_init|oa_nic_rx_poll|oa_nic_tx_send|oa_now_ms|oa_cpu_relax)$'
+ALLOWED_COAX_RE='^(coax_os_trap|com1_putc|gop_present_fb|gop_get_pixel|oa_nic_init|oa_nic_rx_poll|oa_nic_tx_send|oa_now_ms|oa_cpu_relax|oa_live_gpu_tel|oa_live_llm_prefill|oa_live_llm_decode_tok|oa_mmio_rd32|oa_mmio_wr32|oa_mmio_rd64|oa_mmio_wr64|oa_dma_rd32|oa_dma_wr32|oa_dma_rd64|oa_dma_wr64|oa_pci_ecam_rd32|oa_pci_ecam_wr16|oa_fence_mfence|oa_fence_sfence|oa_fence_lfence|oa_cpu_pause|oa_rdtsc)$'
 
 verify_undef_symbols() {
   local obj="$1"
@@ -82,6 +82,7 @@ FREESTANDING_UNITS=(
   "split_wm:core/wm/split_wm.coax"
   "net_stack:bare/drivers/net/net_stack.coax"
   "m3_os_main:bare/drivers/net/m3_os_main.coax"
+  "m3_os_silicon_root:bare/drivers/net/m3_os_silicon_root.coax"
 )
 for spec in "${FREESTANDING_UNITS[@]}"; do
   name="${spec%%:*}"
@@ -97,17 +98,27 @@ for spec in "${FREESTANDING_UNITS[@]}"; do
   verify_undef_symbols "$OUT_DIR/${name}.win.o" "$ALLOWED_COAX_RE"
 done
 
-echo "==> 3. Compiling freestanding PCI NIC boundary + UEFI PE32+ entry and linking BOOTX64_M3_OS.EFI"
+echo "==> 3. Compiling freestanding PCI NIC + MMIO + Qwen4 silicon runtime + UEFI PE32+ entry and linking BOOTX64_M3_OS.EFI"
 "$CLANG" "${WIN_CFLAGS[@]}" -c "$DIR/nic_boundary.c" -o "$OUT_DIR/nic_boundary.win.o"
 verify_undef_symbols "$OUT_DIR/nic_boundary.win.o" '^$'
 
+"$CLANG" "${WIN_CFLAGS[@]}" -c "$ROOT/bare/drivers/nvidia_gsp/mmio_boundary.c" -o "$OUT_DIR/mmio_boundary.win.o"
+verify_undef_symbols "$OUT_DIR/mmio_boundary.win.o" '^$'
+
+ALLOWED_Q4RT_RE='^(_fltused|com1_putc|oa_mmio_rd32|oa_mmio_wr32|oa_dma_wr32|oa_dma_wr64|oa_fence_mfence|oa_fence_sfence|oa_fence_lfence|oa_cpu_pause|oa_rdtsc|oa_hw_audit_coaxgpu|oa_hw_gmmu_map_2m|oa_hw_tlb_inv|oa_hw_query_telemetry)$'
+"$CLANG" "${WIN_CFLAGS[@]}" -c "$ROOT/bare/llm/qwen4_silicon_rt.c" -o "$OUT_DIR/qwen4_silicon_rt.win.o"
+verify_undef_symbols "$OUT_DIR/qwen4_silicon_rt.win.o" "$ALLOWED_Q4RT_RE"
+
+ALLOWED_OSEFI_RE='^(_fltused|oa_rdtsc|oa_m3_os_main|oa_hw_gpu_boot|nic_hw_init|nic_hw_rx_poll|nic_hw_tx_send|oa_time_calibrate|q4_silicon_init|q4_silicon_reset|q4_silicon_tokenize|q4_silicon_decode_token|q4_silicon_prefill|q4_silicon_step|q4_silicon_argmax|q4_silicon_telemetry)$'
 "$CLANG" "${WIN_CFLAGS[@]}" -I"$OUT_DIR" -I"$DIR" -c "$DIR/m3_os_efi.c" -o "$OUT_DIR/m3_os_efi.win.o"
-verify_undef_symbols "$OUT_DIR/m3_os_efi.win.o" '^(oa_m3_os_main|nic_hw_init|nic_hw_rx_poll|nic_hw_tx_send|oa_time_calibrate)$'
+verify_undef_symbols "$OUT_DIR/m3_os_efi.win.o" "$ALLOWED_OSEFI_RE"
 
 "$LLD_LINK" /subsystem:efi_application /entry:efi_main /nodefaultlib \
   /out:"$OUT_DIR/BOOTX64_M3_OS.EFI" \
   "$OUT_DIR/m3_os_efi.win.o" \
-  "$OUT_DIR/m3_os_main.win.o" \
+  "$OUT_DIR/m3_os_silicon_root.win.o" \
+  "$OUT_DIR/qwen4_silicon_rt.win.o" \
+  "$OUT_DIR/mmio_boundary.win.o" \
   "$OUT_DIR/nic_boundary.win.o"
 
 ls -lh "$OUT_DIR/BOOTX64_M3_OS.EFI"
