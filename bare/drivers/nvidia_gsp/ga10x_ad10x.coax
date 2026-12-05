@@ -37,6 +37,7 @@ NV_PBUS_VBIOS_SCRATCH_0E :: 0x001438;
 NV_PTIMER_TIME_0 :: 0x009400;
 NV_PTIMER_TIME_1 :: 0x009410;
 NV_THERM_TEMPENC :: 0x020400;
+NV_THERM_TSENSOR :: 0x020460;
 NV_PFB_NISO_FLUSH_SYSMEM_ADDR :: 0x100C10;
 NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI :: 0x100C40;
 NV_PGC6_BSI_SECURE_SCRATCH_14 :: 0x1180F8;
@@ -937,13 +938,18 @@ gpu_query_telemetry :: (dev: GpuDeviceState) -> GpuTelemetry #effects(foreign, t
   }
   boot0 := oa_mmio_rd32(dev.bar0 + NV_PMC_BOOT_0);
   boot42 := oa_mmio_rd32(dev.bar0 + NV_PMC_BOOT_42);
-  therm_raw := oa_mmio_rd32(dev.bar0 + NV_THERM_TEMPENC);
+  therm_raw := oa_mmio_rd32(dev.bar0 + NV_THERM_TSENSOR);
   gr_busy := oa_mmio_rd32(dev.bar0 + NV_PGRAPH_STATUS) & 1;
 
   tel.valid = true;
   tel.pmc_boot_0 = boot0;
   tel.pmc_boot_42 = boot42;
-  tel.temp_c = (therm_raw >> 14) & 0x1FF;
+  if (therm_raw & 0x20000000) != 0 {
+    tel.temp_c = (therm_raw & 0x0001FFF8) >> 8;
+  } else {
+    enc_raw := oa_mmio_rd32(dev.bar0 + NV_THERM_TEMPENC);
+    tel.temp_c = (enc_raw >> 14) & 0x1FF;
+  }
   tel.pstate = 0;
   tel.gr_busy_samples = cast(u64)gr_busy;
   tel.gr_total_samples = 1;

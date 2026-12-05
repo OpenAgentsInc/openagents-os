@@ -177,6 +177,9 @@ M2_CTRL_GR_CTX_BUF_INFO         :: 0x20800A32;
 M2_CTRL_GPU_PROMOTE_CTX         :: 0x2080012B;
 M2_CTRL_GPFIFO_SCHEDULE         :: 0xA06C0101;
 M2_CTRL_GET_WORK_SUBMIT_TOKEN   :: 0xC36F0108;
+M2_CTRL_PERF_PSTATE             :: 0x20802068;
+M2_CTRL_THERM_EXEC2             :: 0x20808513;
+THERM_OP_READ_SENS              :: 0x00001500;
 
 M2_H_CLIENT                     :: 0xC1000001;
 M2_H_DEVICE                     :: 0xC1000002;
@@ -1510,7 +1513,21 @@ oa_m2_hw_run :: (
     pa_cur := dma_pa + HW_OFF_GRCTX_MEM + gr_off;
     mr := hw_gmmu_map_4k_range(gctx, gmmu_tables, va_cur, pa_cur, npg, GMMU_DATA_AP_SYS_COH, 1);
     if !mr.ok {
-      m2_puts("M2_SILICON_FAIL step=55 (grctx GMMU map failed)\r\n");
+      m2_puts("M2_SILICON_FAIL step=55 (grctx GMMU map failed bi=");
+      m2_put_hex(cast(u64)bi, 2);
+      m2_puts(" id=");
+      m2_put_hex(cast(u64)buf_ids[bi], 2);
+      m2_puts(" sz=");
+      m2_put_hex(exact_sz, 8);
+      m2_puts(" npg=");
+      m2_put_hex(npg, 8);
+      m2_puts(" va=");
+      m2_put_hex(va_cur, 12);
+      m2_puts(" pa=");
+      m2_put_hex(pa_cur, 12);
+      m2_puts(" used=");
+      m2_put_hex(gctx.used_pages, 4);
+      m2_puts(")\r\n");
       return 55;
     }
     gctx = mr.ctx;
@@ -1533,7 +1550,9 @@ oa_m2_hw_run :: (
 
     entry_cnt += 1;
     gr_off += aligned_sz;
-    va_cur += 0x1000000; // +16 MiB stride
+    va_stride := (aligned_sz + 0xFFFFFF) & (U64_MAX_VAL - 0xFFFFFF);
+    if va_stride < 0x1000000 { va_stride = 0x1000000; }
+    va_cur += va_stride; // size-aligned >= 16 MiB stride without VA overlap!
   }
   le_wr32(dma, HW_SCR_PARAMS + 40, entry_cnt);
   if !gpu_tlb_invalidate(bar0, gctx.dma_base) {
@@ -1715,14 +1734,48 @@ oa_m2_hw_run :: (
     }
   }
 
-  // 13. Live silicon telemetry (die temperature, PMC_BOOT_0/42, PGRAPH_STATUS, VRAM)
+  // 13. Live silicon telemetry (die temperature via BAR0 TSENSOR + RM fallback, R610 P-state, PMC_BOOT, VRAM)
   tel := gpu_query_telemetry(dev);
+  pstate_num: u32 = 8;
+  le_wr32(dma, HW_SCR_PARAMS, 0);
+  r_ps := hw_rm_control(rpc, dma, M2_H_CLIENT, M2_H_SUBDEV, M2_CTRL_PERF_PSTATE, HW_SCR_PARAMS, 4);
+  if r_ps.ok {
+    rpc = r_ps.st;
+    pmask := le_rd32_mut(dma, HW_SCR_PARAMS);
+    if pmask != 0 {
+      for bit: 0..<16 {
+        if (pmask & (cast(u32)1 << cast(u32)bit)) != 0 {
+          pstate_num = cast(u32)bit;
+        }
+      }
+    }
+  }
+  tel.pstate = pstate_num;
+  if tel.temp_c == 0 {
+    bytes_zero(dma, HW_SCR_PARAMS, 1432);
+    le_wr32(dma, HW_SCR_PARAMS + 0, 1);
+    le_wr32(dma, HW_SCR_PARAMS + 8, 44);
+    le_wr32(dma, HW_SCR_PARAMS + 20, 1);
+    le_wr32(dma, HW_SCR_PARAMS + 32, THERM_OP_READ_SENS);
+    r_th := hw_rm_control(rpc, dma, dev.internal_client, dev.internal_subdevice, M2_CTRL_THERM_EXEC2, HW_SCR_PARAMS, 1432);
+    if r_th.ok {
+      rpc = r_th.st;
+      if le_rd32_mut(dma, HW_SCR_PARAMS + 28) != 0 && le_rd32_mut(dma, HW_SCR_PARAMS + 24) == 0 {
+        tv := le_rd32_mut(dma, HW_SCR_PARAMS + 40);
+        if tv > 0 {
+          tel.temp_c = ifx tv <= 200 then tv else (tv >> 8);
+        }
+      }
+    }
+  }
   m2_puts("SILICON_SMOKE_256: PASS out[0]=");
   m2_put_hex(cast(u64)le_rd32_mut(dma, out_base), 8);
   m2_puts(" out[255]=");
   m2_put_hex(cast(u64)le_rd32_mut(dma, out_base + 255 * 4), 8);
   m2_puts(" temp_c=");
   m2_put_dec(cast(u64)tel.temp_c);
+  m2_puts(" pstate=P");
+  m2_put_dec(cast(u64)tel.pstate);
   m2_puts(" vram_mb=");
   m2_put_dec(tel.vram_total_bytes >> 20);
   m2_puts(" gr_busy=");
