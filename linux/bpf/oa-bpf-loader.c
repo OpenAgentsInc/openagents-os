@@ -35,6 +35,16 @@ static void on_signal(int sig) {
   g_stop_signal = 1;
 }
 
+static void install_stop_signals(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; /* wake sleep/poll immediately on SIGTERM/SIGINT */
+  (void)sigaction(SIGINT, &sa, NULL);
+  (void)sigaction(SIGTERM, &sa, NULL);
+}
+
 static int libbpf_print_cb(enum libbpf_print_level level, const char *fmt, va_list args) {
   if (level == LIBBPF_DEBUG) {
     return 0;
@@ -262,12 +272,11 @@ static int run_sched_ext(const char *obj_path, bool bench_mode, int nthreads, in
 
   int rc = 0;
   if (!bench_mode) {
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    printf("oa-sched-ext active; waiting for signal to detach...\n");
+    install_stop_signals();
+    printf("oa-sched-ext active; holding struct_ops link until SIGTERM/SIGINT...\n");
     fflush(stdout);
     while (!g_stop_signal) {
-      usleep(100000);
+      usleep(200000);
     }
   } else {
     if (nthreads <= 0) {
@@ -547,9 +556,42 @@ static int run_lsm(const char *obj_path, const char *policy_path, bool verify_mo
     return 1;
   }
 
-  if (policy_path && load_policy_file_into_map(policy_path, bpf_map__fd(grants_map)) != 0) {
-    bpf_object__close(obj);
-    return 1;
+  if (policy_path && *policy_path) {
+    if (load_policy_file_into_map(policy_path, bpf_map__fd(grants_map)) != 0) {
+      bpf_object__close(obj);
+      return 1;
+    }
+  } else {
+    /* Try sibling lsm-policy.kv beside obj_path; otherwise seed safe default domain grants. */
+    char sibling[512];
+    const char *slash = strrchr(obj_path, '/');
+    int loaded_sibling = 0;
+    if (slash && (size_t)(slash - obj_path) + 16 < sizeof(sibling)) {
+      size_t dlen = (size_t)(slash - obj_path);
+      memcpy(sibling, obj_path, dlen);
+      snprintf(sibling + dlen, sizeof(sibling) - dlen, "/lsm-policy.kv");
+      if (access(sibling, R_OK) == 0 &&
+          load_policy_file_into_map(sibling, bpf_map__fd(grants_map)) == 0) {
+        loaded_sibling = 1;
+      }
+    }
+    if (!loaded_sibling) {
+      /* Default fail-closed domain grant masks matching linux/bpf/gen_lsm_policy.coax (workstation). */
+      const uint32_t defaults[5][2] = {
+        { OA_LSM_DOMAIN_HOST_SESSION, 511u },
+        { OA_LSM_DOMAIN_AGENT_HELPER, 479u },
+        { OA_LSM_DOMAIN_PYLON_WORKER, 324u },
+        { OA_LSM_DOMAIN_RESTRICTED_SERVICE, 341u },
+        { OA_LSM_DOMAIN_UNTRUSTED_APP, 324u },
+      };
+      int gfd = bpf_map__fd(grants_map);
+      for (int i = 0; i < 5; i++) {
+        uint32_t dom = defaults[i][0];
+        uint32_t mask = defaults[i][1];
+        (void)bpf_map_update_elem(gfd, &dom, &mask, BPF_ANY);
+      }
+      printf("LSM_POLICY_LOADED defaults=5\n");
+    }
   }
 
   const char *prog_names[3] = {
@@ -583,13 +625,19 @@ static int run_lsm(const char *obj_path, const char *policy_path, bool verify_mo
 
   int rc = 0;
   if (!verify_mode) {
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    printf("oa-lsm active; streaming denial ringbuf until signal...\n");
+    install_stop_signals();
+    printf("oa-lsm active; streaming denial ringbuf until SIGTERM/SIGINT...\n");
     fflush(stdout);
     while (!g_stop_signal) {
-      (void)ring_buffer__poll(rb, 100);
+      int pr = ring_buffer__poll(rb, 250);
+      if (pr < 0 && pr != -EINTR) {
+        fprintf(stderr, "oa-lsm: ring_buffer__poll error %d\n", pr);
+        rc = 1;
+        break;
+      }
     }
+    printf("LSM_DETACHING\n");
+    fflush(stdout);
   } else {
     (void)mkdir("/tmp/oa-workspace", 0755);
     if (write_text_file("/tmp/oa-protected-signer-key", "SEALED_NOSTR_KEY_MATERIAL\n", 0644) != 0 ||
@@ -842,12 +890,17 @@ static void usage(const char *argv0) {
           "  %s vm-init\n"
           "  %s verify-sched-ext <oa_sched_ext.bpf.o> [--threads N] [--frames F]\n"
           "  %s attach-sched-ext <oa_sched_ext.bpf.o>\n"
+          "  %s --serve-sched-ext <oa_sched_ext.bpf.o>\n"
           "  %s verify-lsm <oa_lsm.bpf.o> --policy <lsm-policy.kv>\n"
-          "  %s attach-lsm <oa_lsm.bpf.o> --policy <lsm-policy.kv>\n",
-          argv0, argv0, argv0, argv0, argv0);
+          "  %s attach-lsm <oa_lsm.bpf.o> [--policy <lsm-policy.kv>]\n"
+          "  %s --serve-lsm <oa_lsm.bpf.o> [--policy <lsm-policy.kv>]\n",
+          argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  setvbuf(stderr, NULL, _IOLBF, 0);
+
   if (argc >= 2 && strcmp(argv[1], "vm-init") == 0) {
     libbpf_set_print(libbpf_print_cb);
     bump_memlock_rlimit();
@@ -863,27 +916,37 @@ int main(int argc, char **argv) {
   const char *cmd = argv[1];
   const char *obj_path = argv[2];
 
-  if (strcmp(cmd, "verify-sched-ext") == 0 || strcmp(cmd, "attach-sched-ext") == 0) {
+  if (strcmp(cmd, "verify-sched-ext") == 0 ||
+      strcmp(cmd, "attach-sched-ext") == 0 ||
+      strcmp(cmd, "--serve-sched-ext") == 0) {
     int nthreads = 0;
     int frames = 120;
+    bool bench = (strcmp(cmd, "verify-sched-ext") == 0);
     for (int i = 3; i < argc; i++) {
       if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
         nthreads = atoi(argv[++i]);
       } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
         frames = atoi(argv[++i]);
+      } else if (strcmp(argv[i], "--attach-daemon") == 0) {
+        bench = false;
       }
     }
-    return run_sched_ext(obj_path, strcmp(cmd, "verify-sched-ext") == 0, nthreads, frames);
+    return run_sched_ext(obj_path, bench, nthreads, frames);
   }
 
-  if (strcmp(cmd, "verify-lsm") == 0 || strcmp(cmd, "attach-lsm") == 0) {
+  if (strcmp(cmd, "verify-lsm") == 0 ||
+      strcmp(cmd, "attach-lsm") == 0 ||
+      strcmp(cmd, "--serve-lsm") == 0) {
     const char *policy_path = NULL;
+    bool verify = (strcmp(cmd, "verify-lsm") == 0);
     for (int i = 3; i < argc; i++) {
       if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) {
         policy_path = argv[++i];
+      } else if (strcmp(argv[i], "--attach-daemon") == 0) {
+        verify = false;
       }
     }
-    return run_lsm(obj_path, policy_path, strcmp(cmd, "verify-lsm") == 0);
+    return run_lsm(obj_path, policy_path, verify);
   }
 
   usage(argv[0]);

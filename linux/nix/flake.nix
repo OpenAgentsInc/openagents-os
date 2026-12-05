@@ -33,6 +33,51 @@
         ];
       };
 
+      mkWorkstationBundle = { pkgs ? nixpkgs.legacyPackages.${system}, bundleDir, version ? "1.0.0" }:
+        import ./pkgs/mk-workstation-bundle.nix { inherit pkgs bundleDir version; };
+
+      evalStubBundle = import ./pkgs/mk-eval-stub-bundle.nix { inherit pkgs; };
+
+      workstationFullSystem = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.openagents-os
+          evalBase
+          {
+            openagentsOs = {
+              enable = true;
+              hostFile = ./fixtures/workstation.json;
+              services = {
+                package = evalStubBundle;
+                signer.enable = true;
+                cpuLimits.enable = true;
+                gpuLimits.enable = true;
+                updater.enable = true;
+                schedExt.enable = true;
+                lsm.enable = true;
+                vmm.enable = true;
+                desktop.enable = true;
+              };
+            };
+          }
+        ];
+      };
+
+      badServiceNoPkgSystem = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.openagents-os
+          evalBase
+          {
+            openagentsOs = {
+              enable = true;
+              hostFile = ./fixtures/workstation.json;
+              services.signer.enable = true;
+            };
+          }
+        ];
+      };
+
       workstationSystem = lib.nixosSystem {
         inherit system;
         modules = [
@@ -243,7 +288,7 @@
     in
     {
       lib = {
-        inherit mkApplianceSystem;
+        inherit mkApplianceSystem mkWorkstationBundle;
       };
 
       nixosModules = {
@@ -256,6 +301,7 @@
       nixosConfigurations = {
         example-build-host = buildHostSystem;
         example-workstation = workstationSystem;
+        example-workstation-full = workstationFullSystem;
         example-dual-boot = dualBootSystem;
         openagents-os-appliance = applianceWorkstationSystem;
         openagents-os-appliance-build-host = applianceBuildHostSystem;
@@ -282,6 +328,49 @@
           jq -e '.profile == "workstation" and .hostname == "example-workstation"' "$out/host.json" >/dev/null
           jq -e '(.screens | length) == 2 and .screens[0].name == "DP-1" and .screens[0].rotation == 0 and .screens[1].name == "HDMI-A-1" and .screens[1].rotation == 90' "$out/screens.json" >/dev/null
         '';
+
+        eval-workstation-services =
+          let
+            wsCfg = workstationFullSystem.config;
+            pilotGroups = wsCfg.users.users.pilot.extraGroups;
+          in
+          mkEvalCheck "eval-workstation-services" workstationFullSystem ''
+            jq -e '.profile == "workstation" and .hostname == "example-workstation"' "$out/host.json" >/dev/null
+
+            # Every OpenAgents OS workstation unit is declared with NoNewPrivileges=true
+            for unit_check in \
+              "${lib.boolToString (builtins.hasAttr "oa-signer" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-signer.serviceConfig.NoNewPrivileges or false)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-cpu-limits" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-cpu-limits.serviceConfig.NoNewPrivileges or false)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-gpu-limits" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-gpu-limits.serviceConfig.NoNewPrivileges or false)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-update" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-update.serviceConfig.NoNewPrivileges or false)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-update" wsCfg.systemd.timers)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-sched-ext" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-sched-ext.serviceConfig.NoNewPrivileges or false)}" \
+              "${lib.boolToString (builtins.hasAttr "oa-lsm" wsCfg.systemd.services)}" \
+              "${lib.boolToString (wsCfg.systemd.services.oa-lsm.serviceConfig.NoNewPrivileges or false)}"; do
+              test "$unit_check" = "true"
+            done
+
+            # Desktop session, TPM2, Xwayland, PipeWire, keymap, and group membership
+            test "${wsCfg.services.getty.autologinUser}" = "pilot"
+            test "${lib.boolToString wsCfg.security.tpm2.enable}" = "true"
+            test "${lib.boolToString wsCfg.programs.xwayland.enable}" = "true"
+            test "${lib.boolToString wsCfg.services.pipewire.enable}" = "true"
+            test "${lib.boolToString (builtins.hasAttr "openagents-os/compositor-us.xkb" wsCfg.environment.etc)}" = "true"
+            test "${lib.boolToString (builtins.hasAttr "openagents-os/foot.ini" wsCfg.environment.etc)}" = "true"
+            test "${lib.boolToString (builtins.elem "input" pilotGroups)}" = "true"
+            test "${lib.boolToString (builtins.elem "video" pilotGroups)}" = "true"
+            test "${lib.boolToString (builtins.elem "render" pilotGroups)}" = "true"
+            test "${lib.boolToString (builtins.elem "kvm" pilotGroups)}" = "true"
+            test "${lib.boolToString (builtins.elem "openagents-signer" pilotGroups)}" = "true"
+
+            # Negative assertion: enabling a service without package fails closed
+            test "${toString (builtins.length (failedAssertionsOf badServiceNoPkgSystem))}" -ge 1
+          '';
 
         eval-dual-boot-specialisation =
           let

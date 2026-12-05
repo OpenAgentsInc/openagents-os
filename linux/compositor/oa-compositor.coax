@@ -77,6 +77,9 @@ oa_drm_head_conn :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_crtc :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_fb :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_name :: (i: int, out: [] u8) -> int #foreign #effects(all);
+oa_drm_begin_frame :: (i: int) -> int #foreign #effects(all);
+oa_drm_blit_shm :: (i: int, pool_fd: int, pool_size: int, offset: int, stride: int, buf_w: int, buf_h: int, dst_x: int, dst_y: int, dst_w: int, dst_h: int, quarter: int, focused: int) -> int #foreign #effects(all);
+oa_drm_draw_cursor :: (i: int, lx: int, ly: int, quarter: int) -> int #foreign #effects(all);
 oa_drm_present_head :: (i: int) -> int #foreign #effects(all);
 oa_drm_drop_master :: () -> int #foreign #effects(all);
 oa_drm_set_master :: () -> int #foreign #effects(all);
@@ -95,6 +98,8 @@ oa_in_type :: (i: int) -> int #foreign #effects(all);
 oa_in_code :: (i: int) -> int #foreign #effects(all);
 oa_in_value :: (i: int) -> int #foreign #effects(all);
 oa_in_close :: () -> int #foreign #effects(all);
+oa_in_count :: () -> int #foreign #effects(all);
+oa_spawn_cmd :: (cmd: [] u8, wl_socket: [] u8, x_display: int) -> int #foreign #effects(all);
 
 oa_xwayland_start :: (wl_socket: [] u8) -> int #foreign #effects(all);
 oa_xwayland_display :: () -> int #foreign #effects(all);
@@ -185,6 +190,9 @@ WlBuf :: struct {
   client: int;
   wl_id: int;
   is_dmabuf: bool;
+  pool_idx: int;
+  offset: int;
+  stride: int;
   dma_slot: int;
   dma_gen: int;
   gpu_slot: int;
@@ -224,6 +232,8 @@ CompSurf :: struct {
   is_virtio_gpu: bool;
   w: int;
   h: int;
+  cfg_w: int;
+  cfg_h: int;
   mapped: bool;
   title: [64] u8;
   nt: int;
@@ -266,6 +276,17 @@ Comp :: struct {
   phys_buttons: [8] bool;
   esc_down: bool;
   esc_down_since_ms: int;
+  mods_depressed: int;
+  kbd_focused_client: int;
+  kbd_focused_surf_wl: int;
+  ptr_focused_client: int;
+  ptr_focused_surf_wl: int;
+  dirty_scanout: bool;
+  chords_handled: int;
+  term_cmd: [256] u8;
+  n_term_cmd: int;
+  browser_cmd: [256] u8;
+  n_browser_cmd: int;
 
   // Pointer position (clamped to exact monitor union)
   px: int;
@@ -463,6 +484,156 @@ wl_send_xdg_configure :: (c: [] Comp, h: int, xdg_id: int, top_id: int, w: int, 
   }
 }
 
+wl_send_toplevel_close :: (h: int, top_id: int) {
+  if top_id <= 0 { return; }
+  m: [12] u8;
+  _ = wl_wr32(m[..], 0, top_id);
+  _ = wl_wr32(m[..], 4, (8 << 16) | 1); // xdg_toplevel.close (op 1)
+  _ = oa_wl_send(h, m[0..<8], -1);
+}
+
+wl_send_kbd_leave :: (c: [] Comp, ci: int, surf_wl_id: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  kid := c[0].clients[ci].kbd_id;
+  if kid <= 0 || surf_wl_id <= 0 { return; }
+  m: [16] u8;
+  _ = wl_wr32(m[..], 0, kid);
+  _ = wl_wr32(m[..], 4, (16 << 16) | 2); // wl_keyboard.leave (op 2)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, surf_wl_id);
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<16], -1);
+}
+
+wl_send_kbd_enter :: (c: [] Comp, ci: int, surf_wl_id: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  kid := c[0].clients[ci].kbd_id;
+  if kid <= 0 || surf_wl_id <= 0 { return; }
+  m: [20] u8;
+  _ = wl_wr32(m[..], 0, kid);
+  _ = wl_wr32(m[..], 4, (20 << 16) | 1); // wl_keyboard.enter (op 1): serial, surface, keys[]
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, surf_wl_id);
+  _ = wl_wr32(m[..], 16, 0); // empty pressed-keys array
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<20], -1);
+}
+
+wl_send_kbd_modifiers :: (c: [] Comp, ci: int, depressed: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  kid := c[0].clients[ci].kbd_id;
+  if kid <= 0 { return; }
+  m: [28] u8;
+  _ = wl_wr32(m[..], 0, kid);
+  _ = wl_wr32(m[..], 4, (28 << 16) | 4); // wl_keyboard.modifiers (op 4)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, depressed);
+  _ = wl_wr32(m[..], 16, 0); // latched
+  _ = wl_wr32(m[..], 20, 0); // locked
+  _ = wl_wr32(m[..], 24, 0); // group
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<28], -1);
+}
+
+wl_send_kbd_key :: (c: [] Comp, ci: int, now_ms: int, keycode: int, down: bool) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  kid := c[0].clients[ci].kbd_id;
+  if kid <= 0 { return; }
+  m: [24] u8;
+  _ = wl_wr32(m[..], 0, kid);
+  _ = wl_wr32(m[..], 4, (24 << 16) | 3); // wl_keyboard.key (op 3)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, now_ms & 2147483647);
+  _ = wl_wr32(m[..], 16, keycode);
+  _ = wl_wr32(m[..], 20, ifx down then 1 else 0);
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<24], -1);
+}
+
+wl_send_ptr_frame :: (c: [] Comp, ci: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 || pid >= COMP_OBJS || c[0].clients[ci].objs[pid].ver < 5 { return; }
+  m: [12] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (8 << 16) | 5); // wl_pointer.frame (op 5)
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<8], -1);
+}
+
+wl_send_ptr_leave :: (c: [] Comp, ci: int, surf_wl_id: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 || surf_wl_id <= 0 { return; }
+  m: [16] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (16 << 16) | 1); // wl_pointer.leave (op 1)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, surf_wl_id);
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<16], -1);
+  wl_send_ptr_frame(c, ci);
+}
+
+wl_send_ptr_enter :: (c: [] Comp, ci: int, surf_wl_id: int, lx: int, ly: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 || surf_wl_id <= 0 { return; }
+  m: [24] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (24 << 16) | 0); // wl_pointer.enter (op 0)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, surf_wl_id);
+  _ = wl_wr32(m[..], 16, lx << 8);
+  _ = wl_wr32(m[..], 20, ly << 8);
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<24], -1);
+  wl_send_ptr_frame(c, ci);
+}
+
+wl_send_ptr_motion :: (c: [] Comp, ci: int, now_ms: int, lx: int, ly: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 { return; }
+  m: [20] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (20 << 16) | 2); // wl_pointer.motion (op 2)
+  _ = wl_wr32(m[..], 8, now_ms & 2147483647);
+  _ = wl_wr32(m[..], 12, lx << 8);
+  _ = wl_wr32(m[..], 16, ly << 8);
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<20], -1);
+  wl_send_ptr_frame(c, ci);
+}
+
+wl_send_ptr_button :: (c: [] Comp, ci: int, now_ms: int, button: int, down: bool) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 { return; }
+  m: [24] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (24 << 16) | 3); // wl_pointer.button (op 3)
+  _ = wl_wr32(m[..], 8, c[0].serial);
+  _ = wl_wr32(m[..], 12, now_ms & 2147483647);
+  _ = wl_wr32(m[..], 16, button);
+  _ = wl_wr32(m[..], 20, ifx down then 1 else 0);
+  c[0].serial += 1;
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<24], -1);
+  wl_send_ptr_frame(c, ci);
+}
+
+wl_send_ptr_axis :: (c: [] Comp, ci: int, now_ms: int, axis: int, val_24_8: int) {
+  if ci < 0 || ci >= COMP_CLIENTS || !c[0].clients[ci].used { return; }
+  pid := c[0].clients[ci].ptr_id;
+  if pid <= 0 { return; }
+  m: [20] u8;
+  _ = wl_wr32(m[..], 0, pid);
+  _ = wl_wr32(m[..], 4, (20 << 16) | 4); // wl_pointer.axis (op 4)
+  _ = wl_wr32(m[..], 8, now_ms & 2147483647);
+  _ = wl_wr32(m[..], 12, axis);
+  _ = wl_wr32(m[..], 16, val_24_8);
+  _ = oa_wl_send(c[0].clients[ci].h, m[0..<20], -1);
+  wl_send_ptr_frame(c, ci);
+}
+
 wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int, ver: int) {
   if head_idx < 0 || head_idx >= c[0].top[0].nheads { return; }
   hd := c[0].top[0].heads[head_idx];
@@ -595,6 +766,14 @@ comp_load_default_keymap :: (c: [] Comp, path: string) {
   c[0].keymap[n] = 0;
 }
 
+comp_load_env_cmd :: (name: string, fallback: string, out: [] u8) -> int {
+  nb: [64] u8;
+  nn := c_str_buf(name, nb[..]);
+  got := oa_getenv(nb[0..<nn], out);
+  if got > 0 { return got; }
+  return c_str_buf(fallback, out);
+}
+
 comp_init :: (c: [] Comp) {
   c[0] = Comp.{
     session = 1,
@@ -603,6 +782,10 @@ comp_init :: (c: [] Comp) {
     vt_active_num = 1,
     drm_master = true,
     focused_surf = -1,
+    kbd_focused_client = -1,
+    kbd_focused_surf_wl = 0,
+    ptr_focused_client = -1,
+    ptr_focused_surf_wl = 0,
     next_rev = 1,
     serial = 1,
     xw_client = -1,
@@ -612,6 +795,8 @@ comp_init :: (c: [] Comp) {
   wm_new(c[0].wm[..]);
   dma_pool_init(c[0].dma[..]);
   comp_load_default_keymap(c, "");
+  c[0].n_term_cmd = comp_load_env_cmd("OA_TERMINAL", "foot", c[0].term_cmd[..]);
+  c[0].n_browser_cmd = comp_load_env_cmd("OA_BROWSER", "google-chrome-stable", c[0].browser_cmd[..]);
 }
 
 comp_sync_wm_screens :: (c: [] Comp) {
@@ -696,7 +881,300 @@ comp_move_pointer :: (c: [] Comp, nx: int, ny: int, is_physical: bool) -> ScClam
   c[0].px = res.x;
   c[0].py = res.y;
   c[0].phead = res.head;
+  c[0].dirty_scanout = true;
   return res;
+}
+
+// ---- Daily-driver keybindings, tiled layout sync, Wayland focus/input delivery & SHM scanout ----
+
+ChordAction :: enum u8 {
+  none = 0;
+  launch_terminal = 1;
+  launch_browser = 2;
+  close_focused = 3;
+  switch_desk = 4;
+  move_to_desk = 5;
+  toggle_fullscreen = 6;
+  flip_split = 7;
+  focus_left = 8;
+  focus_right = 9;
+  focus_up = 10;
+  focus_down = 11;
+  toggle_presentation = 12;
+  toggle_record = 13;
+  toggle_hands = 14;
+  toggle_dictate = 15;
+}
+
+// Pure daily-driver Super+* chord matcher (evdev keycodes).
+comp_match_chord :: (super_down: bool, shift_down: bool, keycode: int) -> ChordAction {
+  if !super_down { return ChordAction.none; }
+  if keycode == 28 { return ChordAction.launch_terminal; } // KEY_ENTER
+  if keycode == 48 { return ChordAction.launch_browser; }  // KEY_B
+  if keycode == 16 { return ChordAction.close_focused; }   // KEY_Q
+  if keycode >= 2 && keycode <= 10 {                       // KEY_1..KEY_9
+    return ifx shift_down then ChordAction.move_to_desk else ChordAction.switch_desk;
+  }
+  if keycode == 33 { return ChordAction.toggle_fullscreen; }   // KEY_F
+  if keycode == 36 { return ChordAction.flip_split; }          // KEY_J
+  if keycode == 105 { return ChordAction.focus_left; }         // KEY_LEFT
+  if keycode == 106 { return ChordAction.focus_right; }        // KEY_RIGHT
+  if keycode == 103 { return ChordAction.focus_up; }           // KEY_UP
+  if keycode == 108 { return ChordAction.focus_down; }         // KEY_DOWN
+  if keycode == 25 { return ChordAction.toggle_presentation; } // KEY_P
+  if keycode == 19 { return ChordAction.toggle_record; }       // KEY_R
+  if keycode == 35 { return ChordAction.toggle_hands; }        // KEY_H
+  if keycode == 32 { return ChordAction.toggle_dictate; }      // KEY_D
+  return ChordAction.none;
+}
+
+comp_calc_mods :: (c: Comp) -> int {
+  m := 0;
+  if c.phys_keys[42] || c.phys_keys[54] { m |= 1; }   // Shift
+  if c.phys_keys[29] || c.phys_keys[97] { m |= 4; }   // Ctrl
+  if c.phys_keys[56] || c.phys_keys[100] { m |= 8; }  // Alt
+  if c.phys_keys[125] || c.phys_keys[126] { m |= 64; } // Super/Mod4
+  return m;
+}
+
+comp_spawn_str :: (c: [] Comp, cmd: string) {
+  if cmd.count <= 0 { return; }
+  cb: [1024] u8;
+  cn := c_str_buf(cmd, cb[..]);
+  _ = oa_spawn_cmd(cb[0..<cn], c[0].wl_sock[0..<c[0].n_wl_sock], c[0].xw_display);
+}
+
+comp_sync_kbd_focus :: (c: [] Comp) {
+  fwin := wm_focus(c[0].wm[..]);
+  s_idx := ifx fwin > 0 && fwin < 256 then c[0].win_surf[fwin] else -1;
+  if s_idx >= 0 && (!c[0].surfs[s_idx].used || !c[0].surfs[s_idx].mapped) { s_idx = -1; }
+  if s_idx != c[0].focused_surf {
+    c[0].focused_surf = s_idx;
+    _ = dc_on_focus_change(c[0].ctrl[..], s_idx);
+  }
+  want_ci := ifx s_idx >= 0 then c[0].surfs[s_idx].client else -1;
+  want_wl := ifx s_idx >= 0 then c[0].surfs[s_idx].wl_id else 0;
+  if want_ci == c[0].kbd_focused_client && want_wl == c[0].kbd_focused_surf_wl { return; }
+  if c[0].kbd_focused_client >= 0 && c[0].kbd_focused_surf_wl > 0 {
+    wl_send_kbd_leave(c, c[0].kbd_focused_client, c[0].kbd_focused_surf_wl);
+  }
+  c[0].kbd_focused_client = want_ci;
+  c[0].kbd_focused_surf_wl = want_wl;
+  if want_ci >= 0 && want_wl > 0 {
+    wl_send_kbd_enter(c, want_ci, want_wl);
+    wl_send_kbd_modifiers(c, want_ci, c[0].mods_depressed);
+  }
+}
+
+comp_sync_layout_and_focus :: (c: [] Comp) {
+  tiles: [WM_WINS] WmTile;
+  for si: 0..<c[0].wm[0].ns {
+    sc := c[0].wm[0].screens[si];
+    sw := ifx sc.w > 0 then sc.w else 1920;
+    sh := ifx sc.h > 0 then sc.h else 1080;
+    nt := wm_tiles_on(c[0].wm[..], si, tiles[..]);
+    for ti: 0..<nt {
+      wid := tiles[ti].id;
+      if wid <= 0 || wid >= 256 { continue; }
+      s_idx := c[0].win_surf[wid];
+      if s_idx < 0 || !c[0].surfs[s_idx].used { continue; }
+      pw := cast(int) (tiles[ti].rect.w * cast(f32) sw + 0.5);
+      ph := cast(int) (tiles[ti].rect.h * cast(f32) sh + 0.5);
+      if pw < 64 { pw = 64; }
+      if ph < 64 { ph = 64; }
+      ci := c[0].surfs[s_idx].client;
+      if ci >= 0 && ci < COMP_CLIENTS && c[0].clients[ci].used && c[0].surfs[s_idx].xdg_id > 0 && c[0].surfs[s_idx].top_id > 0 {
+        if !c[0].surfs[s_idx].configured || c[0].surfs[s_idx].cfg_w != pw || c[0].surfs[s_idx].cfg_h != ph {
+          c[0].surfs[s_idx].configured = true;
+          c[0].surfs[s_idx].cfg_w = pw;
+          c[0].surfs[s_idx].cfg_h = ph;
+          wl_send_xdg_configure(c, c[0].clients[ci].h, c[0].surfs[s_idx].xdg_id, c[0].surfs[s_idx].top_id, pw, ph);
+        }
+      }
+    }
+  }
+  comp_sync_kbd_focus(c);
+  c[0].dirty_scanout = true;
+}
+
+comp_close_surface :: (c: [] Comp, s_idx: int, send_xdg_close: bool) {
+  if s_idx < 0 || s_idx >= COMP_SURFS || !c[0].surfs[s_idx].used { return; }
+  ci := c[0].surfs[s_idx].client;
+  top_id := c[0].surfs[s_idx].top_id;
+  wid := c[0].surfs[s_idx].win_id;
+  if send_xdg_close && ci >= 0 && ci < COMP_CLIENTS && c[0].clients[ci].used && top_id > 0 {
+    wl_send_toplevel_close(c[0].clients[ci].h, top_id);
+  }
+  if c[0].kbd_focused_client == ci && c[0].kbd_focused_surf_wl == c[0].surfs[s_idx].wl_id {
+    wl_send_kbd_leave(c, ci, c[0].surfs[s_idx].wl_id);
+    c[0].kbd_focused_client = -1;
+    c[0].kbd_focused_surf_wl = 0;
+  }
+  if c[0].ptr_focused_client == ci && c[0].ptr_focused_surf_wl == c[0].surfs[s_idx].wl_id {
+    wl_send_ptr_leave(c, ci, c[0].surfs[s_idx].wl_id);
+    c[0].ptr_focused_client = -1;
+    c[0].ptr_focused_surf_wl = 0;
+  }
+  if wid > 0 && wid < 256 {
+    wm_close(c[0].wm[..], wid);
+    c[0].win_surf[wid] = -1;
+  }
+  c[0].surfs[s_idx].used = false;
+  c[0].surfs[s_idx].mapped = false;
+  if c[0].focused_surf == s_idx { c[0].focused_surf = -1; }
+  comp_sync_layout_and_focus(c);
+}
+
+comp_composite_heads :: (c: [] Comp) {
+  if !c[0].use_screen || !c[0].drm_master || !c[0].dirty_scanout { return; }
+  c[0].dirty_scanout = false;
+  nh := oa_drm_head_count();
+  tiles: [WM_WINS] WmTile;
+  for hi: 0..<nh {
+    if hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { continue; }
+    hd := c[0].top[0].heads[hi];
+    nt := wm_tiles_on(c[0].wm[..], hi, tiles[..]);
+    has_direct_dma := false;
+    for ti: 0..<nt {
+      wid := tiles[ti].id;
+      if wid <= 0 || wid >= 256 { continue; }
+      si := c[0].win_surf[wid];
+      if si >= 0 && c[0].surfs[si].used && c[0].surfs[si].cur_buf >= 0 {
+        bi := c[0].surfs[si].cur_buf;
+        if bi < COMP_BUFS && c[0].bufs[bi].used && c[0].bufs[bi].is_dmabuf { has_direct_dma = true; }
+      }
+    }
+    if has_direct_dma { continue; }
+    if oa_drm_begin_frame(hi) != 0 { continue; }
+    for ti: 0..<nt {
+      wid := tiles[ti].id;
+      if wid <= 0 || wid >= 256 { continue; }
+      si := c[0].win_surf[wid];
+      if si < 0 || !c[0].surfs[si].used { continue; }
+      bi := c[0].surfs[si].cur_buf;
+      if bi < 0 || bi >= COMP_BUFS || !c[0].bufs[bi].used || c[0].bufs[bi].is_dmabuf { continue; }
+      pidx := c[0].bufs[bi].pool_idx;
+      if pidx < 0 || pidx >= COMP_POOLS || !c[0].pools[pidx].used { continue; }
+      dx := cast(int) (tiles[ti].rect.x * cast(f32) hd.stood_w + 0.5);
+      dy := cast(int) (tiles[ti].rect.y * cast(f32) hd.stood_h + 0.5);
+      dw := cast(int) (tiles[ti].rect.w * cast(f32) hd.stood_w + 0.5);
+      dh := cast(int) (tiles[ti].rect.h * cast(f32) hd.stood_h + 0.5);
+      _ = oa_drm_blit_shm(
+        hi, c[0].pools[pidx].fd, c[0].pools[pidx].size,
+        c[0].bufs[bi].offset, c[0].bufs[bi].stride,
+        c[0].bufs[bi].w, c[0].bufs[bi].h,
+        dx, dy, dw, dh, hd.quarter,
+        ifx c[0].focused_surf == si then 1 else 0
+      );
+    }
+    if c[0].phead == hi {
+      _ = oa_drm_draw_cursor(hi, c[0].px - hd.x, c[0].py - hd.y, hd.quarter);
+    }
+    _ = oa_drm_present_head(hi);
+  }
+}
+
+comp_dispatch_chord :: (c: [] Comp, act: ChordAction, keycode: int) {
+  c[0].chords_handled += 1;
+  if act == ChordAction.launch_terminal {
+    comp_spawn_str(c, cast(string) c[0].term_cmd[0..<c[0].n_term_cmd]);
+  } else if act == ChordAction.launch_browser {
+    comp_spawn_str(c, cast(string) c[0].browser_cmd[0..<c[0].n_browser_cmd]);
+  } else if act == ChordAction.close_focused {
+    if c[0].focused_surf >= 0 { comp_close_surface(c, c[0].focused_surf, true); }
+  } else if act == ChordAction.switch_desk {
+    wm_switch_workspace(c[0].wm[..], keycode - 2);
+    comp_sync_layout_and_focus(c);
+  } else if act == ChordAction.move_to_desk {
+    wm_movetoworkspace(c[0].wm[..], keycode - 2);
+    comp_sync_layout_and_focus(c);
+  } else if act == ChordAction.toggle_fullscreen {
+    wm_fullscreen(c[0].wm[..]);
+    comp_sync_layout_and_focus(c);
+  } else if act == ChordAction.flip_split {
+    wm_togglesplit(c[0].wm[..]);
+    comp_sync_layout_and_focus(c);
+  } else if act == ChordAction.focus_left {
+    wm_movefocus(c[0].wm[..], WM_LEFT);
+    comp_sync_kbd_focus(c);
+    c[0].dirty_scanout = true;
+  } else if act == ChordAction.focus_right {
+    wm_movefocus(c[0].wm[..], WM_RIGHT);
+    comp_sync_kbd_focus(c);
+    c[0].dirty_scanout = true;
+  } else if act == ChordAction.focus_up {
+    wm_movefocus(c[0].wm[..], WM_UP);
+    comp_sync_kbd_focus(c);
+    c[0].dirty_scanout = true;
+  } else if act == ChordAction.focus_down {
+    wm_movefocus(c[0].wm[..], WM_DOWN);
+    comp_sync_kbd_focus(c);
+    c[0].dirty_scanout = true;
+  } else if act == ChordAction.toggle_presentation {
+    comp_spawn_str(c, "oa-presentation-mode toggle");
+  } else if act == ChordAction.toggle_record {
+    comp_spawn_str(c, "oa-screen-record toggle");
+  } else if act == ChordAction.toggle_hands {
+    comp_spawn_str(c, "oa-hands toggle");
+  } else if act == ChordAction.toggle_dictate {
+    comp_spawn_str(c, "oa-dictate toggle");
+  }
+}
+
+comp_tick_escape :: (c: [] Comp, now_ms: int) -> EscapeAction {
+  if !c[0].esc_down { return EscapeAction.none; }
+  held := now_ms - c[0].esc_down_since_ms;
+  esc := ctrl_escape_hatch(false, false, CTRL_ESC_KEYCODE, held);
+  if esc == EscapeAction.abort_session {
+    for i: 0..<256 { c[0].phys_keys[i] = false; }
+    for b: 0..<8 { c[0].phys_buttons[b] = false; }
+    c[0].esc_down = false;
+    c[0].esc_down_since_ms = 0;
+    c[0].mods_depressed = 0;
+    _ = dc_release(c[0].ctrl[..], CtrlLeaseVerdict.physical_input);
+    c[0].aborted_by_escape = true;
+    c[0].running = false;
+    return esc;
+  }
+  return EscapeAction.none;
+}
+
+comp_handle_phys_pointer :: (c: [] Comp, dx: int, dy: int, now_ms: int) {
+  res := comp_move_pointer(c, c[0].px + dx, c[0].py + dy, true);
+  hi := res.head;
+  if hi < 0 || hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { return; }
+  hd := c[0].top[0].heads[hi];
+  lx := res.x - hd.x;
+  ly := res.y - hd.y;
+  nx := ifx hd.stood_w > 0 then cast(f32) lx / cast(f32) hd.stood_w else 0.0;
+  ny := ifx hd.stood_h > 0 then cast(f32) ly / cast(f32) hd.stood_h else 0.0;
+  c[0].wm[0].screen = hi;
+  wid := wm_focus_at(c[0].wm[..], nx, ny);
+  comp_sync_kbd_focus(c);
+  if wid <= 0 || wid >= 256 { return; }
+  s_idx := c[0].win_surf[wid];
+  if s_idx < 0 || !c[0].surfs[s_idx].used { return; }
+  ci := c[0].surfs[s_idx].client;
+  wl_id := c[0].surfs[s_idx].wl_id;
+  if ci < 0 || wl_id <= 0 { return; }
+  if ci != c[0].ptr_focused_client || wl_id != c[0].ptr_focused_surf_wl {
+    if c[0].ptr_focused_client >= 0 && c[0].ptr_focused_surf_wl > 0 {
+      wl_send_ptr_leave(c, c[0].ptr_focused_client, c[0].ptr_focused_surf_wl);
+    }
+    c[0].ptr_focused_client = ci;
+    c[0].ptr_focused_surf_wl = wl_id;
+    wl_send_ptr_enter(c, ci, wl_id, lx, ly);
+  }
+  wl_send_ptr_motion(c, ci, now_ms, lx, ly);
+}
+
+comp_handle_phys_button :: (c: [] Comp, btn_code: int, down: bool, now_ms: int) {
+  _ = dc_on_physical_input(c[0].ctrl[..]);
+  bidx := btn_code - 272;
+  if bidx >= 0 && bidx < 8 { c[0].phys_buttons[bidx] = down; }
+  if c[0].ptr_focused_client >= 0 {
+    wl_send_ptr_button(c, c[0].ptr_focused_client, now_ms, btn_code, down);
+  }
 }
 
 // VT-switch DRM master drop & reacquire with full key-state reset (0 stuck keys!).
@@ -711,10 +1189,17 @@ comp_vt_switch_event :: (c: [] Comp, ev: VtEvent, target_vt: int) -> VtOutcome {
   for b: 0..<8 { c[0].phys_buttons[b] = false; }
   c[0].esc_down = false;
   c[0].esc_down_since_ms = 0;
+  c[0].mods_depressed = 0;
+  if c[0].kbd_focused_client >= 0 && c[0].kbd_focused_surf_wl > 0 && !outcome.drm_master {
+    wl_send_kbd_leave(c, c[0].kbd_focused_client, c[0].kbd_focused_surf_wl);
+    c[0].kbd_focused_client = -1;
+    c[0].kbd_focused_surf_wl = 0;
+  }
   _ = dc_release(c[0].ctrl[..], CtrlLeaseVerdict.physical_input);
 
   if outcome.drm_master {
     _ = oa_drm_set_master();
+    c[0].dirty_scanout = true;
   } else {
     _ = oa_drm_drop_master();
   }
@@ -722,6 +1207,7 @@ comp_vt_switch_event :: (c: [] Comp, ev: VtEvent, target_vt: int) -> VtOutcome {
   c[0].drm_master = outcome.drm_master;
   if target_vt > 0 && desk_vt_valid(target_vt) { c[0].vt_active_num = target_vt; }
   c[0].vt_switches += 1;
+  if outcome.drm_master { comp_sync_kbd_focus(c); }
   return outcome;
 }
 
@@ -742,6 +1228,8 @@ comp_handle_phys_key :: (c: [] Comp, keycode: int, down: bool, now_ms: int) -> E
 
   ctrl_down := c[0].phys_keys[29] || c[0].phys_keys[97];
   alt_down := c[0].phys_keys[56] || c[0].phys_keys[100];
+  super_down := c[0].phys_keys[125] || c[0].phys_keys[126];
+  shift_down := c[0].phys_keys[42] || c[0].phys_keys[54];
   esc_held := ifx c[0].esc_down then now_ms - c[0].esc_down_since_ms else 0;
   esc := ctrl_escape_hatch(ctrl_down, alt_down, keycode, esc_held);
 
@@ -755,10 +1243,31 @@ comp_handle_phys_key :: (c: [] Comp, keycode: int, down: bool, now_ms: int) -> E
     for b: 0..<8 { c[0].phys_buttons[b] = false; }
     c[0].esc_down = false;
     c[0].esc_down_since_ms = 0;
+    c[0].mods_depressed = 0;
     _ = dc_release(c[0].ctrl[..], CtrlLeaseVerdict.physical_input);
     c[0].aborted_by_escape = true;
     c[0].running = false;
     return esc;
+  }
+
+  // Daily-driver Super+* keybindings (consumed by compositor, never leaked to clients)
+  if down && super_down {
+    act := comp_match_chord(super_down, shift_down, keycode);
+    if act != ChordAction.none {
+      comp_dispatch_chord(c, act, keycode);
+      return EscapeAction.none;
+    }
+  }
+
+  // Forward normal physical keys & modifier state to focused Wayland client
+  new_mods := comp_calc_mods(c[0]);
+  mods_changed := new_mods != c[0].mods_depressed;
+  c[0].mods_depressed = new_mods;
+  if c[0].kbd_focused_client >= 0 {
+    wl_send_kbd_key(c, c[0].kbd_focused_client, now_ms, keycode, down);
+    if mods_changed {
+      wl_send_kbd_modifiers(c, c[0].kbd_focused_client, new_mods);
+    }
   }
   return EscapeAction.none;
 }
@@ -804,6 +1313,11 @@ comp_wl_free_buf :: (c: [] Comp, bi: int) {
 }
 
 comp_wl_drop_client :: (c: [] Comp, ci: int) {
+  for i: 0..<COMP_SURFS {
+    if c[0].surfs[i].used && c[0].surfs[i].client == ci {
+      comp_close_surface(c, i, false);
+    }
+  }
   for i: 0..<COMP_PARAMS {
     if c[0].params[i].used && c[0].params[i].client == ci {
       if c[0].params[i].fd >= 0 { _ = oa_wl_close_fd(c[0].params[i].fd); }
@@ -1076,14 +1590,16 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
     if op == 0 && payload.count >= 24 {
       // wl_shm_pool.create_buffer(id, offset, w, h, stride, fmt)
       bid := wl_rd32(payload, 0);
+      boff := wl_rd32(payload, 4);
       w := wl_rd32(payload, 8);
       hgt := wl_rd32(payload, 12);
+      bstr := wl_rd32(payload, 16);
       b_idx := -1;
       for i: 0..<COMP_BUFS {
         if !c[0].bufs[i].used { b_idx = i; break; }
       }
       if b_idx >= 0 && bid > 0 && bid < COMP_OBJS {
-        c[0].bufs[b_idx] = WlBuf.{ used = true, client = ci, wl_id = bid, is_dmabuf = false, dma_slot = -1, gpu_slot = -1, w = w, h = hgt };
+        c[0].bufs[b_idx] = WlBuf.{ used = true, client = ci, wl_id = bid, is_dmabuf = false, pool_idx = p_idx, offset = boff, stride = bstr, dma_slot = -1, gpu_slot = -1, w = w, h = hgt };
         c[0].clients[ci].objs[bid] = WlObj.{ kind = WK_BUFFER, ref = b_idx, ver = 1 };
       }
     } else if op == 1 {
@@ -1201,9 +1717,15 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
         c[0].clients[ci].objs[tid] = WlObj.{ kind = WK_TOPLEVEL, ref = s_idx, ver = obj.ver };
         if s_idx >= 0 && s_idx < COMP_SURFS {
           c[0].surfs[s_idx].top_id = tid;
-          c[0].surfs[s_idx].configured = true;
+          c[0].surfs[s_idx].configured = false;
         }
-        wl_send_xdg_configure(c, h, obj_id, tid, 1080, 960);
+        comp_sync_layout_and_focus(c);
+        if s_idx >= 0 && s_idx < COMP_SURFS && !c[0].surfs[s_idx].configured {
+          c[0].surfs[s_idx].configured = true;
+          c[0].surfs[s_idx].cfg_w = 1080;
+          c[0].surfs[s_idx].cfg_h = 960;
+          wl_send_xdg_configure(c, h, obj_id, tid, 1080, 960);
+        }
       }
     } else if op == 2 && payload.count >= 4 {
       pid := wl_rd32(payload, 0);
@@ -1277,6 +1799,9 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
   if obj.kind == WK_SURFACE {
     s_idx := obj.ref;
     if op == 0 {
+      if s_idx >= 0 && s_idx < COMP_SURFS && c[0].surfs[s_idx].used {
+        comp_close_surface(c, s_idx, false);
+      }
       c[0].clients[ci].objs[obj_id] = WlObj.{};
       wl_send_delete_id(h, obj_id);
       return;
@@ -1320,9 +1845,9 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
             _ = oa_gpu_present_zero_copy(b.gpu_slot, -1);
           } else {
             c[0].shm_commits += 1;
+            c[0].dirty_scanout = true;
             if c[0].use_screen && c[0].drm_master {
-              nh := oa_drm_head_count();
-              for hi: 0..<nh { _ = oa_drm_present_head(hi); }
+              comp_composite_heads(c);
             }
             wl_send_buf_release(h, b.wl_id);
           }
@@ -1378,6 +1903,11 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
           _ = wl_wr32(mr[..], 8, 25);
           _ = wl_wr32(mr[..], 12, 600);
           _ = oa_wl_send(h, mr[0..<16], -1);
+        }
+        if c[0].focused_surf >= 0 && c[0].surfs[c[0].focused_surf].client == ci {
+          c[0].kbd_focused_client = -1;
+          c[0].kbd_focused_surf_wl = 0;
+          comp_sync_kbd_focus(c);
         }
       }
     } else if op == 2 && payload.count >= 4 {
@@ -2153,7 +2683,7 @@ comp_headless_check :: () -> int {
 tool_main :: () -> int #export_c #effects(all) {
   a: [1] Args;
   if !args_load(a[..]) {
-    c_stderr("usage: oa-compositor [--headless-check] [--live-drm-verify] [--socket PATH] [--desk-socket PATH] [--screens WxH[@DEG],...] [--screens-file FILE] [--keymap FILE] [--screen] [--xwayland] [--leave-to VT] [--max-ms N]\n");
+    c_stderr("usage: oa-compositor [--headless-check] [--live-drm-verify] [--socket PATH] [--desk-socket PATH] [--screens WxH[@DEG],...] [--screens-file FILE] [--keymap FILE] [--input PATH] [--autostart CMD] [--screen] [--xwayland] [--leave-to VT] [--max-ms N]\n");
     return 2;
   }
   argc := args_count(a[..]);
@@ -2166,6 +2696,8 @@ tool_main :: () -> int #export_c #effects(all) {
   screens_spec := "";
   screens_file := "";
   keymap_file := "";
+  input_path := "";
+  autostart_cmd := "";
   leave_to := 0;
   max_ms := 0;
 
@@ -2181,6 +2713,8 @@ tool_main :: () -> int #export_c #effects(all) {
     else if arg == "--screens" && i + 1 < argc { i += 1; screens_spec = args_at(a[..], i); }
     else if arg == "--screens-file" && i + 1 < argc { i += 1; screens_file = args_at(a[..], i); }
     else if arg == "--keymap" && i + 1 < argc { i += 1; keymap_file = args_at(a[..], i); }
+    else if arg == "--input" && i + 1 < argc { i += 1; input_path = args_at(a[..], i); }
+    else if arg == "--autostart" && i + 1 < argc { i += 1; autostart_cmd = args_at(a[..], i); }
     else if arg == "--leave-to" && i + 1 < argc { i += 1; leave_to = c_parse_int(args_at(a[..], i)); }
     else if arg == "--max-ms" && i + 1 < argc { i += 1; max_ms = c_parse_int(args_at(a[..], i)); }
     i += 1;
@@ -2222,14 +2756,19 @@ tool_main :: () -> int #export_c #effects(all) {
       _ = oa_drm_present_head(hi);
     }
     comp_sync_wm_screens(c[..]);
+    in_pb: [256] u8;
+    in_pn := c_str_buf(input_path, in_pb[..]);
+    _ = oa_in_open(in_pb[0..<in_pn]);
   } else if screens_spec.count > 0 {
     comp_add_screen_spec(c[..], screens_spec);
   } else {
     comp_add_screen_spec(c[..], "1920x1080@90,2560x1440");
   }
 
-  // Seed one default compositor workspace surface so headless desk-control-v2 tests can list & lease immediately.
-  _ = comp_create_surface(c[..], -1, 1, 1920, 1080, false, false, "oa-workspace");
+  // Seed one default compositor workspace surface only in headless mode so desk-control-v2 tests can list & lease immediately.
+  if !use_screen {
+    _ = comp_create_surface(c[..], -1, 1, 1920, 1080, false, false, "oa-workspace");
+  }
 
   _ = oa_gpu_open(c[0].wl_sock[0..<0]);
   wl_pb: [256] u8; wl_pn := 0;
@@ -2238,7 +2777,7 @@ tool_main :: () -> int #export_c #effects(all) {
     c[0].n_wl_sock = c_str_buf(wl_path, c[0].wl_sock[..]);
     if oa_wl_listen(wl_pb[0..<wl_pn]) != 0 {
       c_stderr("oa-compositor: failed to bind Wayland socket\n");
-      if use_screen { _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
+      if use_screen { _ = oa_in_close(); _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
       return 1;
     }
   }
@@ -2248,7 +2787,7 @@ tool_main :: () -> int #export_c #effects(all) {
     if oa_desk_listen(desk_pb[0..<desk_pn]) != 0 {
       c_stderr("oa-compositor: failed to bind desk-control-v2 socket\n");
       if wl_pn > 0 { _ = oa_wl_unlisten(wl_pb[0..<wl_pn]); }
-      if use_screen { _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
+      if use_screen { _ = oa_in_close(); _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
       return 1;
     }
   }
@@ -2262,6 +2801,19 @@ tool_main :: () -> int #export_c #effects(all) {
       xw_setup(c[0].xw_out[..]);
       comp_xw_flush(c[..]);
     }
+  }
+
+  // Optional --autostart CMD (or OA_AUTOSTART env) launches immediately once sockets are live!
+  if autostart_cmd.count == 0 {
+    env_as: [512] u8;
+    env_key: [32] u8;
+    ekn := c_str_buf("OA_AUTOSTART", env_key[..]);
+    asn := oa_getenv(env_key[0..<ekn], env_as[..]);
+    if asn > 0 {
+      _ = oa_spawn_cmd(env_as[0..<asn], c[0].wl_sock[0..<c[0].n_wl_sock], c[0].xw_display);
+    }
+  } else {
+    comp_spawn_str(c[..], autostart_cmd);
   }
 
   start_ms := oa_now_ms();
@@ -2303,17 +2855,37 @@ tool_main :: () -> int #export_c #effects(all) {
       _ = dc_tick(c[0].ctrl[..], c[0].focused_surf, rev, oa_now_ms());
     }
 
-    // Pump VT_PROCESS release/acquire signals & physical evdev events when running on --screen
+    // Pump VT_PROCESS release/acquire signals & physical evdev keyboard/pointer events when running on --screen
     if use_screen {
       vt_ev := oa_vt_poll();
       if vt_ev == 1 { _ = comp_vt_switch_event(c[..], VtEvent.leave, 0); }
       else if vt_ev == 2 { _ = comp_vt_switch_event(c[..], VtEvent.enter, c[0].vt_active_num); }
       evn := oa_in_read();
+      rel_dx := 0;
+      rel_dy := 0;
       for ei: 0..<evn {
-        if oa_in_type(ei) == 1 { // EV_KEY
-          _ = comp_handle_phys_key(c[..], oa_in_code(ei), oa_in_value(ei) != 0, oa_now_ms());
+        et := oa_in_type(ei);
+        ec := oa_in_code(ei);
+        ev := oa_in_value(ei);
+        if et == 1 { // EV_KEY
+          if ec >= 272 && ec <= 279 {
+            comp_handle_phys_button(c[..], ec, ev != 0, oa_now_ms());
+          } else {
+            _ = comp_handle_phys_key(c[..], ec, ev != 0, oa_now_ms());
+          }
+        } else if et == 2 { // EV_REL
+          if ec == 0 { rel_dx += ev; }
+          else if ec == 1 { rel_dy += ev; }
+          else if ec == 8 && c[0].ptr_focused_client >= 0 { // REL_WHEEL
+            wl_send_ptr_axis(c[..], c[0].ptr_focused_client, oa_now_ms(), 0, -(ev * 15 * 256));
+          }
         }
       }
+      if rel_dx != 0 || rel_dy != 0 {
+        comp_handle_phys_pointer(c[..], rel_dx, rel_dy, oa_now_ms());
+      }
+      _ = comp_tick_escape(c[..], oa_now_ms());
+      comp_composite_heads(c[..]);
     }
   }
 
@@ -2322,9 +2894,31 @@ tool_main :: () -> int #export_c #effects(all) {
   if desk_pn > 0 { _ = oa_desk_unlisten(desk_pb[0..<desk_pn]); }
   _ = oa_gpu_close();
   if use_screen {
+    _ = oa_in_close();
     _ = oa_drm_close();
     _ = oa_vt_close(leave_to);
     if c[0].logind_owned { _ = oa_logind_release_control(); }
   }
   return 0;
+}
+
+#test "daily-driver Super chords and WM actions match specification" {
+  #assert comp_match_chord(false, false, 28) == ChordAction.none;
+  #assert comp_match_chord(true, false, 28) == ChordAction.launch_terminal;
+  #assert comp_match_chord(true, false, 48) == ChordAction.launch_browser;
+  #assert comp_match_chord(true, false, 16) == ChordAction.close_focused;
+  #assert comp_match_chord(true, false, 2) == ChordAction.switch_desk;
+  #assert comp_match_chord(true, false, 10) == ChordAction.switch_desk;
+  #assert comp_match_chord(true, true, 2) == ChordAction.move_to_desk;
+  #assert comp_match_chord(true, true, 10) == ChordAction.move_to_desk;
+  #assert comp_match_chord(true, false, 33) == ChordAction.toggle_fullscreen;
+  #assert comp_match_chord(true, false, 36) == ChordAction.flip_split;
+  #assert comp_match_chord(true, false, 105) == ChordAction.focus_left;
+  #assert comp_match_chord(true, false, 106) == ChordAction.focus_right;
+  #assert comp_match_chord(true, false, 103) == ChordAction.focus_up;
+  #assert comp_match_chord(true, false, 108) == ChordAction.focus_down;
+  #assert comp_match_chord(true, false, 25) == ChordAction.toggle_presentation;
+  #assert comp_match_chord(true, false, 19) == ChordAction.toggle_record;
+  #assert comp_match_chord(true, false, 35) == ChordAction.toggle_hands;
+  #assert comp_match_chord(true, false, 32) == ChordAction.toggle_dictate;
 }

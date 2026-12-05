@@ -394,10 +394,17 @@ int64_t oa_tpm2_probe(coax_v_u8 dev_path) {
   char dev[512];
   resolve_tpm_dev(dev_path, dev, sizeof dev);
 
-  /* Check for explicit swtpm TCTI via TPM2TOOLS_TCTI env when tpm2-tools exist. */
+  /* Check for explicit non-device TCTI (e.g. swtpm/mssim/tabrmd) via TPM2TOOLS_TCTI.
+     For device:<path> TCTIs, always probe the actual device node so --require-tpm fails closed. */
   const char *tcti_env = getenv("TPM2TOOLS_TCTI");
-  if (tcti_env && *tcti_env && tpm2_tools_present()) {
-    return OA_TPM2_TOOLS_READY;
+  if (tcti_env && *tcti_env) {
+    if (strncmp(tcti_env, "device:", 7) == 0 && tcti_env[7] != '\0') {
+      if (strlen(tcti_env + 7) < sizeof dev) {
+        strcpy(dev, tcti_env + 7);
+      }
+    } else if (tpm2_tools_present()) {
+      return OA_TPM2_TOOLS_READY;
+    }
   }
 
   /* TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES=6, TPM_PT_FAMILY_INDICATOR=0x100, count=1) */
@@ -549,6 +556,15 @@ int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret
   const char *tcti_str = NULL;
   if (tcti.data && tcti.count > 0 && copy_cpath(tcti, tcti_buf, sizeof tcti_buf) == 0) {
     tcti_str = tcti_buf;
+  } else {
+    const char *env_tcti = getenv("TPM2TOOLS_TCTI");
+    if (env_tcti && *env_tcti) {
+      tcti_str = env_tcti;
+    } else {
+      const char *env_dev = getenv("OA_SIGNER_TPM_DEV");
+      snprintf(tcti_buf, sizeof tcti_buf, "device:%s", (env_dev && *env_dev) ? env_dev : "/dev/tpmrm0");
+      tcti_str = tcti_buf;
+    }
   }
 
   char primary[4096], pub[4096], priv[4096];
@@ -587,6 +603,15 @@ int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_
   const char *tcti_str = NULL;
   if (tcti.data && tcti.count > 0 && copy_cpath(tcti, tcti_buf, sizeof tcti_buf) == 0) {
     tcti_str = tcti_buf;
+  } else {
+    const char *env_tcti = getenv("TPM2TOOLS_TCTI");
+    if (env_tcti && *env_tcti) {
+      tcti_str = env_tcti;
+    } else {
+      const char *env_dev = getenv("OA_SIGNER_TPM_DEV");
+      snprintf(tcti_buf, sizeof tcti_buf, "device:%s", (env_dev && *env_dev) ? env_dev : "/dev/tpmrm0");
+      tcti_str = tcti_buf;
+    }
   }
 
   char primary[4096], load_ctx[4096], pub[4096], priv[4096];

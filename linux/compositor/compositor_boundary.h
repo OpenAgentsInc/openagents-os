@@ -75,6 +75,9 @@ int64_t oa_drm_head_conn(int64_t i);
 int64_t oa_drm_head_crtc(int64_t i);
 int64_t oa_drm_head_fb(int64_t i);
 int64_t oa_drm_head_name(int64_t i, coax_v_u8 out);
+int64_t oa_drm_begin_frame(int64_t i);
+int64_t oa_drm_blit_shm(int64_t i, int64_t pool_fd, int64_t pool_size, int64_t offset, int64_t stride, int64_t buf_w, int64_t buf_h, int64_t dst_x, int64_t dst_y, int64_t dst_w, int64_t dst_h, int64_t quarter, int64_t focused);
+int64_t oa_drm_draw_cursor(int64_t i, int64_t lx, int64_t ly, int64_t quarter);
 int64_t oa_drm_present_head(int64_t i);
 int64_t oa_drm_drop_master(void);
 int64_t oa_drm_set_master(void);
@@ -93,6 +96,8 @@ int64_t oa_in_type(int64_t i);
 int64_t oa_in_code(int64_t i);
 int64_t oa_in_value(int64_t i);
 int64_t oa_in_close(void);
+int64_t oa_in_count(void);
+int64_t oa_spawn_cmd(coax_v_u8 cmd, coax_v_u8 wl_socket, int64_t x_display);
 
 /* Rootless Xwayland (-rootless -listenfd -wm) */
 int64_t oa_xwayland_start(coax_v_u8 wl_socket);

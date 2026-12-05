@@ -121,6 +121,8 @@ sc_name_of :: (d: Jv, at: int, out: [] ScName) -> bool {
 }
 
 // Parse /etc/openagents-os/screens.json arrangement file.
+// Supports both the canonical `openagents.os.screens.v1` grant (`{"screens":[...]}`)
+// and the compact arrangement form (`{"order":[...],"rotate":{...}}`).
 sc_parse :: (a: [] ScArrangement, text: string) -> bool {
   a[0].norder = 0; a[0].nturned = 0;
   nodes: [256] JvNode; d: [1] Jv;
@@ -152,6 +154,46 @@ sc_parse :: (a: [] ScArrangement, text: string) -> bool {
         }
       }
       c = d[0].nodes[c].next;
+    }
+  }
+  scr := jv_get(d[0], 0, "screens");
+  if scr >= 0 && order < 0 && rotate < 0 {
+    if jv_kind(d[0], scr) != JV_ARRAY { return false; }
+    cnt := jv_len(d[0], scr);
+    if cnt > SC_MAX { return false; }
+    names: [SC_MAX] ScName;
+    xs: [SC_MAX] int;
+    for i: 0..<cnt {
+      entry := jv_at(d[0], scr, i);
+      if jv_kind(d[0], entry) != JV_OBJECT { a[0].norder = 0; a[0].nturned = 0; return false; }
+      nm_node := jv_get(d[0], entry, "name");
+      if nm_node < 0 || jv_kind(d[0], nm_node) != JV_STRING { a[0].norder = 0; a[0].nturned = 0; return false; }
+      if !sc_name_of(d[0], nm_node, names[i..<SC_MAX]) { a[0].norder = 0; a[0].nturned = 0; return false; }
+      x_node := jv_get(d[0], entry, "x");
+      xs[i] = ifx x_node >= 0 then jv_int(d[0], x_node, i * 1000) else i * 1000;
+      rot_node := jv_get(d[0], entry, "rotation");
+      if rot_node >= 0 {
+        if jv_kind(d[0], rot_node) != JV_NUMBER { a[0].norder = 0; a[0].nturned = 0; return false; }
+        deg := jv_int(d[0], rot_node, -1);
+        q := sc_quarter(deg);
+        if q < 0 { a[0].norder = 0; a[0].nturned = 0; return false; }
+        if q > 0 && a[0].nturned < SC_MAX {
+          a[0].turned[a[0].nturned] = names[i];
+          a[0].quarter[a[0].nturned] = q;
+          a[0].nturned += 1;
+        }
+      }
+    }
+    // Stable sort screen order by x ascending (preserving array order on ties).
+    placed: [SC_MAX] bool;
+    for k: 0..<cnt {
+      best := -1;
+      for i: 0..<cnt {
+        if !placed[i] && (best < 0 || xs[i] < xs[best]) { best = i; }
+      }
+      placed[best] = true;
+      a[0].order[a[0].norder] = names[best];
+      a[0].norder += 1;
     }
   }
   return true;
@@ -430,4 +472,22 @@ sc_clear_damage :: (top: [] ScTopology, head_idx: int) {
   #assert sc_hotplug_remove(top[..], arr[0], "HDMI-A-3");
   #assert top[0].nheads == 2 && top[0].bbox_w == 3640 && top[0].bbox_h == 2160;
   #assert top[0].heads[1].x == 1080;
+}
+
+#test "canonical openagents.os.screens.v1 JSON grant parses order and rotations" {
+  arr: [1] ScArrangement;
+  grant := "{\"schema\":\"openagents.os.screens.v1\",\"hostname\":\"example-ws\",\"profile\":\"workstation\",\"screens\":[{\"name\":\"HDMI-A-3\",\"width\":2560,\"height\":1440,\"refresh_hz\":60,\"rotation\":0,\"x\":1080,\"y\":0,\"primary\":true},{\"name\":\"HDMI-A-2\",\"width\":1920,\"height\":1080,\"refresh_hz\":60,\"rotation\":90,\"x\":0,\"y\":0,\"primary\":false}]}";
+  #assert sc_parse(arr[..], grant);
+  #assert arr[0].norder == 2;
+  #assert sc_rank(arr[0], "HDMI-A-2") == 0;
+  #assert sc_rank(arr[0], "HDMI-A-3") == 1;
+  #assert sc_turn(arr[0], "HDMI-A-2") == 1;
+  #assert sc_turn(arr[0], "HDMI-A-3") == 0;
+
+  top: [1] ScTopology;
+  #assert sc_hotplug_add(top[..], arr[0], 0, 10, "HDMI-A-3", 2560, 1440, 60000, -1) == 0;
+  #assert sc_hotplug_add(top[..], arr[0], 1, 20, "HDMI-A-2", 1920, 1080, 60000, -1) == 1;
+  #assert top[0].bbox_w == 3640 && top[0].bbox_h == 1920;
+  #assert top[0].heads[1].x == 0 && top[0].heads[1].stood_w == 1080 && top[0].heads[1].stood_h == 1920;
+  #assert top[0].heads[0].x == 1080 && top[0].heads[0].stood_w == 2560 && top[0].heads[0].stood_h == 1440;
 }

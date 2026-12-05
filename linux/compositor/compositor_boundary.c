@@ -209,6 +209,14 @@ static int g_x_num = -1;
 static int g_x_pending = -1;
 static int g_x_slot = -1;
 
+#define OA_IN_DEVS 32
+#define OA_IN_EVS 128
+static int g_in_fds[OA_IN_DEVS];
+static int g_in_ndevs = 0;
+static int g_in_n = 0;
+static int g_in_t[OA_IN_EVS], g_in_c[OA_IN_EVS], g_in_v[OA_IN_EVS];
+static void oa_in_drain_all(void);
+
 /* ---- Wayland AF_UNIX socket + SCM_RIGHTS + SHM/memfd ---- */
 
 int64_t oa_wl_listen(coax_v_u8 path) {
@@ -485,7 +493,7 @@ int64_t oa_desk_close(int64_t h) {
 }
 
 int64_t oa_poll(int64_t timeout_ms) {
-  struct pollfd pfds[4 + OA_WL_CLIENTS + OA_DESK_CLIENTS];
+  struct pollfd pfds[4 + OA_WL_CLIENTS + OA_DESK_CLIENTS + OA_IN_DEVS];
   int n = 0;
   if (g_wl_lis >= 0) { pfds[n].fd = g_wl_lis; pfds[n].events = POLLIN; n++; }
   if (g_desk_lis >= 0) { pfds[n].fd = g_desk_lis; pfds[n].events = POLLIN; n++; }
@@ -495,6 +503,9 @@ int64_t oa_poll(int64_t timeout_ms) {
   }
   for (int i = 0; i < OA_DESK_CLIENTS; i++) {
     if (g_desk_used[i]) { pfds[n].fd = g_desk_fd[i]; pfds[n].events = POLLIN; n++; }
+  }
+  for (int i = 0; i < g_in_ndevs; i++) {
+    if (g_in_fds[i] >= 0) { pfds[n].fd = g_in_fds[i]; pfds[n].events = POLLIN; n++; }
   }
   if (n == 0) {
     if (timeout_ms > 0) oa_sleep_ms(timeout_ms);
@@ -514,6 +525,7 @@ typedef struct {
   uint32_t pitch;
   uint32_t fb_id;
   uint64_t size;
+  void *map;
 } OaDrmBuf;
 
 typedef struct {
@@ -650,25 +662,29 @@ static int oa_drm_make_dumb_fb(int fd, int w, int h, uint32_t bg_xrgb, OaDrmBuf 
     out->fb_id = f1.fb_id;
   }
 
-  /* Initialize scanout surface once to a clean dark slate frame, then unmap immediately. */
+  /* Map scanout surface for fast CPU wl_shm compositing and initialize to clean dark slate. */
   struct drm_mode_map_dumb md;
   memset(&md, 0, sizeof(md));
   md.handle = out->handle;
   if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) == 0) {
     void *m = mmap(NULL, (size_t)out->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)md.offset);
     if (m != MAP_FAILED) {
+      out->map = m;
       for (int y = 0; y < h; y++) {
         uint32_t *row = (uint32_t *)((uint8_t *)m + (size_t)y * out->pitch);
-        uint32_t px = (y < 6) ? 0x002dd4bfu : bg_xrgb;
+        uint32_t px = (y < 4) ? 0x002dd4bfu : bg_xrgb;
         for (int x = 0; x < w; x++) row[x] = px;
       }
-      munmap(m, (size_t)out->size);
     }
   }
   return 0;
 }
 
 static void oa_drm_free_dumb_fb(int fd, OaDrmBuf *b) {
+  if (b->map && b->size > 0) {
+    munmap(b->map, (size_t)b->size);
+    b->map = NULL;
+  }
   if (b->fb_id) {
     uint32_t fb = b->fb_id;
     (void)oa_drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb);
@@ -963,6 +979,122 @@ int64_t oa_drm_head_name(int64_t i, coax_v_u8 out) {
   if ((int64_t)n > out.count) n = (size_t)out.count;
   if (n > 0) memcpy(out.data, g_drm_heads[i].name, n);
   return (int64_t)n;
+}
+
+int64_t oa_drm_begin_frame(int64_t i) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  OaDrmHead *h = &g_drm_heads[i];
+  OaDrmBuf *b = &h->buf[h->back];
+  if (!b->map) return -1;
+  for (int y = 0; y < h->h; y++) {
+    uint32_t *row = (uint32_t *)((uint8_t *)b->map + (size_t)y * b->pitch);
+    uint32_t px = (y < 3) ? 0x002dd4bfu : 0x000a0a0au;
+    for (int x = 0; x < h->w; x++) row[x] = px;
+  }
+  return 0;
+#else
+  (void)i;
+  return 0;
+#endif
+}
+
+static inline void oa_drm_put_logical_px(OaDrmHead *h, OaDrmBuf *b, int lx, int ly, int quarter, uint32_t xrgb) {
+  int u, v;
+  if (quarter == 1) { u = ly; v = h->h - 1 - lx; }
+  else if (quarter == 2) { u = h->w - 1 - lx; v = h->h - 1 - ly; }
+  else if (quarter == 3) { u = h->w - 1 - ly; v = lx; }
+  else { u = lx; v = ly; }
+  if (u < 0 || u >= h->w || v < 0 || v >= h->h) return;
+  uint32_t *row = (uint32_t *)((uint8_t *)b->map + (size_t)v * b->pitch);
+  row[u] = xrgb;
+}
+
+int64_t oa_drm_blit_shm(int64_t i, int64_t pool_fd, int64_t pool_size, int64_t offset,
+                        int64_t stride, int64_t buf_w, int64_t buf_h,
+                        int64_t dst_x, int64_t dst_y, int64_t dst_w, int64_t dst_h,
+                        int64_t quarter, int64_t focused) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  if (pool_fd < 0 || pool_size <= 0 || offset < 0 || stride <= 0 || buf_w <= 0 || buf_h <= 0) return -1;
+  if ((uint64_t)offset + (uint64_t)stride * (uint64_t)buf_h > (uint64_t)pool_size) return -1;
+  OaDrmHead *h = &g_drm_heads[i];
+  OaDrmBuf *b = &h->buf[h->back];
+  if (!b->map) return -1;
+
+  void *src_map = mmap(NULL, (size_t)pool_size, PROT_READ, MAP_SHARED, (int)pool_fd, 0);
+  if (src_map == MAP_FAILED) return -1;
+
+  int copy_w = (int)(buf_w < dst_w ? buf_w : dst_w);
+  int copy_h = (int)(buf_h < dst_h ? buf_h : dst_h);
+  const uint8_t *base = (const uint8_t *)src_map + (size_t)offset;
+
+  if (quarter == 0) {
+    for (int sy = 0; sy < copy_h; sy++) {
+      int dy = (int)dst_y + sy;
+      if (dy < 0 || dy >= h->h) continue;
+      int sx0 = (dst_x < 0) ? (int)(-dst_x) : 0;
+      int dx0 = (int)dst_x + sx0;
+      int n = copy_w - sx0;
+      if (dx0 + n > h->w) n = h->w - dx0;
+      if (n <= 0) continue;
+      const uint32_t *srow = (const uint32_t *)(base + (size_t)sy * (size_t)stride) + sx0;
+      uint32_t *drow = (uint32_t *)((uint8_t *)b->map + (size_t)dy * b->pitch) + dx0;
+      memcpy(drow, srow, (size_t)n * sizeof(uint32_t));
+    }
+  } else {
+    for (int sy = 0; sy < copy_h; sy++) {
+      const uint32_t *srow = (const uint32_t *)(base + (size_t)sy * (size_t)stride);
+      int ly = (int)dst_y + sy;
+      for (int sx = 0; sx < copy_w; sx++) {
+        oa_drm_put_logical_px(h, b, (int)dst_x + sx, ly, (int)quarter, srow[sx]);
+      }
+    }
+  }
+  munmap(src_map, (size_t)pool_size);
+
+  /* Crisp 2px tile focus border around window geometry. */
+  uint32_t border = focused ? 0x002dd4bfu : 0x002a2a2au;
+  int bw = (int)dst_w;
+  int bh = (int)dst_h;
+  for (int x = 0; x < bw; x++) {
+    oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y, (int)quarter, border);
+    oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + 1, (int)quarter, border);
+    if (bh > 1) oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + bh - 1, (int)quarter, border);
+    if (bh > 2) oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + bh - 2, (int)quarter, border);
+  }
+  for (int y = 0; y < bh; y++) {
+    oa_drm_put_logical_px(h, b, (int)dst_x, (int)dst_y + y, (int)quarter, border);
+    oa_drm_put_logical_px(h, b, (int)dst_x + 1, (int)dst_y + y, (int)quarter, border);
+    if (bw > 1) oa_drm_put_logical_px(h, b, (int)dst_x + bw - 1, (int)dst_y + y, (int)quarter, border);
+    if (bw > 2) oa_drm_put_logical_px(h, b, (int)dst_x + bw - 2, (int)dst_y + y, (int)quarter, border);
+  }
+  return 0;
+#else
+  (void)i; (void)pool_fd; (void)pool_size; (void)offset; (void)stride;
+  (void)buf_w; (void)buf_h; (void)dst_x; (void)dst_y; (void)dst_w; (void)dst_h;
+  (void)quarter; (void)focused;
+  return 0;
+#endif
+}
+
+int64_t oa_drm_draw_cursor(int64_t i, int64_t lx, int64_t ly, int64_t quarter) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  OaDrmHead *h = &g_drm_heads[i];
+  OaDrmBuf *b = &h->buf[h->back];
+  if (!b->map) return -1;
+  for (int dy = 0; dy < 12; dy++) {
+    for (int dx = 0; dx <= dy; dx++) {
+      uint32_t col = (dx == 0 || dx == dy || dy == 11) ? 0x00000000u : 0x00ffffffu;
+      oa_drm_put_logical_px(h, b, (int)lx + dx, (int)ly + dy, (int)quarter, col);
+    }
+  }
+  return 0;
+#else
+  (void)i; (void)lx; (void)ly; (void)quarter;
+  return 0;
+#endif
 }
 
 int64_t oa_drm_present_head(int64_t i) {
@@ -1489,6 +1621,7 @@ int64_t oa_vt_poll(void) {
   if (g_vt_rel) {
     g_vt_rel = 0;
     g_vt_sigusr1_count++;
+    oa_in_drain_all();
     oa_drm_drop_master();
     g_vt_active = 0;
     (void)ioctl(g_vt_fd, VT_RELDISP, 1);
@@ -1500,6 +1633,7 @@ int64_t oa_vt_poll(void) {
     (void)ioctl(g_vt_fd, VT_RELDISP, VT_ACKACQ);
     (void)ioctl(g_vt_fd, KDSETMODE, KD_GRAPHICS);
     (void)oa_drm_set_master();
+    oa_in_drain_all();
     g_vt_active = 1;
     return 2;
   }
@@ -1547,36 +1681,82 @@ int64_t oa_vt_close(int64_t leave_to) {
   return 0;
 }
 
-/* ---- evdev input ---- */
+/* ---- Multi-device evdev input (auto-discovers keyboards & pointers under /dev/input/event*) ---- */
 
-#define OA_IN_EVS 128
-static int g_in_fd = -1;
-static int g_in_n = 0;
-static int g_in_t[OA_IN_EVS], g_in_c[OA_IN_EVS], g_in_v[OA_IN_EVS];
+static void oa_in_drain_all(void) {
+#if defined(__linux__) && defined(OA_HAS_INPUT_H)
+  struct input_event ev[64];
+  for (int i = 0; i < g_in_ndevs; i++) {
+    if (g_in_fds[i] < 0) continue;
+    while (read(g_in_fds[i], ev, sizeof(ev)) > 0) {}
+  }
+#endif
+}
+
+#if defined(__linux__) && defined(OA_HAS_INPUT_H)
+static int oa_in_dev_has_useful_events(int fd) {
+  unsigned long evbits[2] = { 0, 0 };
+  if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) return 0;
+  int has_key = (evbits[0] & (1UL << EV_KEY)) != 0;
+  int has_rel = (evbits[0] & (1UL << EV_REL)) != 0;
+  int has_abs = (evbits[0] & (1UL << EV_ABS)) != 0;
+  return (has_key || has_rel || has_abs);
+}
+#endif
 
 int64_t oa_in_open(coax_v_u8 path) {
+  oa_in_close();
   char p[256];
+  p[0] = '\0';
   if (make_cstr(path, p, sizeof(p)) == 0 && p[0] != '\0') {
-    g_in_fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    return g_in_fd >= 0 ? 0 : -1;
+    if (strcmp(p, "/dev/null") == 0) return 0;
+    int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    g_in_fds[0] = fd;
+    g_in_ndevs = 1;
+    return 1;
   }
-  return 0;
+#if defined(__linux__) && defined(OA_HAS_INPUT_H)
+  DIR *dir = opendir("/dev/input");
+  if (!dir) return 0;
+  struct dirent *de;
+  while ((de = readdir(dir)) != NULL && g_in_ndevs < OA_IN_DEVS) {
+    if (strncmp(de->d_name, "event", 5) != 0) continue;
+    char dev[300];
+    snprintf(dev, sizeof(dev), "/dev/input/%s", de->d_name);
+    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) continue;
+    if (!oa_in_dev_has_useful_events(fd)) {
+      close(fd);
+      continue;
+    }
+    g_in_fds[g_in_ndevs++] = fd;
+  }
+  closedir(dir);
+#endif
+  return (int64_t)g_in_ndevs;
 }
 
 int64_t oa_in_read(void) {
   g_in_n = 0;
 #if defined(__linux__) && defined(OA_HAS_INPUT_H)
-  if (g_in_fd >= 0) {
-    struct input_event ev[OA_IN_EVS];
-    ssize_t n = read(g_in_fd, ev, sizeof(ev));
+  struct input_event ev[OA_IN_EVS];
+  for (int d = 0; d < g_in_ndevs && g_in_n < OA_IN_EVS; d++) {
+    int fd = g_in_fds[d];
+    if (fd < 0) continue;
+    ssize_t n = read(fd, ev, sizeof(ev));
     if (n > 0) {
       int cnt = (int)(n / (ssize_t)sizeof(struct input_event));
       for (int i = 0; i < cnt && g_in_n < OA_IN_EVS; i++) {
+        if (ev[i].type == EV_SYN) continue;
         g_in_t[g_in_n] = ev[i].type;
         g_in_c[g_in_n] = ev[i].code;
         g_in_v[g_in_n] = ev[i].value;
         g_in_n++;
       }
+    } else if (n < 0 && errno == ENODEV) {
+      close(fd);
+      g_in_fds[d] = -1;
     }
   }
 #endif
@@ -1586,11 +1766,69 @@ int64_t oa_in_read(void) {
 int64_t oa_in_type(int64_t i) { return (i >= 0 && i < g_in_n) ? g_in_t[i] : 0; }
 int64_t oa_in_code(int64_t i) { return (i >= 0 && i < g_in_n) ? g_in_c[i] : 0; }
 int64_t oa_in_value(int64_t i) { return (i >= 0 && i < g_in_n) ? g_in_v[i] : 0; }
+int64_t oa_in_count(void) { return (int64_t)g_in_ndevs; }
 
 int64_t oa_in_close(void) {
-  if (g_in_fd >= 0) close(g_in_fd);
-  g_in_fd = -1;
+  for (int i = 0; i < g_in_ndevs; i++) {
+    if (g_in_fds[i] >= 0) close(g_in_fds[i]);
+    g_in_fds[i] = -1;
+  }
+  g_in_ndevs = 0;
   g_in_n = 0;
+  return 0;
+}
+
+/* ---- Double-fork application & daemon spawner for daily-driver chords & --autostart ---- */
+
+int64_t oa_spawn_cmd(coax_v_u8 cmd, coax_v_u8 wl_socket, int64_t x_display) {
+  char cmd_buf[1024];
+  char wl_buf[256];
+  if (make_cstr(cmd, cmd_buf, sizeof(cmd_buf)) < 0 || cmd_buf[0] == '\0') return -1;
+  wl_buf[0] = '\0';
+  if (wl_socket.count > 0) (void)make_cstr(wl_socket, wl_buf, sizeof(wl_buf));
+
+  pid_t p1 = fork();
+  if (p1 < 0) return -1;
+  if (p1 == 0) {
+    pid_t p2 = fork();
+    if (p2 < 0) _exit(127);
+    if (p2 > 0) _exit(0);
+    (void)setsid();
+    setenv("XDG_SESSION_TYPE", "wayland", 1);
+    setenv("XDG_CURRENT_DESKTOP", "OpenAgentsOS", 1);
+    if (wl_buf[0] != '\0') {
+      const char *slash = strrchr(wl_buf, '/');
+      const char *rt = getenv("XDG_RUNTIME_DIR");
+      if (slash && rt && strncmp(wl_buf, rt, (size_t)(slash - wl_buf)) == 0 && rt[slash - wl_buf] == '\0') {
+        setenv("WAYLAND_DISPLAY", slash + 1, 1);
+      } else if (slash) {
+        char dir[256];
+        size_t dlen = (size_t)(slash - wl_buf);
+        if (dlen > 0 && dlen < sizeof(dir)) {
+          memcpy(dir, wl_buf, dlen);
+          dir[dlen] = '\0';
+          if (!rt || !*rt) setenv("XDG_RUNTIME_DIR", dir, 1);
+        }
+        setenv("WAYLAND_DISPLAY", wl_buf, 1);
+      } else {
+        setenv("WAYLAND_DISPLAY", wl_buf, 1);
+      }
+    }
+    if (x_display >= 0) {
+      char disp[32];
+      snprintf(disp, sizeof(disp), ":%lld", (long long)x_display);
+      setenv("DISPLAY", disp, 1);
+    }
+    int nul = open("/dev/null", O_RDONLY);
+    if (nul >= 0) { dup2(nul, STDIN_FILENO); close(nul); }
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 64 || maxfd > 4096) maxfd = 256;
+    for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+    execl("/bin/sh", "sh", "-c", cmd_buf, (char *)NULL);
+    _exit(127);
+  }
+  int st = 0;
+  (void)waitpid(p1, &st, 0);
   return 0;
 }
 
