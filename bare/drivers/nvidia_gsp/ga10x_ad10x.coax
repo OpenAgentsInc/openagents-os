@@ -39,11 +39,14 @@ NV_PTIMER_TIME_1 :: 0x009410;
 NV_THERM_TEMPENC :: 0x020400;
 NV_PFB_NISO_FLUSH_SYSMEM_ADDR :: 0x100C10;
 NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI :: 0x100C40;
+NV_PGC6_BSI_SECURE_SCRATCH_14 :: 0x1180F8;
+NV_PGC6_BSI_SECURE_SCRATCH_15 :: 0x1180FC;
 NV_USABLE_FB_SIZE_IN_MB :: 0x1183A4;
 NV_PFB_PRI_MMU_WPR2_ADDR_LO :: 0x1FA824;
 NV_PFB_PRI_MMU_WPR2_ADDR_HI :: 0x1FA828;
 NV_PFB_PRI_MMU_LOCK_ADDR_LO :: 0x1FA82C;
 NV_PFB_PRI_MMU_LOCK_ADDR_HI :: 0x1FA830;
+NV_PROM_DATA :: 0x300000;
 NV_PGRAPH_STATUS :: 0x400700;
 NV_PDISP_VGA_WORKSPACE_BASE :: 0x625F04;
 NV_FUSE_OPT_FPF_SEC2_UCODE1 :: 0x824140;
@@ -70,12 +73,31 @@ FLCN_DMATRFMOFFS :: 0x114;
 FLCN_DMATRFCMD :: 0x118;
 FLCN_DMATRFFBOFFS :: 0x11C;
 FLCN_DMATRFBASE1 :: 0x128;
+FLCN_CPUCTL_ALIAS :: 0x130;
 FLCN_ENGINE :: 0x3C0;
 
 FBIF_TRANSCFG0 :: 0x000;
 FBIF_CTL :: 0x024;
+FLCN2_MOD_SEL :: 0x180;
+FLCN2_BROM_CURR_UCODE_ID :: 0x198;
+FLCN2_BROM_ENGIDMASK :: 0x19C;
+FLCN2_BROM_PARAADDR0 :: 0x210;
 RISCV_CPUCTL :: 0x388;
+RISCV_BR_RETCODE :: 0x65C;
 RISCV_BCR_CTRL :: 0x668;
+
+GSP_CLASS_AMPERE_3D :: 0xC797;
+GSP_CLASS_ADA_3D :: 0xC997;
+
+gpu_3d_class :: (arch: GpuArch) -> u32 #effects(computes) {
+  if arch == GpuArch.ada_sm89 {
+    return GSP_CLASS_ADA_3D;
+  }
+  if arch == GpuArch.ampere_sm86 {
+    return GSP_CLASS_AMPERE_3D;
+  }
+  return 0;
+}
 
 // BAR0 MMU TLB invalidation & Usermode Doorbell
 NV_VF_MMU_INVALIDATE_PDB :: 0xB830A0;
@@ -417,7 +439,13 @@ gpu_fill_launch :: (arch: GpuArch, desc: LaunchDesc, qmd_out: [] u8, cbuf0_out: 
   dw51 := pf_hi | (cast(u32)pf_blocks << 9) | (sass << 24);
   le_wr32(qmd_out, 51 * 4, dw51);
 
-  // Driver-owned cbuf0 windows
+  // Driver-owned cbuf0 dimensions (blockDim.xyz, gridDim.xyz) + windows (SM86/SM89 CUDA ABI).
+  le_wr32(cbuf0_out, 0x00, bx);
+  le_wr32(cbuf0_out, 0x04, by);
+  le_wr32(cbuf0_out, 0x08, bz);
+  le_wr32(cbuf0_out, 0x0C, gx);
+  le_wr32(cbuf0_out, 0x10, gy);
+  le_wr32(cbuf0_out, 0x14, gz);
   le_wr64(cbuf0_out, 0x18, NV_GPU_SHARED_MEM_WINDOW);
   le_wr64(cbuf0_out, 0x20, NV_GPU_LOCAL_MEM_WINDOW);
   le_wr64(cbuf0_out, 0x28, NV_CBUF0_STACK_LIMIT);
@@ -532,6 +560,168 @@ flcn_dma_xfer :: (
     oa_cpu_pause();
   }
   return false;
+}
+
+// Highest-set-bit + 1 fuse version decoder matching NVIDIA ksec2/kgspReadUcodeFuseVersion_GA100.
+fuse_bits_to_version :: (raw: u32) -> u32 #effects(traps) {
+  if raw == 0 {
+    return 0;
+  }
+  ver: u32 = 0;
+  cur := raw;
+  while cur != 0 {
+    cur = cur >> 1;
+    ver += 1;
+  }
+  return ver;
+}
+
+// Read 1-indexed ucode fuse version from GSP (0x8241C0) or SEC2 (0x824140).
+flcn_read_fuse_version :: (bar0: u64, fuse_base: u64, ucode_id: u32) -> u32 #effects(foreign, traps) {
+  if ucode_id == 0 || ucode_id > 16 {
+    return 0xFFFFFFFF;
+  }
+  reg := oa_mmio_rd32(bar0 + fuse_base + cast(u64)(ucode_id - 1) * 4);
+  return fuse_bits_to_version(reg);
+}
+
+// Select 384-byte RSA-3K signature byte offset inside VBIOS Falcon v3 descriptor using bitmask `sig_ver_mask`.
+vbios_select_rsa3k_sig_off :: (sig_ver_mask: u16, fuse_ver: u32) -> int #effects(traps) {
+  if fuse_ver >= 16 {
+    return -1;
+  }
+  want_bit := cast(u32)1 << fuse_ver;
+  mask := cast(u32)sig_ver_mask;
+  if (mask & want_bit) == 0 {
+    return -1;
+  }
+  off := 0;
+  bit := want_bit;
+  m := mask;
+  while true {
+    if ((bit & m) & 1) != 0 {
+      return off;
+    }
+    if (m & 1) != 0 {
+      off += VBIOS_RSA3K_SIG_BYTES;
+    }
+    m = m >> 1;
+    bit = bit >> 1;
+  }
+  return -1;
+}
+
+// Select RSA-3K signature index inside NVIDIA bindata BooterLoad / Scrubber signature table.
+booter_select_rsa3k_sig_idx :: (num_sigs: u32, fuse_ver: u32) -> int #effects(traps) {
+  if num_sigs == 0 {
+    return -1;
+  }
+  if num_sigs == 1 {
+    return 0;
+  }
+  if fuse_ver >= num_sigs {
+    return -1;
+  }
+  return cast(int)(num_sigs - 1 - fuse_ver);
+}
+
+HsExecParams :: struct {
+  dma_phys: u64;
+  code_off: u32;
+  imem_pa: u32;
+  imem_va: u32;
+  imem_size: u32;
+  data_off: u32;
+  dmem_pa: u32;
+  dmem_va: u32; // 0xFFFFFFFF for FLCN_DMEM_VA_INVALID
+  dmem_size: u32;
+  sig_dmem: u32;
+  eng_mask: u32;
+  ucode_id: u32;
+  use_mb: bool;
+  mb0_in: u32;
+  mb1_in: u32;
+}
+
+HsExecResult :: struct {
+  ok: bool;
+  mb0_out: u32;
+  mb1_out: u32;
+}
+
+// Execute a Heavy-Secure (HS) RSA-3K ucode on GSP or SEC2 Falcon via coherent sysmem DMA
+// (matches NVIDIA kgspExecuteHsFalcon_HAL and verified GA10x/AD10x cold-boot sequence).
+flcn_exec_hs :: (
+  bar0: u64,
+  flcn_base: u64,
+  riscv_base: u64,
+  fbif_base: u64,
+  p: HsExecParams
+) -> HsExecResult #effects(foreign, traps) {
+  res: HsExecResult;
+  fbif := bar0 + fbif_base;
+  flcn := bar0 + flcn_base;
+  rbase := bar0 + riscv_base;
+
+  // Enable physical DMA bypass (ALLOW_PHYS_NO_CTX) & set TRANSCFG(0) = COH_SYSMEM (1) | PHYSICAL (4) = 5.
+  oa_mmio_wr32(fbif + FBIF_CTL, oa_mmio_rd32(fbif + FBIF_CTL) | (cast(u32)1 << 7));
+  oa_mmio_wr32(flcn + FLCN_DMACTL, 0);
+  tcfg := oa_mmio_rd32(fbif + FBIF_TRANSCFG0);
+  oa_mmio_wr32(fbif + FBIF_TRANSCFG0, (tcfg & 0xFFFFFFF8) | 0x5);
+
+  // DMA IMEM (0x0614 = IMEM | SEC | SIZE_256B)
+  imem_src := p.dma_phys + cast(u64)p.code_off - cast(u64)p.imem_va;
+  if !flcn_dma_xfer(bar0, flcn_base, p.imem_pa, p.imem_va, imem_src, p.imem_size, 0x0614) {
+    return res;
+  }
+
+  // DMA DMEM (0x0600 = DMEM | SIZE_256B, plus bit 16 if dmem_va != INVALID)
+  dmem_src := p.dma_phys + cast(u64)p.data_off;
+  dmem_cmd: u32 = 0x0600;
+  dmem_mem_off: u32 = 0;
+  if p.dmem_va != 0xFFFFFFFF {
+    dmem_cmd |= cast(u32)1 << 16;
+    dmem_mem_off = p.dmem_va;
+    dmem_src -= cast(u64)p.dmem_va;
+  }
+  if !flcn_dma_xfer(bar0, flcn_base, p.dmem_pa, dmem_mem_off, dmem_src, p.dmem_size, dmem_cmd) {
+    return res;
+  }
+
+  // Program BROM/PKC signature parameters
+  oa_mmio_wr32(rbase + FLCN2_BROM_PARAADDR0, p.sig_dmem);
+  oa_mmio_wr32(rbase + FLCN2_BROM_ENGIDMASK, p.eng_mask);
+  oa_mmio_wr32(rbase + FLCN2_BROM_CURR_UCODE_ID, p.ucode_id & 0xFF);
+  oa_mmio_wr32(rbase + FLCN2_MOD_SEL, 1);
+
+  oa_mmio_wr32(flcn + FLCN_BOOTVEC, p.imem_va);
+  if p.use_mb {
+    oa_mmio_wr32(flcn + FLCN_MAILBOX0, p.mb0_in);
+    oa_mmio_wr32(flcn + FLCN_MAILBOX1, p.mb1_in);
+  }
+  oa_fence_mfence();
+
+  // Start Falcon CPU (respecting ALIAS_EN bit 6)
+  cpuctl := oa_mmio_rd32(flcn + FLCN_CPUCTL);
+  if (cpuctl & (cast(u32)1 << 6)) != 0 {
+    oa_mmio_wr32(flcn + FLCN_CPUCTL_ALIAS, 2);
+  } else {
+    oa_mmio_wr32(flcn + FLCN_CPUCTL, 2);
+  }
+
+  // Poll CPUCTL.HALTED (bit 4)
+  for _spin: 0..<40000000 {
+    if (oa_mmio_rd32(flcn + FLCN_CPUCTL) & (cast(u32)1 << 4)) != 0 {
+      res.ok = true;
+      if p.use_mb {
+        res.mb0_out = oa_mmio_rd32(flcn + FLCN_MAILBOX0);
+        res.mb1_out = oa_mmio_rd32(flcn + FLCN_MAILBOX1);
+      }
+      return res;
+    }
+    oa_cpu_pause();
+  }
+  return res;
 }
 
 // Direct BAR0 MMU TLB invalidation for externally-owned Ampere/Ada VASpaces.
@@ -944,9 +1134,18 @@ oa_gpu_query_telemetry_bar0 :: (bar0: u64, out4: [] u32) -> u32 #export_c #effec
   #assert (le_rd32_mut(qmd_sm86[..], 51 * 4) >> 24) == 0x86;
   #assert (le_rd32_mut(qmd_sm89[..], 51 * 4) >> 24) == 0x89;
   #assert (le_rd32_mut(qmd_sm86[..], 51 * 4) & 0x00FFFFFF) == (le_rd32_mut(qmd_sm89[..], 51 * 4) & 0x00FFFFFF);
+  #assert le_rd32_mut(cbuf0[..], 0x00) == 256 && le_rd32_mut(cbuf0[..], 0x04) == 1 && le_rd32_mut(cbuf0[..], 0x08) == 1;
+  #assert le_rd32_mut(cbuf0[..], 0x0C) == 1 && le_rd32_mut(cbuf0[..], 0x10) == 1 && le_rd32_mut(cbuf0[..], 0x14) == 1;
   #assert le_rd64_mut(cbuf0[..], 0x18) == NV_GPU_SHARED_MEM_WINDOW;
   #assert le_rd64_mut(cbuf0[..], 0x20) == NV_GPU_LOCAL_MEM_WINDOW;
   #assert le_rd64_mut(cbuf0[..], 0x28) == NV_CBUF0_STACK_LIMIT;
+
+  // Fuse & RSA-3K signature selection checks.
+  #assert fuse_bits_to_version(0) == 0 && fuse_bits_to_version(1) == 1 && fuse_bits_to_version(3) == 2 && fuse_bits_to_version(7) == 3;
+  #assert vbios_select_rsa3k_sig_off(0x0005, 0) == 0 && vbios_select_rsa3k_sig_off(0x0005, 2) == 384 && vbios_select_rsa3k_sig_off(0x0005, 1) == -1;
+  #assert booter_select_rsa3k_sig_idx(2, 0) == 1 && booter_select_rsa3k_sig_idx(2, 1) == 0 && booter_select_rsa3k_sig_idx(2, 2) == -1;
+  #assert booter_select_rsa3k_sig_idx(1, 5) == 0;
+  #assert gpu_3d_class(GpuArch.ampere_sm86) == 0xC797 && gpu_3d_class(GpuArch.ada_sm89) == 0xC997;
 
   // Pushbuffer builders check.
   pb: [32] u32;

@@ -847,6 +847,19 @@ static void test_elf_and_radix3(void) {
   check_true(oa_fw_sections((coax_rv_u8){elf, 512}, (coax_v_u64){sec, 6}) == 1, "oa_fw_sections");
   check_true(sec[0] == 128 && sec[1] == 32 && sec[2] == 160 && sec[3] == 10 && sec[4] == 176 && sec[5] == 16,
              "fw_sections exact");
+  check_true(oa_fw_sections_arch((coax_rv_u8){elf, 512}, 1, (coax_v_u64){sec, 6}) == 1 && sec[4] == 176,
+             "fw_sections_arch GA10x");
+  check_true(oa_fw_sections_arch((coax_rv_u8){elf, 512}, 2, (coax_v_u64){sec, 6}) == 0,
+             "fw_sections_arch rejects GA10x-only ELF for AD10x");
+  /* Switch signature section name to .fwsignature_ad10x and verify AD10x selection */
+  uint8_t elf_ad[512];
+  memcpy(elf_ad, elf, 512);
+  memcpy(elf_ad + 64 + 31, ".fwsignature_ad10x", 18);
+  check_true(oa_fw_sections_arch((coax_rv_u8){elf_ad, 512}, 2, (coax_v_u64){sec, 6}) == 1 &&
+             sec[4] == 176 && sec[5] == 16,
+             "fw_sections_arch AD10x");
+  check_true(oa_fw_sections_arch((coax_rv_u8){elf_ad, 512}, 1, (coax_v_u64){sec, 6}) == 0,
+             "fw_sections_arch rejects AD10x-only ELF for GA10x");
   check_true(oa_fw_sections((coax_rv_u8){elf, 511}, (coax_v_u64){sec, 6}) == 0, "fw_sections truncated");
   elf[160] = 'X';
   check_true(oa_fw_sections((coax_rv_u8){elf, 512}, (coax_v_u64){sec, 6}) == 0, "fw_sections wrong version");
@@ -1067,6 +1080,12 @@ static void test_ga10x_ad10x_and_qmd(void) {
 
     compare_bytes(arch == 1 ? "QMD v03_00 SM86" : "QMD v03_00 SM89", qmd_guard + 16, exp_qmd, 256);
 
+    wr32(exp_cbuf0, 0x00, 256U); /* blockDim.x */
+    wr32(exp_cbuf0, 0x04, 1U);   /* blockDim.y */
+    wr32(exp_cbuf0, 0x08, 1U);   /* blockDim.z */
+    wr32(exp_cbuf0, 0x0C, 1U);   /* gridDim.x */
+    wr32(exp_cbuf0, 0x10, 1U);   /* gridDim.y */
+    wr32(exp_cbuf0, 0x14, 1U);   /* gridDim.z */
     wr64(exp_cbuf0, 0x18, 0x0000729400000000ULL);
     wr64(exp_cbuf0, 0x20, 0x0000729300000000ULL);
     wr64(exp_cbuf0, 0x28, 0x0000000000FFFDC0ULL);

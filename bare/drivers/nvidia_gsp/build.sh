@@ -68,16 +68,26 @@ MODULES=(
   gmmu_v2
   ga10x_ad10x
   m2_rehearsal
+  hw_bringup
+)
+
+COAX_PKG_FLAGS=(
+  --pkg "coax=$ROOT/vendor/coax/coax/lib"
+  --pkg "os=$ROOT/core"
 )
 
 echo "==> 1. Running Coax #test checks on all NVIDIA GSP driver units"
 for mod in "${MODULES[@]}"; do
-  (cd "$ROOT" && "$COAX" test "bare/drivers/nvidia_gsp/${mod}.coax")
+  if [[ "$mod" == "hw_bringup" ]]; then
+    (cd "$ROOT" && "$COAX" test "${COAX_PKG_FLAGS[@]}" "bare/drivers/nvidia_gsp/${mod}.coax" --only "hw_bringup")
+  else
+    (cd "$ROOT" && "$COAX" test "${COAX_PKG_FLAGS[@]}" "bare/drivers/nvidia_gsp/${mod}.coax")
+  fi
 done
 
 echo "==> 2. Emitting freestanding C11 (--freestanding --no-float) and cross-compiling ELF + PE32+"
 for mod in "${MODULES[@]}"; do
-  (cd "$ROOT" && COAX_SERVE=0 "$COAX" c "bare/drivers/nvidia_gsp/${mod}.coax" \
+  (cd "$ROOT" && COAX_SERVE=0 "$COAX" c "${COAX_PKG_FLAGS[@]}" "bare/drivers/nvidia_gsp/${mod}.coax" \
     --freestanding --no-float --library \
     --header "$OUT_DIR/${mod}.h") > "$OUT_DIR/${mod}.c"
 
@@ -95,18 +105,14 @@ verify_undef_symbols "$OUT_DIR/mmio_boundary.elf.o" '^$'
 "$CLANG" "${WIN_CFLAGS[@]}" -c "$DIR/mmio_boundary.c" -o "$OUT_DIR/mmio_boundary.win.o"
 verify_undef_symbols "$OUT_DIR/mmio_boundary.win.o" '^$'
 
-echo "==> 4. Compiling UEFI PE32+ entry + M2 BSS shim and linking BOOTX64_M2.EFI"
-"$CLANG" "${WIN_CFLAGS[@]}" -DOA_BARE_TEST_TRAP=0 -c "$ROOT/bare/boot/efi_entry.c" -o "$OUT_DIR/efi_entry.win.o"
-verify_undef_symbols "$OUT_DIR/efi_entry.win.o" '^oa_bare_main$'
-
-"$CLANG" "${WIN_CFLAGS[@]}" -I"$OUT_DIR" -c "$DIR/m2_efi_shim.c" -o "$OUT_DIR/m2_efi_shim.win.o"
-verify_undef_symbols "$OUT_DIR/m2_efi_shim.win.o" '^oa_m2_rehearsal_run$'
+echo "==> 4. Compiling dual-mode UEFI PE32+ loader m2_hw_efi.c (0 libc) and linking BOOTX64_M2.EFI"
+"$CLANG" "${WIN_CFLAGS[@]}" -I"$OUT_DIR" -c "$DIR/m2_hw_efi.c" -o "$OUT_DIR/m2_hw_efi.win.o"
+verify_undef_symbols "$OUT_DIR/m2_hw_efi.win.o" '^(oa_m2_hw_run|oa_m2_rehearsal_run)$'
 
 "$LLD_LINK" /subsystem:efi_application /entry:efi_main /nodefaultlib \
   /out:"$OUT_DIR/BOOTX64_M2.EFI" \
-  "$OUT_DIR/efi_entry.win.o" \
-  "$OUT_DIR/m2_efi_shim.win.o" \
-  "$OUT_DIR/m2_rehearsal.win.o" \
+  "$OUT_DIR/m2_hw_efi.win.o" \
+  "$OUT_DIR/hw_bringup.win.o" \
   "$OUT_DIR/mmio_boundary.win.o"
 
 ls -lh "$OUT_DIR/BOOTX64_M2.EFI"

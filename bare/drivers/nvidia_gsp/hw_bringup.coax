@@ -1,0 +1,1754 @@
+// OpenAgents OS: Real-Silicon Freestanding Coax NVIDIA GA10x/AD10x Bare-Metal Cold-Boot Driver.
+// Executes the complete zero-Linux, zero-libc, zero-float hardware cold-boot & compute smoke flow:
+//   1. PCIe ECAM enable + BAR0 chip/WPR2/VBIOS PROM (0x300000) fetch & FWSEC-FRTS execution
+//   2. Ada AD10x Securescrub check/execution on SEC2 (if BSI_SECURE_SCRATCH_15 handoff < 3)
+//   3. R610 610.43.02 RISC-V ELF (.fwimage + .fwsignature_ad10x/.fwsignature_ga10x) -> 3-level Radix3
+//   4. 516 KiB SPSC Message Queue + LIBOS3 logs + GspFwWprMeta + SEC2 BooterLoad -> GSP_INIT_DONE
+//   5. R610 RM hierarchy (Client/Device/Subdevice/VASpace/ChGrp/CtxShare/0xC56F/0xC9C0|0xC7C0/0xC997|0xC797/0xC7B5)
+//   6. Ampere/Ada 5-level GMMU v2 + GR context buffer promotion + BAR0 MMU TLB invalidation
+//   7. `.coaxgpu` v1 SHA-256 + `#authority` SM86/SM89 SASS safety audit -> QMD v03_00 launch ->
+//      0xC7B5 VRAM->sysmem DMA readback -> 256/256 exact thread verification -> live telemetry ->
+//      `M2_SILICON_SMOKE_PASS`!
+#load "m2_rehearsal.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@os/policy/sass-audit-policy.coax";
+
+// ---- Freestanding `.coaxgpu` v1 Parser + SHA-256 + `#authority` SASS Audit ----
+
+HW_CXG_HEADER_BYTES :: 32;
+HW_CXG_ENTRY_BYTES  :: 128;
+
+HwCoaxGpuKernel :: struct {
+  ok: bool;
+  arch: u32;
+  code_offset: u64;
+  code_bytes: u64;
+  num_regs: u32;
+  shmem_bytes: u32;
+}
+
+hw_verify_coaxgpu_entry0 :: (bundle: [] const u8, want_arch: u32, audit_scr: [] u8) -> HwCoaxGpuKernel #effects(all) {
+  fail: HwCoaxGpuKernel;
+  if bundle.count < HW_CXG_HEADER_BYTES + HW_CXG_ENTRY_BYTES {
+    return fail;
+  }
+  if bundle[0] != 'C' || bundle[1] != 'X' || bundle[2] != 'G' || bundle[3] != 'P' ||
+     bundle[4] != 'U' || bundle[5] != '1' || bundle[6] != 0   || bundle[7] != 0 {
+    return fail;
+  }
+  ver := le_rd32(bundle, 8);
+  arch := le_rd32(bundle, 12);
+  kcount := le_rd32(bundle, 16);
+  esize := le_rd32(bundle, 20);
+  total := le_rd64(bundle, 24);
+  if ver != 1 || arch != want_arch || !sass_arch_valid(arch) ||
+     kcount < 1 || kcount > 256 || esize != HW_CXG_ENTRY_BYTES ||
+     total != cast(u64)bundle.count {
+    return fail;
+  }
+  dir_end := cast(u64)HW_CXG_HEADER_BYTES + cast(u64)kcount * cast(u64)HW_CXG_ENTRY_BYTES;
+  if dir_end > total {
+    return fail;
+  }
+
+  // Parse directory entry 0 (offset 32)
+  eoff := HW_CXG_HEADER_BYTES;
+  coff := le_rd64(bundle, eoff + 64);
+  cbytes := le_rd64(bundle, eoff + 72);
+  nregs := le_rd32(bundle, eoff + 80);
+  shmem := le_rd32(bundle, eoff + 84);
+  rsvd := le_rd32(bundle, eoff + 92);
+  if rsvd != 0 || coff < dir_end || (coff & 127) != 0 ||
+     cbytes == 0 || (cbytes & 15) != 0 || cbytes > 65536 ||
+     coff > total || cbytes > total - coff {
+    return fail;
+  }
+
+  // Verify SHA-256 of raw SASS bytes against directory entry digest @ eoff + 96
+  code := bundle[cast(int)coff..<cast(int)(coff + cbytes)];
+  state: [112] u8;
+  if sha256_init(state[..]) != SHA_OK {
+    return fail;
+  }
+  chunk: [1024] u8;
+  at := 0;
+  while at < code.count {
+    take := ifx code.count - at < 1024 then code.count - at else 1024;
+    for i: 0..<take {
+      chunk[i] = code[at + i];
+    }
+    if sha256_update_checked(state[..], chunk[0..<take], false) != SHA_OK {
+      return fail;
+    }
+    at += take;
+  }
+  digest: [32] u8;
+  if sha256_final_checked(state[..], digest[..], false) != SHA_OK {
+    return fail;
+  }
+  for b: 0..<32 {
+    if digest[b] != bundle[eoff + 96 + b] {
+      return fail;
+    }
+  }
+
+  // Run `#authority` SM86/SM89 static SASS safety audit
+  ares := sass_audit_kernel(arch, code, audit_scr);
+  if !ares.ok {
+    return fail;
+  }
+
+  return HwCoaxGpuKernel.{
+    ok = true,
+    arch = arch,
+    code_offset = coff,
+    code_bytes = cbytes,
+    num_regs = nregs,
+    shmem_bytes = shmem,
+  };
+}
+
+// ---- Fixed 4 KiB-aligned DMA work-arena offsets (total 40 MiB = 0x0280_0000) ----
+
+HW_DMA_TOTAL_BYTES     :: 0x02800000; // 40 MiB
+HW_OFF_VBIOS_BUF       :: 0x00000000; // 1 MiB
+HW_SZ_VBIOS_BUF        :: 0x00100000;
+HW_OFF_FWSEC_DMA       :: 0x00100000; // 256 KiB
+HW_SZ_FWSEC_DMA        :: 0x00040000;
+HW_OFF_GSP_SIG         :: 0x00140000; // 16 KiB
+HW_SZ_GSP_SIG          :: 0x00004000;
+HW_OFF_GSP_BOOT        :: 0x00144000; // 128 KiB
+HW_SZ_GSP_BOOT         :: 0x00020000;
+HW_OFF_WPR_META        :: 0x00164000; // 4 KiB
+HW_OFF_ARGS_CACHED     :: 0x00165000; // 4 KiB
+HW_OFF_LIBOS_ARGS      :: 0x00166000; // 4 KiB
+HW_OFF_RM_MON          :: 0x00167000; // 4 KiB
+HW_OFF_FLUSH_BUF       :: 0x00168000; // 4 KiB
+HW_OFF_NOTIFY_BUF      :: 0x00169000; // 4 KiB
+HW_OFF_MQ_BUF          :: 0x0016A000; // 516 KiB (129 * 4 KiB)
+HW_SZ_MQ_BUF           :: 0x00081000;
+HW_OFF_LOG_INIT        :: 0x001EB000; // 64 KiB
+HW_OFF_LOG_INTR        :: 0x001FB000; // 256 KiB
+HW_OFF_LOG_RM          :: 0x0023B000; // 256 KiB
+HW_OFF_LOG_MNOC        :: 0x0027B000; // 64 KiB
+HW_OFF_LOG_DBG         :: 0x0028B000; // 64 KiB
+HW_OFF_LOG_ROOT        :: 0x0029B000; // 4 KiB
+HW_OFF_LOG_RMON        :: 0x0029C000; // 4 KiB
+HW_OFF_LOG_KRNL        :: 0x0029D000; // 64 KiB
+HW_OFF_RADIX3_TBL      :: 0x002AD000; // 256 KiB
+HW_SZ_RADIX3_TBL       :: 0x00040000;
+HW_OFF_TX_WIRE         :: 0x002ED000; // 64 KiB
+HW_OFF_RX_WIRE         :: 0x002FD000; // 64 KiB
+HW_OFF_RPC_SCRATCH     :: 0x0030D000; // 64 KiB (body, params, static_info, grctx_info)
+HW_OFF_MTHDBUF         :: 0x0031D000; // 128 KiB
+HW_OFF_INST_COMP       :: 0x0033D000; // 4 KiB
+HW_OFF_USERD_COMP      :: 0x0033E000; // 4 KiB
+HW_OFF_GPFIFO_COMP     :: 0x0033F000; // 32 KiB
+HW_OFF_PB_BUF          :: 0x00347000; // 64 KiB (pushbuffer + sem @ +0x8000)
+HW_OFF_QMD_BUF         :: 0x00357000; // 64 KiB (QMD + cbuf0 @ +0x100 + rel0 @ +0x2000 + out @ +0x3000)
+HW_OFF_CODE_BUF        :: 0x00367000; // 64 KiB (SASS code)
+HW_OFF_LMEM_BUF        :: 0x00377000; // 64 KiB (shader local mem)
+HW_OFF_SASS_SCRATCH    :: 0x00387000; // 4 KiB (sass_audit_kernel scratch)
+HW_OFF_GMMU_ARENA      :: 0x00400000; // 4 MiB (1024 pages)
+HW_GMMU_PAGE_CAP       :: 1024;
+HW_OFF_GRCTX_MEM       :: 0x00800000; // 32 MiB (zeroed coherent sysmem for GR ctx buffers)
+HW_SZ_GRCTX_MEM        :: 0x02000000;
+
+// Sub-regions inside HW_OFF_RPC_SCRATCH (64 KiB)
+HW_SCR_RPC_BODY        :: HW_OFF_RPC_SCRATCH + 0x0000; // 4 KiB
+HW_SCR_PARAMS          :: HW_OFF_RPC_SCRATCH + 0x1000; // 4 KiB
+HW_SCR_STATIC_INFO     :: HW_OFF_RPC_SCRATCH + 0x2000; // 4 KiB
+HW_SCR_GRCTX_INFO      :: HW_OFF_RPC_SCRATCH + 0x3000; // 4 KiB
+HW_SCR_SYSINFO         :: HW_OFF_RPC_SCRATCH + 0x4000; // 4 KiB
+HW_SCR_REGTBL          :: HW_OFF_RPC_SCRATCH + 0x5000; // 4 KiB
+HW_SCR_HS_EV           :: HW_OFF_RPC_SCRATCH + 0x6000; // 4 KiB
+
+// ---- RM Object Classes, Control Commands, Handles & Fixed GPU VAs ----
+
+M2_NV01_ROOT_CLIENT             :: 0x00000041;
+M2_NV01_DEVICE_0                :: 0x00000080;
+M2_NV20_SUBDEVICE_0             :: 0x00002080;
+M2_FERMI_VASPACE_A              :: 0x000090F1;
+M2_KEPLER_CHANNEL_GROUP_A       :: 0x0000A06C;
+M2_FERMI_CONTEXT_SHARE_A        :: 0x00009067;
+
+M2_CTRL_CE_MTHDBUF_SIZE         :: 0x20802A08;
+M2_CTRL_GR_CTX_BUF_INFO         :: 0x20800A32;
+M2_CTRL_GPU_PROMOTE_CTX         :: 0x2080012B;
+M2_CTRL_GPFIFO_SCHEDULE         :: 0xA06C0101;
+M2_CTRL_GET_WORK_SUBMIT_TOKEN   :: 0xC36F0108;
+
+M2_H_CLIENT                     :: 0xC1000001;
+M2_H_DEVICE                     :: 0xC1000002;
+M2_H_SUBDEV                     :: 0xC1000003;
+M2_H_VASPACE                    :: 0xC1000004;
+M2_H_CHGRP                      :: 0xC1000005;
+M2_H_CTXSHARE                   :: 0xC1000006;
+M2_H_CH_COMP                    :: 0xC1000007;
+M2_H_OBJ_COMP                   :: 0xC1000008;
+M2_H_OBJ_3D                     :: 0x42000009;
+M2_H_OBJ_COPY                   :: 0xC100000A;
+
+M2_VA_GPFIFO_COMP               :: 0x0000001000000000;
+M2_VA_PB                        :: 0x0000001000020000;
+M2_VA_QMD                       :: 0x0000001000030000;
+M2_VA_CODE                      :: 0x0000001000040000;
+M2_VA_LMEM                      :: 0x0000001000050000;
+M2_VA_GRCTX_BASE                :: 0x0000001800000000;
+M2_VA_SMOKE_VRAM                :: 0x0000002000000000;
+
+M2_SMOKE_BASE_VAL               :: 0x00001000;
+M2_SMOKE_REL_VAL                :: (cast(u64)0xCAFEBABE << 32) | 0x12345678;
+
+// ---- Helpers ----
+
+hw_libos_region_str :: (dst: [] u8, tag: string, dma: u64, size: u64) -> bool #effects(reads, writes, traps) {
+  tb: [8] u8;
+  bytes_zero(tb[..], 0, 8);
+  lim := ifx tag.count > 8 then 8 else tag.count;
+  for i: 0..<lim {
+    tb[i] = tag[i];
+  }
+  return r610_libos_region(dst, tb[0..<lim], dma, size);
+}
+
+hw_fill_log_ptes :: (dma: [] u8, off: int, pa: u64, num_pages: int) #effects(writes, traps) {
+  le_wr64(dma, off, 0);
+  for i: 0..<num_pages {
+    le_wr64(dma, off + 8 + i * 8, pa + cast(u64)i * 4096);
+  }
+}
+
+hw_write_cstr :: (dst: [] u8, off: int, s: string) -> int #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    dst[off + i] = s[i];
+  }
+  dst[off + s.count] = 0;
+  return off + s.count + 1;
+}
+
+// Build R610 mandatory SET_REGISTRY table (117 bytes):
+//   RMSecBusResetEnable=1, RMForcePcieConfigSave=1, RMDevidCheckIgnore=1
+hw_build_reg_table :: (dst: [] u8) -> int #effects(reads, writes, traps) {
+  if dst.count < 128 {
+    return 0;
+  }
+  bytes_zero(dst, 0, 128);
+  s0_off := 8 + 3 * 16; // 56
+  s1_off := hw_write_cstr(dst, s0_off, "RMSecBusResetEnable");
+  s2_off := hw_write_cstr(dst, s1_off, "RMForcePcieConfigSave");
+  end_off := hw_write_cstr(dst, s2_off, "RMDevidCheckIgnore");
+
+  le_wr32(dst, 0, cast(u32)end_off);
+  le_wr32(dst, 4, 3);
+
+  offs: [3] int = [3] int.[s0_off, s1_off, s2_off];
+  for i: 0..<3 {
+    e := 8 + i * 16;
+    le_wr32(dst, e + 0, cast(u32)offs[i]);
+    dst[e + 4] = 1; // PACKED_REGISTRY_TYPE_DWORD
+    le_wr32(dst, e + 8, 1);
+    le_wr32(dst, e + 12, 4);
+  }
+  return end_off;
+}
+
+// Scan 512-byte aligned offsets in VBIOS PROM copy for 0xAA55 + "PCIR".
+hw_find_vbios_rom_off :: (prom: [] const u8) -> int #effects(reads, traps) {
+  off := 0;
+  while off + 64 <= prom.count {
+    if le_rd16(prom, off) == VBIOS_SIG_PCI {
+      pcir_rel := cast(int)le_rd16(prom, off + 24);
+      if off + pcir_rel + 24 <= prom.count && le_rd32(prom, off + pcir_rel) == VBIOS_SIG_PCIR {
+        return off;
+      }
+    }
+    off += 512;
+  }
+  return -1;
+}
+
+// ---- GSP RPC Transport & Async 0x1027 HS Binary Event Handler ----
+
+HwRpcState :: struct {
+  bar0: u64;
+  dma_pa: u64;
+  tx_seq: u32;
+  rpc_seq: u32;
+  rb_app_ver: u32;
+}
+
+hw_handle_load_exec_hs :: (st: HwRpcState, dma: [] u8, ev80: [] const u8) -> bool #effects(foreign, reads, traps) {
+  bar0 := st.bar0;
+  // 1. Wait for GSP processor suspend (GSP MAILBOX0 bit 31 = 0x80000000)
+  susp := false;
+  for _spin: 0..<40000000 {
+    if (oa_mmio_rd32(bar0 + GSP_FLCN_BASE + FLCN_MAILBOX0) & 0x80000000) != 0 {
+      susp = true;
+      break;
+    }
+    oa_cpu_pause();
+  }
+  if !susp {
+    return false;
+  }
+
+  // 2. Reset GSP into Falcon mode & configure FBIF TRANSCFG(0) = LOCAL_FB (0) | PHYSICAL (4)
+  if !flcn_reset_falcon(bar0, GSP_FLCN_BASE, GSP_RISCV_BASE) {
+    return false;
+  }
+  fbif := bar0 + GSP_FBIF_BASE;
+  flcn := bar0 + GSP_FLCN_BASE;
+  rbase := bar0 + GSP_RISCV_BASE;
+  oa_mmio_wr32(fbif + FBIF_CTL, oa_mmio_rd32(fbif + FBIF_CTL) | (cast(u32)1 << 7));
+  oa_mmio_wr32(flcn + FLCN_DMACTL, 0);
+  tcfg := oa_mmio_rd32(fbif + FBIF_TRANSCFG0);
+  oa_mmio_wr32(fbif + FBIF_TRANSCFG0, (tcfg & 0xFFFEFFF0) | 0x4);
+
+  // 3a. DMA IMEM directly from FB (imemPhysAddr @ +0, ucodeImemVA @ +32, PA @ +36, Size @ +40)
+  imem_phys := le_rd64(ev80, 0);
+  dmem_phys := le_rd64(ev80, 8);
+  imem_va := le_rd32(ev80, 32);
+  imem_pa := le_rd32(ev80, 36);
+  imem_sz := le_rd32(ev80, 40);
+  dmem_va := le_rd32(ev80, 44);
+  dmem_pa := le_rd32(ev80, 48);
+  dmem_sz := le_rd32(ev80, 52);
+  sig_dmem := le_rd32(ev80, 56);
+  eng_mask := le_rd32(ev80, 60);
+  ucode_id := le_rd32(ev80, 64);
+
+  if !flcn_dma_xfer(bar0, GSP_FLCN_BASE, imem_pa, imem_va, imem_phys, imem_sz, 0x0614) {
+    return false;
+  }
+  dmem_cmd: u32 = 0x0600;
+  dmem_moff: u32 = 0;
+  if dmem_va != 0xFFFFFFFF {
+    dmem_cmd |= cast(u32)1 << 16;
+    dmem_moff = dmem_va;
+  }
+  if !flcn_dma_xfer(bar0, GSP_FLCN_BASE, dmem_pa, dmem_moff, dmem_phys, dmem_sz, dmem_cmd) {
+    return false;
+  }
+
+  // 3c. Program GSP BROM PKC params, write 0xFE to MAILBOX0, start GSP Falcon, wait HALT
+  oa_mmio_wr32(rbase + FLCN2_BROM_PARAADDR0, sig_dmem);
+  oa_mmio_wr32(rbase + FLCN2_BROM_ENGIDMASK, eng_mask);
+  oa_mmio_wr32(rbase + FLCN2_BROM_CURR_UCODE_ID, ucode_id & 0xFF);
+  oa_mmio_wr32(rbase + FLCN2_MOD_SEL, 1);
+
+  oa_mmio_wr32(flcn + FLCN_MAILBOX0, 0xFE);
+  oa_mmio_wr32(flcn + FLCN_BOOTVEC, imem_va);
+  oa_fence_mfence();
+
+  if (oa_mmio_rd32(flcn + FLCN_CPUCTL) & (cast(u32)1 << 6)) != 0 {
+    oa_mmio_wr32(flcn + FLCN_CPUCTL_ALIAS, 2);
+  } else {
+    oa_mmio_wr32(flcn + FLCN_CPUCTL, 2);
+  }
+
+  halted := false;
+  for _spin: 0..<40000000 {
+    if (oa_mmio_rd32(flcn + FLCN_CPUCTL) & (cast(u32)1 << 4)) != 0 {
+      halted = true;
+      break;
+    }
+    oa_cpu_pause();
+  }
+  if !halted {
+    return false;
+  }
+
+  // 4. Core resume: reset GSP to RISC-V, reload LibosInitArgs PA into GSP MAILBOX0/1, kick SEC2
+  if !flcn_reset_riscv(bar0, GSP_FLCN_BASE, GSP_RISCV_BASE) {
+    return false;
+  }
+  oa_fence_mfence();
+  libos_pa := st.dma_pa + HW_OFF_LIBOS_ARGS;
+  oa_mmio_wr32(flcn + FLCN_MAILBOX0, cast(u32)(libos_pa & 0xFFFFFFFF));
+  oa_mmio_wr32(flcn + FLCN_MAILBOX1, cast(u32)((libos_pa >> 32) & 0xFFFFFFFF));
+
+  sec := bar0 + SEC2_FLCN_BASE;
+  if (oa_mmio_rd32(sec + FLCN_CPUCTL) & (cast(u32)1 << 6)) != 0 {
+    oa_mmio_wr32(sec + FLCN_CPUCTL_ALIAS, 2);
+  } else {
+    oa_mmio_wr32(sec + FLCN_CPUCTL, 2);
+  }
+
+  // Wait for NV_PGC6_BSI_SECURE_SCRATCH_14 (0x1180F8) bit 26 (0x04000000)
+  reloaded := false;
+  for _spin: 0..<40000000 {
+    if (oa_mmio_rd32(bar0 + NV_PGC6_BSI_SECURE_SCRATCH_14) & 0x04000000) != 0 {
+      reloaded = true;
+      break;
+    }
+    oa_cpu_pause();
+  }
+  if !reloaded {
+    return false;
+  }
+  oa_mmio_wr32(flcn + FLCN_OS, st.rb_app_ver);
+  _ = dma.count;
+  return true;
+}
+
+HwRpcOut :: struct {
+  ok: bool;
+  st: HwRpcState;
+  rx_len: u64;
+}
+
+hw_gsp_send_rpc :: (
+  st_in: HwRpcState,
+  dma: [] u8,
+  body_off: int,
+  body_len: int,
+  fn_id: u32,
+  peer_linked: bool
+) -> HwRpcOut #effects(foreign, reads, writes, traps) {
+  st := st_in;
+  wire := dma[HW_OFF_TX_WIRE..<HW_OFF_TX_WIRE + 65536];
+  body := dma[body_off..<body_off + body_len];
+  padded := r610_rpc_wire(wire, body, fn_id, st.tx_seq, st.rpc_seq);
+  if padded == 0 {
+    return HwRpcOut.{ ok = false, st = st, rx_len = 0 };
+  }
+  st.tx_seq = cast(u32)((cast(u64)st.tx_seq + 1) & 0xFFFFFFFF);
+  st.rpc_seq = cast(u32)((cast(u64)st.rpc_seq + 1) & 0xFFFFFFFF);
+
+  cmdq := dma[HW_OFF_MQ_BUF + 0x1000..<HW_OFF_MQ_BUF + 0x41000];
+  statq := dma[HW_OFF_MQ_BUF + 0x41000..<HW_OFF_MQ_BUF + 0x81000];
+  oa_fence_lfence();
+  slots := r610_queue_push(cmdq, statq, peer_linked, wire[0..<cast(int)padded]);
+  if slots == 0 {
+    return HwRpcOut.{ ok = false, st = st, rx_len = 0 };
+  }
+  oa_fence_mfence();
+  oa_mmio_wr32(st.bar0 + NV_PGSP_QUEUE_HEAD0, 0);
+  return HwRpcOut.{ ok = true, st = st, rx_len = 0 };
+}
+
+hw_rpc_call :: (
+  st_in: HwRpcState,
+  dma: [] u8,
+  body_off: int,
+  body_len: int,
+  fn_id: u32
+) -> HwRpcOut #effects(foreign, reads, writes, traps) {
+  sent := hw_gsp_send_rpc(st_in, dma, body_off, body_len, fn_id, true);
+  if !sent.ok {
+    return sent;
+  }
+  st := sent.st;
+  cmdq := dma[HW_OFF_MQ_BUF + 0x1000..<HW_OFF_MQ_BUF + 0x41000];
+  statq := dma[HW_OFF_MQ_BUF + 0x41000..<HW_OFF_MQ_BUF + 0x81000];
+  rx := dma[HW_OFF_RX_WIRE..<HW_OFF_RX_WIRE + 65536];
+  ev80 := dma[HW_SCR_HS_EV..<HW_SCR_HS_EV + 80];
+
+  start := oa_rdtsc();
+  limit: u64 = 25000000000;
+  while true {
+    oa_fence_lfence();
+    got := r610_queue_pop(statq, cmdq, rx);
+    if got > 0 {
+      ev_fn := le_rd32_mut(rx, 16 + 12);
+      ev_res := le_rd32_mut(rx, 16 + 16);
+      if ev_fn == fn_id {
+        if ev_res != 0 {
+          m2_puts("HW_RPC_ERR fn=");
+          m2_put_hex(cast(u64)fn_id, 4);
+          m2_puts(" res=");
+          m2_put_hex(cast(u64)ev_res, 8);
+          m2_puts("\r\n");
+          return HwRpcOut.{ ok = false, st = st, rx_len = got };
+        }
+        return HwRpcOut.{ ok = true, st = st, rx_len = got };
+      }
+      if ev_fn == R610_EV_HS_BINARY {
+        if r610_hs_binary_event(rx[16..<cast(int)got], ev80) {
+          _ = hw_handle_load_exec_hs(st, dma, ev80);
+        }
+      }
+      continue;
+    }
+    oa_cpu_pause();
+    now := oa_rdtsc();
+    if now >= start && now - start >= limit {
+      m2_puts("HW_RPC_TIMEOUT fn=");
+      m2_put_hex(cast(u64)fn_id, 4);
+      m2_puts("\r\n");
+      return HwRpcOut.{ ok = false, st = st, rx_len = 0 };
+    }
+  }
+  return HwRpcOut.{ ok = false, st = st, rx_len = 0 };
+}
+
+hw_rm_alloc :: (
+  st_in: HwRpcState,
+  dma: [] u8,
+  h_client: u32,
+  h_parent: u32,
+  h_object: u32,
+  h_class: u32,
+  params_off: int,
+  params_sz: u32
+) -> HwRpcOut #effects(foreign, reads, writes, traps) {
+  body := dma[HW_SCR_RPC_BODY..<HW_SCR_RPC_BODY + 4096];
+  le_wr32(body, 0, h_client);
+  le_wr32(body, 4, h_parent);
+  le_wr32(body, 8, h_object);
+  le_wr32(body, 12, h_class);
+  le_wr32(body, 16, 0);
+  le_wr32(body, 20, params_sz);
+  le_wr32(body, 24, 0);
+  le_wr32(body, 28, 0);
+  if params_sz > 0 {
+    bytes_copy_mut(body, 32, dma, params_off, cast(int)params_sz);
+  }
+  r := hw_rpc_call(st_in, dma, HW_SCR_RPC_BODY, 32 + cast(int)params_sz, R610_RPC_ALLOC);
+  if !r.ok {
+    return r;
+  }
+  rm_st := le_rd32_mut(dma, HW_OFF_RX_WIRE + 48 + 16);
+  if rm_st != 0 {
+    m2_puts("HW_RM_ALLOC_ERR class=");
+    m2_put_hex(cast(u64)h_class, 4);
+    m2_puts(" st=");
+    m2_put_hex(cast(u64)rm_st, 8);
+    m2_puts("\r\n");
+    r.ok = false;
+  }
+  return r;
+}
+
+hw_rm_control :: (
+  st_in: HwRpcState,
+  dma: [] u8,
+  h_client: u32,
+  h_object: u32,
+  cmd: u32,
+  params_off: int,
+  params_sz: u32
+) -> HwRpcOut #effects(foreign, reads, writes, traps) {
+  body := dma[HW_SCR_RPC_BODY..<HW_SCR_RPC_BODY + 4096];
+  le_wr32(body, 0, h_client);
+  le_wr32(body, 4, h_object);
+  le_wr32(body, 8, cmd);
+  le_wr32(body, 12, 0);
+  le_wr32(body, 16, params_sz);
+  le_wr32(body, 20, 0);
+  le_wr32(body, 24, 0);
+  le_wr32(body, 28, 0);
+  le_wr64(body, 32, 0);
+  if params_sz > 0 {
+    bytes_copy_mut(body, 40, dma, params_off, cast(int)params_sz);
+  }
+  r := hw_rpc_call(st_in, dma, HW_SCR_RPC_BODY, 40 + cast(int)params_sz, R610_RPC_CONTROL);
+  if !r.ok {
+    return r;
+  }
+  rm_st := le_rd32_mut(dma, HW_OFF_RX_WIRE + 48 + 12);
+  if rm_st != 0 {
+    m2_puts("HW_RM_CTRL_ERR cmd=");
+    m2_put_hex(cast(u64)cmd, 8);
+    m2_puts(" st=");
+    m2_put_hex(cast(u64)rm_st, 8);
+    m2_puts("\r\n");
+    r.ok = false;
+    return r;
+  }
+  if params_sz > 0 {
+    bytes_copy_mut(dma, params_off, dma, HW_OFF_RX_WIRE + 48 + 40, cast(int)params_sz);
+  }
+  return r;
+}
+
+// Helper: map `num_pages` contiguous 4 KiB pages into GMMU v2.
+hw_gmmu_map_4k_range :: (
+  ctx_in: GmmuCtx,
+  tables: [] u8,
+  va_start: u64,
+  pa_start: u64,
+  num_pages: u64,
+  aperture: u32,
+  vol: u32
+) -> GmmuMapResult #effects(reads, writes, traps) {
+  ctx := ctx_in;
+  for i: 0..<cast(int)num_pages {
+    off := cast(u64)i * 4096;
+    mr := gmmu_map(ctx, tables, va_start + off, pa_start + off, 12, aperture, vol);
+    if !mr.ok {
+      return GmmuMapResult.{ ok = false, ctx = ctx };
+    }
+    ctx = mr.ctx;
+  }
+  return GmmuMapResult.{ ok = true, ctx = ctx };
+}
+
+// Helper: run a SEC2 HS ucode from an OABL1 BooterHsSpec (used for both AD10x Scrubber and BooterLoad).
+hw_run_sec2_hs_spec :: (
+  bar0: u64,
+  dma: [] u8,
+  dma_pa: u64,
+  booter_bin: [] const u8,
+  spec: BooterHsSpec,
+  use_mb: bool,
+  mb0: u32,
+  mb1: u32
+) -> HsExecResult #effects(foreign, reads, writes, traps) {
+  fail: HsExecResult;
+  fwsec := dma[HW_OFF_FWSEC_DMA..<HW_OFF_FWSEC_DMA + HW_SZ_FWSEC_DMA];
+  bytes_zero(fwsec, 0, 65536);
+  bytes_copy(fwsec, 0, booter_bin, cast(int)spec.img_off, cast(int)spec.img_size);
+
+  fuse_ver := flcn_read_fuse_version(bar0, NV_FUSE_OPT_FPF_SEC2_UCODE1, spec.ucode_id);
+  sig_idx := booter_select_rsa3k_sig_idx(spec.num_sigs, fuse_ver);
+  if sig_idx < 0 {
+    m2_puts("HW_SEC2_SIG_ERR ucode=");
+    m2_put_dec(cast(u64)spec.ucode_id);
+    m2_puts(" fuse=");
+    m2_put_dec(cast(u64)fuse_ver);
+    m2_puts("\r\n");
+    return fail;
+  }
+  sig_src := cast(int)spec.sigs_off + sig_idx * cast(int)spec.sig_size;
+  bytes_copy(fwsec, cast(int)spec.patch_loc, booter_bin, sig_src, cast(int)spec.sig_size);
+  oa_fence_mfence();
+
+  if !flcn_reset_falcon(bar0, SEC2_FLCN_BASE, SEC2_RISCV_BASE) {
+    return fail;
+  }
+  return flcn_exec_hs(bar0, SEC2_FLCN_BASE, SEC2_RISCV_BASE, SEC2_FBIF_BASE, HsExecParams.{
+    dma_phys = dma_pa + HW_OFF_FWSEC_DMA,
+    code_off = spec.code_off,
+    imem_pa = 0,
+    imem_va = spec.code_off,
+    imem_size = spec.imem_size,
+    data_off = spec.data_off,
+    dmem_pa = 0,
+    dmem_va = 0xFFFFFFFF,
+    dmem_size = spec.dmem_size,
+    sig_dmem = spec.sig_dmem,
+    eng_mask = spec.eng_mask,
+    ucode_id = spec.ucode_id,
+    use_mb = use_mb,
+    mb0_in = mb0,
+    mb1_in = mb1,
+  });
+}
+
+// Helper: populate 376-byte R610 NV_CHANNEL_ALLOC_PARAMS inside dma[HW_SCR_PARAMS..].
+hw_build_chan_params :: (dma: [] u8, dma_pa: u64, gpfifo_va: u64, inst_pa: u64, userd_pa: u64, mthdbuf_sz: u32) #effects(writes, traps) {
+  p := dma[HW_SCR_PARAMS..<HW_SCR_PARAMS + 376];
+  bytes_zero(p, 0, 376);
+  le_wr64(p, 8, gpfifo_va);
+  le_wr32(p, 16, NV_GPFIFO_ENTRIES);
+  le_wr32(p, 20, 0);
+  le_wr32(p, 24, M2_H_CTXSHARE);
+  le_wr32(p, 136, 1); // ENGINE_TYPE_GRAPHICS
+  le_wr32(p, 140, 0);
+  le_wr32(p, 144, 0);
+
+  // instanceMem @ +152 (4096 B, SYSMEM=1, CACHED=0)
+  le_wr64(p, 152 + 0, inst_pa);
+  le_wr64(p, 152 + 8, 4096);
+  le_wr32(p, 152 + 16, 1);
+  le_wr32(p, 152 + 20, 0);
+
+  // userdMem @ +176 (512 B)
+  le_wr64(p, 176 + 0, userd_pa);
+  le_wr64(p, 176 + 8, 512);
+  le_wr32(p, 176 + 16, 1);
+  le_wr32(p, 176 + 20, 0);
+
+  // ramfcMem @ +200 (submem of instanceMem, 512 B)
+  le_wr64(p, 200 + 0, inst_pa);
+  le_wr64(p, 200 + 8, 512);
+  le_wr32(p, 200 + 16, 1);
+  le_wr32(p, 200 + 20, 0);
+
+  // mthdbufMem @ +224
+  le_wr64(p, 224 + 0, dma_pa + HW_OFF_MTHDBUF);
+  le_wr64(p, 224 + 8, cast(u64)mthdbuf_sz);
+  le_wr32(p, 224 + 16, 1);
+  le_wr32(p, 224 + 20, 0);
+
+  // internalFlags @ +252: PRIVILEGE_ADMIN(1) | ERROR_NOTIFIER_NONE(4) | ECC_NONE(16) = 0x15
+  le_wr32(p, 252, 0x15);
+}
+
+// Compact 56-byte channel submission state (avoids 304B struct-copy memcpy libcalls in freestanding C11).
+HwChanState :: struct {
+  bar0: u64;
+  gpfifo_pa: u64;
+  userd_pa: u64;
+  pb_va: u64;
+  pb_pa: u64;
+  comp_put: u64;
+  sem_seq: u64;
+  work_token: u32;
+}
+
+hw_chan_submit :: (ch: HwChanState, pb_va: u64, dwords: u32) -> HwChanState #effects(foreign, traps) {
+  out := ch;
+  slot := out.comp_put & NV_GPFIFO_MASK;
+  entry := gpfifo_entry_encode(pb_va, dwords);
+  oa_dma_wr64(out.gpfifo_pa + slot * 8, entry);
+  out.comp_put += 1;
+  gpput := cast(u32)(out.comp_put & NV_GPFIFO_MASK);
+  oa_fence_sfence();
+  oa_dma_wr32(out.userd_pa + NV_USERD_GPPUT, gpput);
+  oa_fence_sfence();
+  oa_mmio_wr32(out.bar0 + NV_BAR0_DOORBELL, out.work_token);
+  oa_fence_sfence();
+  return out;
+}
+
+HwChanWaitOut :: struct {
+  ok: bool;
+  ch: HwChanState;
+}
+
+// Helper: submit pushbuffer words to Compute channel & wait on coherent 64-bit semaphore.
+hw_submit_pb_and_wait :: (
+  ch_in: HwChanState,
+  pb_words: [] const u32,
+  nwords: int,
+  sem_target: u64
+) -> HwChanWaitOut #effects(foreign, reads, traps) {
+  for i: 0..<nwords {
+    oa_dma_wr32(ch_in.pb_pa + cast(u64)i * 4, pb_words[i]);
+  }
+  oa_fence_sfence();
+  ch := hw_chan_submit(ch_in, ch_in.pb_va, cast(u32)nwords);
+  w := gpu_wait_u64(GpuWaitDesc.{
+    sem_cpu_pa = ch.pb_pa + 0x8000,
+    target_val = sem_target,
+    timeout_tsc = 45000000000,
+  });
+  return HwChanWaitOut.{ ok = w.ok, ch = ch };
+}
+
+// ---- Ring-0 Real-Silicon Entrypoint called by `m2_hw_efi.c` ----
+// Returns 0 on `M2_SILICON_SMOKE_PASS`, non-zero diagnostic step code on failure.
+oa_m2_hw_run :: (
+  cr3: u64,
+  ia32_pat: u64,
+  pcie_funcs: u32,
+  pci_domain: u32,
+  pci_bdf: u32,
+  vendor_device: u32,
+  ecam_base: u64,
+  bar0: u64,
+  bar1: u64,
+  bar3: u64,
+  gsp_elf: [] const u8,
+  booter_bin: [] const u8,
+  smoke_cgp: [] const u8,
+  fw_img_pa: u64,
+  fw_img_buf: [] u8,
+  fw_frames: [] u64,
+  dma_pa: u64,
+  dma: [] u8
+) -> u32 #export_c #effects(all) {
+  m2_puts("OPENAGENTS_OS_M2_SILICON_BOOT\r\n");
+  m2_puts("UEFI_RING0: cr3=");
+  m2_put_hex(cr3, 16);
+  m2_puts(" ia32_pat=");
+  m2_put_hex(ia32_pat, 16);
+  m2_puts(" pcie_funcs=");
+  m2_put_dec(cast(u64)pcie_funcs);
+  m2_puts("\r\n");
+
+  if dma.count < HW_DMA_TOTAL_BYTES || dma_pa == 0 || (dma_pa & 4095) != 0 ||
+     fw_img_pa == 0 || (fw_img_pa & 4095) != 0 || bar0 == 0 {
+    m2_puts("M2_SILICON_FAIL step=1 (bad arena/BAR0)\r\n");
+    return 1;
+  }
+
+  // 1. Classify PCI GPU & log exact hardware registers
+  vendor_id := cast(u16)(vendor_device & 0xFFFF);
+  device_id := cast(u16)((vendor_device >> 16) & 0xFFFF);
+  dev := gpu_state_from_pci(vendor_id, device_id, bar0, bar1, bar3);
+  if !dev.present || !dev.classes.valid {
+    m2_puts("M2_SILICON_FAIL step=2 (unsupported PCI ID)\r\n");
+    return 2;
+  }
+  pci_bus := cast(u8)((pci_bdf >> 8) & 0xFF);
+  pci_dev := cast(u8)((pci_bdf >> 3) & 0x1F);
+  pci_fn := cast(u8)(pci_bdf & 0x7);
+  dev.pci_domain = pci_domain;
+  dev.pci_bus = pci_bus;
+  dev.pci_dev = pci_dev;
+  dev.pci_fn = pci_fn;
+
+  // Enable PCI Memory Space (bit 1) + Bus Master (bit 2) via ECAM
+  if ecam_base != 0 {
+    cmd := oa_pci_ecam_rd32(ecam_base, 4) & 0xFFFF;
+    oa_pci_ecam_wr16(ecam_base, 4, cast(u16)(cmd | 0x0006));
+  }
+
+  boot0 := oa_mmio_rd32(bar0 + NV_PMC_BOOT_0);
+  boot42 := oa_mmio_rd32(bar0 + NV_PMC_BOOT_42);
+  m2_puts("GPU_PCI: bdf=");
+  m2_put_hex(cast(u64)pci_bus, 2);
+  m2_puts(":");
+  m2_put_hex(cast(u64)pci_dev, 2);
+  m2_puts(".");
+  m2_put_dec(cast(u64)pci_fn);
+  m2_puts(" id=");
+  m2_put_hex(cast(u64)vendor_id, 4);
+  m2_puts(":");
+  m2_put_hex(cast(u64)device_id, 4);
+  m2_puts(" arch=");
+  m2_puts(gpu_arch_name(dev.arch));
+  m2_puts(" compute=");
+  m2_put_hex(cast(u64)dev.classes.compute_class, 4);
+  m2_puts(" sass=");
+  m2_put_hex(cast(u64)dev.classes.sass_version, 2);
+  m2_puts("\r\n");
+
+  m2_puts("GPU_MMIO: boot0=");
+  m2_put_hex(cast(u64)boot0, 8);
+  m2_puts(" boot42=");
+  m2_put_hex(cast(u64)boot42, 8);
+  m2_puts(" bar0=");
+  m2_put_hex(bar0, 16);
+  m2_puts(" bar1=");
+  m2_put_hex(bar1, 16);
+  m2_puts(" bar3=");
+  m2_put_hex(bar3, 16);
+  m2_puts("\r\n");
+
+  if boot0 == 0 || boot0 == 0xFFFFFFFF {
+    m2_puts("M2_SILICON_FAIL step=3 (BAR0 unreadable)\r\n");
+    return 3;
+  }
+
+  // Validate ESP firmware payloads before touching GPU state
+  fw_sec := fw_extract_sections_for_arch(gsp_elf, dev.arch);
+  if !fw_sec.ok {
+    m2_puts("M2_SILICON_FAIL step=4 (GSP.DAT R610 ELF/signature mismatch)\r\n");
+    return 4;
+  }
+  booter := booter_pack_parse(booter_bin, dev.arch);
+  if !booter.ok {
+    m2_puts("M2_SILICON_FAIL step=5 (BOOTER.BIN OABL1 parse/arch mismatch)\r\n");
+    return 5;
+  }
+  n_fw_frames := (fw_sec.image_size + 4095) >> 12;
+  if cast(u64)fw_img_buf.count < (n_fw_frames << 12) || cast(u64)fw_frames.count < n_fw_frames {
+    m2_puts("M2_SILICON_FAIL step=6 (fw_img arena too small)\r\n");
+    return 6;
+  }
+  m2_puts("FW_LOADED: fwimage=");
+  m2_put_dec(fw_sec.image_size);
+  m2_puts(" frames=");
+  m2_put_dec(n_fw_frames);
+  m2_puts(" sig=");
+  m2_put_dec(fw_sec.sig_size);
+  m2_puts(" booter=");
+  m2_put_dec(cast(u64)booter.booter_load.img_size);
+  m2_puts(" rmboot=");
+  m2_put_dec(cast(u64)booter.rb_img_size);
+  m2_puts("\r\n");
+
+  // 2. Ada AD10x Securescrub (MUST run before FWSEC-FRTS if BSI_SECURE_SCRATCH_15 handoff < 3)
+  if dev.arch == GpuArch.ada_sm89 {
+    s15 := oa_mmio_rd32(bar0 + NV_PGC6_BSI_SECURE_SCRATCH_15);
+    handoff := (s15 >> 29) & 0x7;
+    if handoff < 3 {
+      if !booter.has_scrubber {
+        m2_puts("M2_SILICON_FAIL step=7 (AD10x requires Scrubber ucode)\r\n");
+        return 7;
+      }
+      sc_res := hw_run_sec2_hs_spec(bar0, dma, dma_pa, booter_bin, booter.scrubber, false, 0, 0);
+      if !sc_res.ok {
+        m2_puts("M2_SILICON_FAIL step=8 (AD10x Scrubber exec timeout)\r\n");
+        return 8;
+      }
+      s15_after := oa_mmio_rd32(bar0 + NV_PGC6_BSI_SECURE_SCRATCH_15);
+      if ((s15_after >> 29) & 0x7) < 3 {
+        m2_puts("M2_SILICON_FAIL step=9 (AD10x Scrubber handoff not set)\r\n");
+        return 9;
+      }
+      m2_puts("AD10X_SCRUBBER: EXECUTED OK scratch15=");
+      m2_put_hex(cast(u64)s15_after, 8);
+      m2_puts("\r\n");
+    } else {
+      m2_puts("AD10X_SCRUBBER: ALREADY_DONE scratch15=");
+      m2_put_hex(cast(u64)s15, 8);
+      m2_puts("\r\n");
+    }
+  }
+
+  // 3. Read 1 MiB VBIOS ROM from BAR0 PROM (0x300000), parse BIT/FWSEC, compute WPR2 layout
+  vbios_buf := dma[HW_OFF_VBIOS_BUF..<HW_OFF_VBIOS_BUF + HW_SZ_VBIOS_BUF];
+  for i: 0..<(HW_SZ_VBIOS_BUF / 4) {
+    le_wr32(vbios_buf, i * 4, oa_mmio_rd32(bar0 + NV_PROM_DATA + cast(u64)i * 4));
+  }
+  rom_off := hw_find_vbios_rom_off(vbios_buf);
+  if rom_off < 0 {
+    m2_puts("M2_SILICON_FAIL step=10 (55AA/PCIR not found in PROM)\r\n");
+    return 10;
+  }
+  rom_slice := vbios_buf[rom_off..<HW_SZ_VBIOS_BUF];
+  vb := vbios_parse_fwsec(rom_slice);
+  if !vb.ok {
+    m2_puts("M2_SILICON_FAIL step=11 (vbios_parse_fwsec failed)\r\n");
+    return 11;
+  }
+
+  fb_mb := cast(u64)oa_mmio_rd32(bar0 + NV_USABLE_FB_SIZE_IN_MB);
+  if fb_mb == 0 {
+    m2_puts("M2_SILICON_FAIL step=12 (NV_USABLE_FB_SIZE_IN_MB == 0)\r\n");
+    return 12;
+  }
+  usable_fb := fb_mb << 20;
+  vga_reg := oa_mmio_rd32(bar0 + NV_PDISP_VGA_WORKSPACE_BASE);
+  vga_ws: u64 = 0;
+  if (vga_reg & 8) != 0 {
+    vga_ws = cast(u64)(vga_reg & 0xFFFFFF00) << 8;
+  }
+  wpr := gsp_compute_wpr_layout(WprLayoutInput.{
+    usable_fb = usable_fb,
+    vga_workspace = vga_ws,
+    mmu_lock_lo = 0,
+    end_margin = 0,
+    boot_bin_size = cast(u64)booter.rb_img_size,
+    gsp_fw_size = fw_sec.image_size,
+    gsp_heap_size = 129 * 1024 * 1024,
+    non_wpr_size = 1 * 1024 * 1024,
+  });
+  if !wpr.ok {
+    m2_puts("M2_SILICON_FAIL step=13 (WPR2 layout failed)\r\n");
+    return 13;
+  }
+  dev.usable_fb_bytes = usable_fb;
+  dev.wpr = wpr;
+
+  // Patch FWSEC-FRTS DMEM + RSA-3K signature and execute FWSEC-FRTS on GSP Falcon
+  desc := cast(int)vb.desc_offset;
+  stored_raw := le_rd32_mut(rom_slice, desc + 4);
+  stored_aligned := (stored_raw + 255) & 0xFFFFFF00;
+  if stored_aligned > HW_SZ_FWSEC_DMA {
+    m2_puts("M2_SILICON_FAIL step=14 (FWSEC > 256K)\r\n");
+    return 14;
+  }
+  sig_dmem_off := le_rd32_mut(rom_slice, desc + 8);
+  iface_off := le_rd32_mut(rom_slice, desc + 12);
+  imem_pa_fw := le_rd32_mut(rom_slice, desc + 16);
+  dmem_rel := le_rd32_mut(rom_slice, desc + 20);
+  imem_va_fw := le_rd32_mut(rom_slice, desc + 24);
+  dmem_pa_fw := le_rd32_mut(rom_slice, desc + 28);
+  dmem_sz_fw := le_rd32_mut(rom_slice, desc + 32);
+  eng_mask_fw := cast(u32)le_rd16_mut(rom_slice, desc + 36);
+  ucode_id_fw := cast(u32)rom_slice[desc + 38];
+  sig_ver_mask := le_rd16_mut(rom_slice, desc + 40);
+
+  gsp_fuse := flcn_read_fuse_version(bar0, NV_FUSE_OPT_FPF_GSP_UCODE1, ucode_id_fw);
+  sig_off_fw := vbios_select_rsa3k_sig_off(sig_ver_mask, gsp_fuse);
+  if sig_off_fw < 0 {
+    m2_puts("M2_SILICON_FAIL step=15 (no matching FWSEC RSA-3K sig)\r\n");
+    return 15;
+  }
+
+  fwsec_dma := dma[HW_OFF_FWSEC_DMA..<HW_OFF_FWSEC_DMA + HW_SZ_FWSEC_DMA];
+  bytes_zero(fwsec_dma, 0, cast(int)stored_aligned);
+  bytes_copy_mut(fwsec_dma, 0, rom_slice, cast(int)vb.image_offset, cast(int)stored_raw);
+
+  if !fwsec_patch_frts(fwsec_dma[cast(int)dmem_rel..<cast(int)(dmem_rel + dmem_sz_fw)], cast(u64)iface_off, wpr.frts_offset) {
+    m2_puts("M2_SILICON_FAIL step=16 (fwsec_patch_frts failed)\r\n");
+    return 16;
+  }
+  bytes_copy_mut(fwsec_dma, cast(int)(dmem_rel + sig_dmem_off), rom_slice, desc + 44 + sig_off_fw, VBIOS_RSA3K_SIG_BYTES);
+  oa_fence_mfence();
+
+  if !flcn_reset_falcon(bar0, GSP_FLCN_BASE, GSP_RISCV_BASE) {
+    m2_puts("M2_SILICON_FAIL step=17 (GSP falcon reset timeout)\r\n");
+    return 17;
+  }
+  frts_res := flcn_exec_hs(bar0, GSP_FLCN_BASE, GSP_RISCV_BASE, GSP_FBIF_BASE, HsExecParams.{
+    dma_phys = dma_pa + HW_OFF_FWSEC_DMA,
+    code_off = 0,
+    imem_pa = imem_pa_fw,
+    imem_va = imem_va_fw,
+    imem_size = dmem_rel,
+    data_off = dmem_rel,
+    dmem_pa = dmem_pa_fw,
+    dmem_va = 0xFFFFFFFF,
+    dmem_size = dmem_sz_fw,
+    sig_dmem = sig_dmem_off,
+    eng_mask = eng_mask_fw,
+    ucode_id = ucode_id_fw,
+    use_mb = true,
+    mb0_in = 0,
+    mb1_in = 0,
+  });
+  if !frts_res.ok {
+    m2_puts("M2_SILICON_FAIL step=18 (FWSEC-FRTS exec timeout)\r\n");
+    return 18;
+  }
+  wpr2_lo := oa_mmio_rd32(bar0 + NV_PFB_PRI_MMU_WPR2_ADDR_LO);
+  wpr2_hi := oa_mmio_rd32(bar0 + NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+  m2_puts("FWSEC_FRTS: OK mb0=");
+  m2_put_hex(cast(u64)frts_res.mb0_out, 8);
+  m2_puts(" wpr2_lo=");
+  m2_put_hex(cast(u64)wpr2_lo, 8);
+  m2_puts(" wpr2_hi=");
+  m2_put_hex(cast(u64)wpr2_hi, 8);
+  m2_puts(" frts=");
+  m2_put_hex(wpr.frts_offset, 10);
+  m2_puts("\r\n");
+  if wpr2_lo == 0 || wpr2_hi == 0 {
+    m2_puts("M2_SILICON_FAIL step=19 (WPR2 not locked by FWSEC-FRTS)\r\n");
+    return 19;
+  }
+
+  // 4. Build 3-level Radix3 tree of 4K-aligned .fwimage + copy signature & GspRmBoot
+  bytes_copy(fw_img_buf, 0, gsp_elf, cast(int)fw_sec.image_offset, cast(int)fw_sec.image_size);
+  tail_pad := cast(int)((n_fw_frames << 12) - fw_sec.image_size);
+  if tail_pad > 0 {
+    bytes_zero(fw_img_buf, cast(int)fw_sec.image_size, tail_pad);
+  }
+  for fi: 0..<cast(int)n_fw_frames {
+    fw_frames[fi] = fw_img_pa + cast(u64)fi * 4096;
+  }
+  r3_bytes := radix3_build(
+    dma[HW_OFF_RADIX3_TBL..<HW_OFF_RADIX3_TBL + HW_SZ_RADIX3_TBL],
+    dma_pa + HW_OFF_RADIX3_TBL,
+    fw_frames[0..<cast(int)n_fw_frames]);
+  if r3_bytes == 0 {
+    m2_puts("M2_SILICON_FAIL step=20 (radix3_build failed)\r\n");
+    return 20;
+  }
+  if fw_sec.sig_size > HW_SZ_GSP_SIG {
+    m2_puts("M2_SILICON_FAIL step=21 (sig > 16 KiB)\r\n");
+    return 21;
+  }
+  bytes_zero(dma, HW_OFF_GSP_SIG, HW_SZ_GSP_SIG);
+  bytes_copy(dma, HW_OFF_GSP_SIG, gsp_elf, cast(int)fw_sec.sig_offset, cast(int)fw_sec.sig_size);
+  bytes_zero(dma, HW_OFF_GSP_BOOT, HW_SZ_GSP_BOOT);
+  bytes_copy(dma, HW_OFF_GSP_BOOT, booter_bin, cast(int)booter.rb_img_off, cast(int)booter.rb_img_size);
+
+  // Initialize 516 KiB Message Queue (page 0 PTEs + CMDQ + STATQ)
+  bytes_zero(dma, HW_OFF_MQ_BUF, HW_SZ_MQ_BUF);
+  for p: 0..<129 {
+    le_wr64(dma, HW_OFF_MQ_BUF + p * 8, dma_pa + HW_OFF_MQ_BUF + cast(u64)p * 4096);
+  }
+  if !r610_queue_init(dma[HW_OFF_MQ_BUF + 0x1000..<HW_OFF_MQ_BUF + 0x41000]) {
+    m2_puts("M2_SILICON_FAIL step=22 (queue_init failed)\r\n");
+    return 22;
+  }
+
+  // Zero & fill PTE arrays for all 8 LIBOS3 log buffers
+  bytes_zero(dma, HW_OFF_LOG_INIT, HW_OFF_RADIX3_TBL - HW_OFF_LOG_INIT);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_INIT, dma_pa + HW_OFF_LOG_INIT, 16);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_INTR, dma_pa + HW_OFF_LOG_INTR, 64);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_RM,   dma_pa + HW_OFF_LOG_RM,   64);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_MNOC, dma_pa + HW_OFF_LOG_MNOC, 16);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_DBG,  dma_pa + HW_OFF_LOG_DBG,  16);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_ROOT, dma_pa + HW_OFF_LOG_ROOT, 1);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_RMON, dma_pa + HW_OFF_LOG_RMON, 1);
+  hw_fill_log_ptes(dma, HW_OFF_LOG_KRNL, dma_pa + HW_OFF_LOG_KRNL, 16);
+  bytes_zero(dma, HW_OFF_RM_MON, 4096);
+  bytes_zero(dma, HW_OFF_FLUSH_BUF, 4096);
+  bytes_zero(dma, HW_OFF_NOTIFY_BUF, 4096);
+
+  // Build GSP_ARGUMENTS_CACHED (152 B) with bDmemStack=1 & rmStateMonitorBufferArgs
+  zero64: [64] u8;
+  bytes_zero(zero64[..], 0, 64);
+  bytes_zero(dma, HW_OFF_ARGS_CACHED, 4096);
+  if !r610_cached_args(dma[HW_OFF_ARGS_CACHED..<HW_OFF_ARGS_CACHED + R610_ARGS_BYTES], dma_pa + HW_OFF_MQ_BUF, zero64[..]) {
+    m2_puts("M2_SILICON_FAIL step=23 (cached_args failed)\r\n");
+    return 23;
+  }
+  dma[HW_OFF_ARGS_CACHED + 80] = 1; // bDmemStack = NV_TRUE
+  le_wr64(dma, HW_OFF_ARGS_CACHED + 120, dma_pa + HW_OFF_RM_MON);
+  le_wr64(dma, HW_OFF_ARGS_CACHED + 128, 4096);
+
+  // Populate 9 LibosMemoryRegionInitArgument descriptors
+  bytes_zero(dma, HW_OFF_LIBOS_ARGS, 4096);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 0 * 32..<HW_OFF_LIBOS_ARGS + 1 * 32], "LOGINIT", dma_pa + HW_OFF_LOG_INIT, 65536);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 1 * 32..<HW_OFF_LIBOS_ARGS + 2 * 32], "LOGINTR", dma_pa + HW_OFF_LOG_INTR, 262144);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 2 * 32..<HW_OFF_LIBOS_ARGS + 3 * 32], "LOGRM",   dma_pa + HW_OFF_LOG_RM,   262144);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 3 * 32..<HW_OFF_LIBOS_ARGS + 4 * 32], "LOGMNOC", dma_pa + HW_OFF_LOG_MNOC, 65536);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 4 * 32..<HW_OFF_LIBOS_ARGS + 5 * 32], "LOGDBG",  dma_pa + HW_OFF_LOG_DBG,  65536);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 5 * 32..<HW_OFF_LIBOS_ARGS + 6 * 32], "LOGROOT", dma_pa + HW_OFF_LOG_ROOT, 4096);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 6 * 32..<HW_OFF_LIBOS_ARGS + 7 * 32], "LOGRMON", dma_pa + HW_OFF_LOG_RMON, 4096);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 7 * 32..<HW_OFF_LIBOS_ARGS + 8 * 32], "LOGKRNL", dma_pa + HW_OFF_LOG_KRNL, 65536);
+  _ = hw_libos_region_str(dma[HW_OFF_LIBOS_ARGS + 8 * 32..<HW_OFF_LIBOS_ARGS + 9 * 32], "RMARGS",  dma_pa + HW_OFF_ARGS_CACHED, 4096);
+
+  // Build GspFwWprMeta (256 B)
+  wpr_pack: [185] u8;
+  bytes_zero(wpr_pack[..], 0, 185);
+  le_wr64(wpr_pack[..], 0 * 8,  dma_pa + HW_OFF_RADIX3_TBL);
+  le_wr64(wpr_pack[..], 1 * 8,  fw_sec.image_size);
+  le_wr64(wpr_pack[..], 2 * 8,  dma_pa + HW_OFF_GSP_BOOT);
+  le_wr64(wpr_pack[..], 3 * 8,  cast(u64)booter.rb_img_size);
+  le_wr64(wpr_pack[..], 4 * 8,  cast(u64)booter.rb_code_off);
+  le_wr64(wpr_pack[..], 5 * 8,  cast(u64)booter.rb_data_off);
+  le_wr64(wpr_pack[..], 6 * 8,  cast(u64)booter.rb_manifest_off);
+  le_wr64(wpr_pack[..], 7 * 8,  dma_pa + HW_OFF_GSP_SIG);
+  le_wr64(wpr_pack[..], 8 * 8,  fw_sec.sig_size);
+  le_wr64(wpr_pack[..], 9 * 8,  wpr.non_wpr_offset);
+  le_wr64(wpr_pack[..], 10 * 8, wpr.non_wpr_offset);
+  le_wr64(wpr_pack[..], 11 * 8, 0x100000);
+  le_wr64(wpr_pack[..], 12 * 8, wpr.wpr_start);
+  le_wr64(wpr_pack[..], 13 * 8, wpr.gsp_heap_offset);
+  le_wr64(wpr_pack[..], 14 * 8, wpr.gsp_fw_offset - wpr.gsp_heap_offset);
+  le_wr64(wpr_pack[..], 15 * 8, wpr.gsp_fw_offset);
+  le_wr64(wpr_pack[..], 16 * 8, wpr.boot_bin_offset);
+  le_wr64(wpr_pack[..], 17 * 8, wpr.frts_offset);
+  le_wr64(wpr_pack[..], 18 * 8, 0x100000);
+  le_wr64(wpr_pack[..], 19 * 8, wpr.wpr_end);
+  le_wr64(wpr_pack[..], 20 * 8, usable_fb);
+  le_wr64(wpr_pack[..], 21 * 8, wpr.vga_workspace);
+  le_wr64(wpr_pack[..], 22 * 8, usable_fb - wpr.vga_workspace);
+  wpr_pack[184] = 0;
+  bytes_zero(dma, HW_OFF_WPR_META, 4096);
+  if !r610_wpr_meta(dma[HW_OFF_WPR_META..<HW_OFF_WPR_META + R610_WPR_BYTES], wpr_pack[..]) {
+    m2_puts("M2_SILICON_FAIL step=24 (wpr_meta failed)\r\n");
+    return 24;
+  }
+
+  // Program PTIMER epoch (TIME_1 first, TIME_0 triggers load) + Sysmem Flush Buffer
+  oa_mmio_wr32(bar0 + NV_PTIMER_TIME_1, 0x18EC9C56);
+  oa_mmio_wr32(bar0 + NV_PTIMER_TIME_0, 0xE55A0000);
+  flush_sh := (dma_pa + HW_OFF_FLUSH_BUF) >> 8;
+  oa_mmio_wr32(bar0 + NV_PFB_NISO_FLUSH_SYSMEM_ADDR, cast(u32)(flush_sh & 0xFFFFFFFF));
+  oa_mmio_wr32(bar0 + NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, cast(u32)((flush_sh >> 32) & 0x7F));
+
+  // Reset GSP into RISC-V & load LibosInitArgs PA into GSP MAILBOX0/1
+  if !flcn_reset_riscv(bar0, GSP_FLCN_BASE, GSP_RISCV_BASE) {
+    m2_puts("M2_SILICON_FAIL step=25 (GSP reset into RISC-V failed)\r\n");
+    return 25;
+  }
+  oa_fence_mfence();
+  libos_pa := dma_pa + HW_OFF_LIBOS_ARGS;
+  oa_mmio_wr32(bar0 + GSP_FLCN_BASE + FLCN_MAILBOX0, cast(u32)(libos_pa & 0xFFFFFFFF));
+  oa_mmio_wr32(bar0 + GSP_FLCN_BASE + FLCN_MAILBOX1, cast(u32)((libos_pa >> 32) & 0xFFFFFFFF));
+
+  // Execute SEC2 BooterLoad with MAILBOX0/1 = pa(GspFwWprMeta)
+  wpr_meta_pa := dma_pa + HW_OFF_WPR_META;
+  bl_res := hw_run_sec2_hs_spec(
+    bar0, dma, dma_pa, booter_bin, booter.booter_load, true,
+    cast(u32)(wpr_meta_pa & 0xFFFFFFFF),
+    cast(u32)((wpr_meta_pa >> 32) & 0xFFFFFFFF));
+  if !bl_res.ok || bl_res.mb0_out != 0 {
+    m2_puts("M2_SILICON_FAIL step=26 (BooterLoad failed mb0=");
+    m2_put_hex(cast(u64)bl_res.mb0_out, 8);
+    m2_puts(")\r\n");
+    return 26;
+  }
+  m2_puts("BOOTER_LOAD: OK gsp_rv=");
+  m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + GSP_RISCV_BASE + RISCV_CPUCTL), 8);
+  m2_puts(" wpr2_lo=");
+  m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + NV_PFB_PRI_MMU_WPR2_ADDR_LO), 8);
+  m2_puts(" wpr2_hi=");
+  m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + NV_PFB_PRI_MMU_WPR2_ADDR_HI), 8);
+  m2_puts("\r\n");
+
+  // 5. Send GSP_SET_SYSTEM_INFO (72) + SET_REGISTRY (73) & Wait for GSP_INIT_DONE (0x1001)
+  sys_in: [116] u8;
+  bytes_zero(sys_in[..], 0, 116);
+  le_wr64(sys_in[..], 0, bar0);
+  le_wr64(sys_in[..], 8, bar1);
+  le_wr64(sys_in[..], 16, bar3);
+  le_wr64(sys_in[..], 24, 0);
+  bdf_enc := (cast(u64)pci_domain << 32) | (cast(u64)pci_bus << 8) | cast(u64)pci_dev;
+  le_wr64(sys_in[..], 32, bdf_enc);
+  le_wr64(sys_in[..], 48, dma_pa + HW_OFF_NOTIFY_BUF);
+  le_wr64(sys_in[..], 72, 0x00007FFFFFFFF000);
+  le_wr32(sys_in[..], 80, 0x00088000);
+  le_wr32(sys_in[..], 84, 0x00001000);
+  if ecam_base != 0 {
+    le_wr32(sys_in[..], 88, oa_pci_ecam_rd32(ecam_base, 0x00));
+    le_wr32(sys_in[..], 92, oa_pci_ecam_rd32(ecam_base, 0x2C));
+    le_wr32(sys_in[..], 96, oa_pci_ecam_rd32(ecam_base, 0x08) & 0xFF);
+  } else {
+    le_wr32(sys_in[..], 88, vendor_device);
+  }
+  sys_in[100] = 0; // bGpuBehindBridge
+  sys_in[101] = 1; // bFlrSupported
+  sys_in[102] = 0; // bIsPrimary
+  sys_in[103] = 1; // bIsPassthru
+  le_wr32(sys_in[..], 104, 3); // OS_HYPERVISOR_KVM
+  le_wr64(sys_in[..], 108, 4096);
+
+  sys_buf := dma[HW_SCR_SYSINFO..<HW_SCR_SYSINFO + R610_SYSTEM_BYTES];
+  if !r610_system_info(sys_buf, sys_in[..]) {
+    m2_puts("M2_SILICON_FAIL step=27 (system_info failed)\r\n");
+    return 27;
+  }
+  le_wr64(sys_buf, 112, 1); // clPdbProperties = PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE
+  if ecam_base != 0 {
+    cap := oa_pci_ecam_rd32(ecam_base, 0x34) & 0xFC;
+    for _c: 0..<48 {
+      if cap == 0 || cap >= 0xFC {
+        break;
+      }
+      hdr := oa_pci_ecam_rd32(ecam_base, cap);
+      if (hdr & 0xFF) == 0x10 {
+        le_wr32(sys_buf, 900, oa_pci_ecam_rd32(ecam_base, cap + 0x0C));
+        le_wr32(sys_buf, 940, oa_pci_ecam_rd32(ecam_base, cap + 0x28));
+        break;
+      }
+      cap = (hdr >> 8) & 0xFC;
+    }
+  }
+
+  rpc := HwRpcState.{
+    bar0 = bar0,
+    dma_pa = dma_pa,
+    tx_seq = 0,
+    rpc_seq = 0,
+    rb_app_ver = booter.rb_app_ver,
+  };
+  s1 := hw_gsp_send_rpc(rpc, dma, HW_SCR_SYSINFO, R610_SYSTEM_BYTES, R610_RPC_SET_SYSTEM_INFO, false);
+  if !s1.ok {
+    m2_puts("M2_SILICON_FAIL step=28 (send SET_SYSTEM_INFO failed)\r\n");
+    return 28;
+  }
+  rpc = s1.st;
+
+  reg_len := hw_build_reg_table(dma[HW_SCR_REGTBL..<HW_SCR_REGTBL + 256]);
+  s2 := hw_gsp_send_rpc(rpc, dma, HW_SCR_REGTBL, reg_len, R610_RPC_SET_REGISTRY, false);
+  if !s2.ok {
+    m2_puts("M2_SILICON_FAIL step=29 (send SET_REGISTRY failed)\r\n");
+    return 29;
+  }
+  rpc = s2.st;
+
+  oa_mmio_wr32(bar0 + GSP_FLCN_BASE + FLCN_OS, booter.rb_app_ver);
+  m2_puts("GSP_BOOT: init RPCs queued, waiting for STATUS queue...\r\n");
+
+  // Wait up to ~8s for GSP-RM to link STATUS queue
+  statq := dma[HW_OFF_MQ_BUF + 0x41000..<HW_OFF_MQ_BUF + 0x81000];
+  cmdq := dma[HW_OFF_MQ_BUF + 0x1000..<HW_OFF_MQ_BUF + 0x41000];
+  t0 := oa_rdtsc();
+  statq_ok := false;
+  while true {
+    oa_fence_lfence();
+    if r610_queue_header_valid(statq) {
+      statq_ok = true;
+      break;
+    }
+    oa_cpu_pause();
+    now := oa_rdtsc();
+    if now >= t0 && now - t0 >= 25000000000 {
+      break;
+    }
+  }
+  if !statq_ok {
+    m2_puts("M2_SILICON_FAIL step=30 (STATUS queue timeout rv=");
+    m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + GSP_RISCV_BASE + RISCV_CPUCTL), 8);
+    m2_puts(" mb0=");
+    m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + GSP_FLCN_BASE + FLCN_MAILBOX0), 8);
+    m2_puts(" brret=");
+    m2_put_hex(cast(u64)oa_mmio_rd32(bar0 + GSP_RISCV_BASE + RISCV_BR_RETCODE), 8);
+    m2_puts(")\r\n");
+    return 30;
+  }
+  m2_puts("GSP_STATUS_QUEUE: LINKED\r\n");
+
+  // Poll STATUS queue up to ~15s for GSP_INIT_DONE (0x1001), servicing 0x1027 HS events
+  rx := dma[HW_OFF_RX_WIRE..<HW_OFF_RX_WIRE + 65536];
+  ev80 := dma[HW_SCR_HS_EV..<HW_SCR_HS_EV + 80];
+  t1 := oa_rdtsc();
+  init_done := false;
+  while true {
+    oa_fence_lfence();
+    got := r610_queue_pop(statq, cmdq, rx);
+    if got > 0 {
+      ev_fn := le_rd32_mut(rx, 16 + 12);
+      ev_res := le_rd32_mut(rx, 16 + 16);
+      m2_puts("GSP_EV: fn=");
+      m2_put_hex(cast(u64)ev_fn, 4);
+      m2_puts(" res=");
+      m2_put_hex(cast(u64)ev_res, 8);
+      m2_puts("\r\n");
+      if ev_fn == R610_EV_GSP_INIT_DONE {
+        if ev_res != 0 {
+          m2_puts("M2_SILICON_FAIL step=31 (GSP_INIT_DONE non-zero status)\r\n");
+          return 31;
+        }
+        init_done = true;
+        break;
+      }
+      if ev_fn == R610_EV_HS_BINARY {
+        if r610_hs_binary_event(rx[16..<cast(int)got], ev80) {
+          _ = hw_handle_load_exec_hs(rpc, dma, ev80);
+        }
+      }
+      continue;
+    }
+    oa_cpu_pause();
+    now := oa_rdtsc();
+    if now >= t1 && now - t1 >= 45000000000 {
+      break;
+    }
+  }
+  if !init_done {
+    m2_puts("M2_SILICON_FAIL step=32 (timeout waiting for GSP_INIT_DONE)\r\n");
+    return 32;
+  }
+  m2_puts("GSP_INIT_DONE: RECEIVED FROM SILICON\r\n");
+
+  // 6. GET_GSP_STATIC_INFO (fn 65, 1600 B) & pick largest usable VRAM region
+  bytes_zero(dma, HW_SCR_STATIC_INFO, R610_STATIC_BYTES);
+  r_si := hw_rpc_call(rpc, dma, HW_SCR_STATIC_INFO, R610_STATIC_BYTES, R610_RPC_GET_STATIC_INFO);
+  if !r_si.ok {
+    m2_puts("M2_SILICON_FAIL step=33 (GET_GSP_STATIC_INFO failed)\r\n");
+    return 33;
+  }
+  rpc = r_si.st;
+  bytes_copy_mut(dma, HW_SCR_STATIC_INFO, dma, HW_OFF_RX_WIRE + 48, R610_STATIC_BYTES);
+
+  static_sum: [8] u64;
+  static_buf := dma[HW_SCR_STATIC_INFO..<HW_SCR_STATIC_INFO + R610_STATIC_BYTES];
+  if !r610_static_summary(static_buf, static_sum[..]) {
+    m2_puts("M2_SILICON_FAIL step=34 (static_summary invalid)\r\n");
+    return 34;
+  }
+  dev.internal_client = cast(u32)static_sum[3];
+  dev.internal_device = cast(u32)static_sum[4];
+  dev.internal_subdevice = cast(u32)static_sum[5];
+
+  rcnt := le_rd32_mut(static_buf, R610_STATIC_REGION_COUNT);
+  best_base: u64 = 0;
+  best_size: u64 = 0;
+  for ri: 0..<cast(int)rcnt {
+    roff := r610_static_region_offset(static_buf, cast(u32)ri);
+    if roff < 0 { continue; }
+    if static_buf[roff + 30] != 0 || static_buf[roff + 31] != 0 {
+      continue; // skip protected or blacklisted
+    }
+    rbase := le_rd64_mut(static_buf, roff + 0);
+    rlim := le_rd64_mut(static_buf, roff + 8);
+    rres := le_rd64_mut(static_buf, roff + 16);
+    usable := (rlim - rbase) + 1 - rres;
+    if usable > best_size {
+      best_size = usable;
+      best_base = rbase;
+    }
+  }
+  if best_size < 0x400000 {
+    m2_puts("M2_SILICON_FAIL step=35 (no usable VRAM region)\r\n");
+    return 35;
+  }
+  vram_start := ifx best_base > 0x04000000 then best_base else cast(u64)0x04000000;
+  vram_start = (vram_start + 0x1FFFFF) & (U64_MAX_VAL - 0x1FFFFF);
+  vram_limit := (best_base + best_size) & (U64_MAX_VAL - 0x1FFFFF);
+  dev.vram_alloc_base = vram_start;
+  dev.vram_alloc_cur = vram_start;
+  dev.vram_alloc_limit = vram_limit;
+
+  // Query CE mthdbuf size + optional PERF_BOOST_2X
+  le_wr32(dma, HW_SCR_PARAMS, 0);
+  r_ce := hw_rm_control(rpc, dma, dev.internal_client, dev.internal_subdevice, M2_CTRL_CE_MTHDBUF_SIZE, HW_SCR_PARAMS, 4);
+  if !r_ce.ok {
+    m2_puts("M2_SILICON_FAIL step=36 (CE mthdbuf query failed)\r\n");
+    return 36;
+  }
+  rpc = r_ce.st;
+  mthdbuf_sz := le_rd32_mut(dma, HW_SCR_PARAMS);
+  if mthdbuf_sz == 0 {
+    mthdbuf_sz = 0x5000;
+  }
+  if mthdbuf_sz > 131072 {
+    m2_puts("M2_SILICON_FAIL step=37 (mthdbuf_sz > 128K)\r\n");
+    return 37;
+  }
+  dev.mthdbuf_size = mthdbuf_sz;
+
+  if r610_perf_boost(dma[HW_SCR_RPC_BODY..<HW_SCR_RPC_BODY + R610_PERF_BOOST_BYTES], dev.internal_client, dev.internal_subdevice, 0x52, 3600) {
+    r_pb := hw_rpc_call(rpc, dma, HW_SCR_RPC_BODY, R610_PERF_BOOST_BYTES, R610_RPC_CONTROL);
+    rpc = r_pb.st;
+  }
+
+  // 7. Allocate RM Client / Device / Subdevice / Externally-Owned VASpace
+  le_wr32(dma, HW_SCR_PARAMS, M2_H_CLIENT);
+  r_c := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CLIENT, M2_H_CLIENT, M2_NV01_ROOT_CLIENT, HW_SCR_PARAMS, 4);
+  if !r_c.ok { return 38; }
+  rpc = r_c.st;
+
+  bytes_zero(dma, HW_SCR_PARAMS, 56);
+  r_d := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CLIENT, M2_H_DEVICE, M2_NV01_DEVICE_0, HW_SCR_PARAMS, 56);
+  if !r_d.ok { return 39; }
+  rpc = r_d.st;
+
+  le_wr32(dma, HW_SCR_PARAMS, 0);
+  r_s := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_DEVICE, M2_H_SUBDEV, M2_NV20_SUBDEVICE_0, HW_SCR_PARAMS, 4);
+  if !r_s.ok { return 40; }
+  rpc = r_s.st;
+
+  bytes_zero(dma, HW_SCR_PARAMS, 56);
+  le_wr32(dma, HW_SCR_PARAMS + 4, 0x08); // IS_EXTERNALLY_OWNED
+  le_wr64(dma, HW_SCR_PARAMS + 8, 0x0001FFFFFB000000);
+  le_wr64(dma, HW_SCR_PARAMS + 40, 0x1000);
+  r_v := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_DEVICE, M2_H_VASPACE, M2_FERMI_VASPACE_A, HW_SCR_PARAMS, 56);
+  if !r_v.ok { return 41; }
+  rpc = r_v.st;
+
+  // 8. Initialize Ampere/Ada GMMU v2 Page Tables & RPC_SET_PD (BEFORE ContextShare!)
+  gmmu_tables := dma[HW_OFF_GMMU_ARENA..<HW_OFF_GMMU_ARENA + HW_GMMU_PAGE_CAP * 4096];
+  gctx := gmmu_init(gmmu_tables, dma_pa + HW_OFF_GMMU_ARENA, HW_GMMU_PAGE_CAP, GMMU_TBL_AP_SYS_COH, GMMU_POLICY_UVM_VOL);
+  if !gctx.ok { return 42; }
+
+  m_gp := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_GPFIFO_COMP, dma_pa + HW_OFF_GPFIFO_COMP, 8, GMMU_DATA_AP_SYS_COH, 1);
+  if !m_gp.ok { return 42; } gctx = m_gp.ctx;
+  m_pb := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_PB, dma_pa + HW_OFF_PB_BUF, 16, GMMU_DATA_AP_SYS_COH, 1);
+  if !m_pb.ok { return 42; } gctx = m_pb.ctx;
+  m_qm := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_QMD, dma_pa + HW_OFF_QMD_BUF, 16, GMMU_DATA_AP_SYS_COH, 1);
+  if !m_qm.ok { return 42; } gctx = m_qm.ctx;
+  m_cd := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_CODE, dma_pa + HW_OFF_CODE_BUF, 16, GMMU_DATA_AP_SYS_COH, 1);
+  if !m_cd.ok { return 42; } gctx = m_cd.ctx;
+  m_lm := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_LMEM, dma_pa + HW_OFF_LMEM_BUF, 16, GMMU_DATA_AP_SYS_COH, 1);
+  if !m_lm.ok { return 42; } gctx = m_lm.ctx;
+
+  // Map 2 MiB of REAL GDDR6X VRAM at M2_VA_SMOKE_VRAM (aperture=0 VIDMEM, vol=0 L2 cacheable)
+  smoke_vram_pa := dev.vram_alloc_cur;
+  dev.vram_alloc_cur += 0x200000;
+  m_vr := gmmu_map(gctx, gmmu_tables, M2_VA_SMOKE_VRAM, smoke_vram_pa, 21, GMMU_DATA_AP_FB, 0);
+  if !m_vr.ok { return 43; }
+  gctx = m_vr.ctx;
+  oa_fence_mfence();
+
+  pd_in: [28] u8;
+  le_wr32(pd_in[..], 0, M2_H_CLIENT);
+  le_wr32(pd_in[..], 4, M2_H_DEVICE);
+  le_wr32(pd_in[..], 8, 0);
+  le_wr64(pd_in[..], 12, gctx.dma_base);
+  le_wr32(pd_in[..], 20, 4); // 49-bit PD3 = 4 entries
+  le_wr32(pd_in[..], 24, M2_H_VASPACE);
+  if !r610_set_page_directory(dma[HW_SCR_RPC_BODY..<HW_SCR_RPC_BODY + R610_SET_PD_BYTES], pd_in[..]) {
+    return 44;
+  }
+  // Set APERTURE_SYSMEM_COH (bit 0) | ALL_CHANNELS_TRUE (bit 3) = 9
+  le_wr32(dma, HW_SCR_RPC_BODY + 28, le_rd32_mut(dma, HW_SCR_RPC_BODY + 28) | 1);
+  r_pd := hw_rpc_call(rpc, dma, HW_SCR_RPC_BODY, R610_SET_PD_BYTES, R610_RPC_SET_PD);
+  if !r_pd.ok { return 45; }
+  rpc = r_pd.st;
+
+  // Allocate ChannelGroup (0xA06C) + ContextShare (0x9067) + GPFIFO Channel (0xC56F)
+  bytes_zero(dma, HW_SCR_PARAMS, 20);
+  le_wr32(dma, HW_SCR_PARAMS + 12, 1); // ENGINE_TYPE_GRAPHICS
+  r_cg := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_DEVICE, M2_H_CHGRP, M2_KEPLER_CHANNEL_GROUP_A, HW_SCR_PARAMS, 20);
+  if !r_cg.ok { return 46; }
+  rpc = r_cg.st;
+
+  bytes_zero(dma, HW_SCR_PARAMS, 12);
+  le_wr32(dma, HW_SCR_PARAMS + 0, M2_H_VASPACE);
+  le_wr32(dma, HW_SCR_PARAMS + 4, 0); // SYNC subctx 0
+  r_cs := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CHGRP, M2_H_CTXSHARE, M2_FERMI_CONTEXT_SHARE_A, HW_SCR_PARAMS, 12);
+  if !r_cs.ok { return 47; }
+  rpc = r_cs.st;
+
+  bytes_zero(dma, HW_OFF_INST_COMP, 4096);
+  bytes_zero(dma, HW_OFF_USERD_COMP, 4096);
+  bytes_zero(dma, HW_OFF_GPFIFO_COMP, 32768);
+  bytes_zero(dma, HW_OFF_MTHDBUF, 131072);
+  hw_build_chan_params(dma, dma_pa, M2_VA_GPFIFO_COMP, dma_pa + HW_OFF_INST_COMP, dma_pa + HW_OFF_USERD_COMP, dev.mthdbuf_size);
+  r_ch := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CHGRP, M2_H_CH_COMP, dev.classes.gpfifo_class, HW_SCR_PARAMS, R610_CHANNEL_BYTES);
+  if !r_ch.ok { return 48; }
+  rpc = r_ch.st;
+
+  // Attach Compute class (0xC9C0 AD10x / 0xC7C0 GA10x), 3D class (0xC997 AD10x / 0xC797 GA10x), and DMA Copy (0xC7B5)
+  r_co := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CH_COMP, M2_H_OBJ_COMP, dev.classes.compute_class, HW_SCR_PARAMS, 0);
+  if !r_co.ok { return 49; }
+  rpc = r_co.st;
+
+  class_3d := gpu_3d_class(dev.arch);
+  r_3d := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CH_COMP, M2_H_OBJ_3D, class_3d, HW_SCR_PARAMS, 0);
+  if !r_3d.ok { return 50; }
+  rpc = r_3d.st;
+
+  le_wr32(dma, HW_SCR_PARAMS, 0xFFFFFFFF);
+  r_tk := hw_rm_control(rpc, dma, M2_H_CLIENT, M2_H_CH_COMP, M2_CTRL_GET_WORK_SUBMIT_TOKEN, HW_SCR_PARAMS, 4);
+  if !r_tk.ok { return 51; }
+  rpc = r_tk.st;
+  dev.work_submit_token = le_rd32_mut(dma, HW_SCR_PARAMS);
+
+  r_cp := hw_rm_alloc(rpc, dma, M2_H_CLIENT, M2_H_CH_COMP, M2_H_OBJ_COPY, dev.classes.dma_copy_class, HW_SCR_PARAMS, 0);
+  if !r_cp.ok { return 52; }
+  rpc = r_cp.st;
+
+  // 9. Query GR Context Buffer Sizes (0x20800A32) & Promote All 11 GR Context Buffers (MAIN LAST!)
+  bytes_zero(dma, HW_SCR_GRCTX_INFO, 1664);
+  r_gi := hw_rm_control(rpc, dma, dev.internal_client, dev.internal_subdevice, M2_CTRL_GR_CTX_BUF_INFO, HW_SCR_GRCTX_INFO, 1664);
+  if !r_gi.ok { return 53; }
+  rpc = r_gi.st;
+
+  bytes_zero(dma, HW_OFF_GRCTX_MEM, HW_SZ_GRCTX_MEM);
+  bytes_zero(dma, HW_SCR_PARAMS, 560);
+  le_wr32(dma, HW_SCR_PARAMS + 0, 1); // ENGINE_TYPE_GRAPHICS
+  le_wr32(dma, HW_SCR_PARAMS + 12, M2_H_CLIENT);
+  le_wr32(dma, HW_SCR_PARAMS + 16, M2_H_CHGRP);
+
+  buf_ids:  [11] u16 = [11] u16.[2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   0];
+  eng_idxs: [11] int = [11] int.[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x18, 0x00];
+  b_inits:  [11] u8  = [11] u8.[ 1,    0,    0,    0,    0,    0,    1,    1,    1,    1,    1];
+  extras:   [11] u64 = [11] u64.[0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000, 0x200000];
+
+  va_cur: u64 = M2_VA_GRCTX_BASE;
+  gr_off: u64 = 0;
+  entry_cnt: u32 = 0;
+  for bi: 0..<11 {
+    sz32 := le_rd32_mut(dma, HW_SCR_GRCTX_INFO + eng_idxs[bi] * 8);
+    if sz32 == 0 || sz32 == 0xFFFFFFFF {
+      continue;
+    }
+    exact_sz := cast(u64)sz32;
+    map_sz := exact_sz + extras[bi];
+    npg := (map_sz + 4095) >> 12;
+    aligned_sz := npg << 12;
+    if gr_off + aligned_sz > HW_SZ_GRCTX_MEM {
+      m2_puts("M2_SILICON_FAIL step=54 (grctx_mem OOM)\r\n");
+      return 54;
+    }
+    pa_cur := dma_pa + HW_OFF_GRCTX_MEM + gr_off;
+    mr := hw_gmmu_map_4k_range(gctx, gmmu_tables, va_cur, pa_cur, npg, GMMU_DATA_AP_SYS_COH, 1);
+    if !mr.ok {
+      m2_puts("M2_SILICON_FAIL step=55 (grctx GMMU map failed)\r\n");
+      return 55;
+    }
+    gctx = mr.ctx;
+
+    eoff := HW_SCR_PARAMS + 48 + cast(int)entry_cnt * 32;
+    if b_inits[bi] != 0 {
+      le_wr64(dma, eoff + 0, pa_cur);
+      le_wr64(dma, eoff + 16, exact_sz);
+      le_wr32(dma, eoff + 24, 5); // COH_SYS(1) | GPU_CACHEABLE_NO(4)
+      dma[eoff + 30] = 1;
+    } else {
+      le_wr64(dma, eoff + 0, 0);
+      le_wr64(dma, eoff + 16, 0);
+      le_wr32(dma, eoff + 24, 0);
+      dma[eoff + 30] = 0;
+    }
+    le_wr64(dma, eoff + 8, va_cur);
+    le_wr16(dma, eoff + 28, buf_ids[bi]);
+    dma[eoff + 31] = 0;
+
+    entry_cnt += 1;
+    gr_off += aligned_sz;
+    va_cur += 0x1000000; // +16 MiB stride
+  }
+  le_wr32(dma, HW_SCR_PARAMS + 40, entry_cnt);
+  if !gpu_tlb_invalidate(bar0, gctx.dma_base) {
+    return 56;
+  }
+  r_pr := hw_rm_control(rpc, dma, M2_H_CLIENT, M2_H_SUBDEV, M2_CTRL_GPU_PROMOTE_CTX, HW_SCR_PARAMS, 560);
+  if !r_pr.ok { return 57; }
+  rpc = r_pr.st;
+
+  // Schedule ChannelGroup (bEnable=1) & invalidate GPU MMU TLB
+  le_wr32(dma, HW_SCR_PARAMS, 1);
+  r_sc := hw_rm_control(rpc, dma, M2_H_CLIENT, M2_H_CHGRP, M2_CTRL_GPFIFO_SCHEDULE, HW_SCR_PARAMS, 3);
+  if !r_sc.ok { return 58; }
+  rpc = r_sc.st;
+
+  if !gpu_tlb_invalidate(bar0, gctx.dma_base) {
+    return 59;
+  }
+
+  // Mark device ready and build compact channel submit state
+  dev.initialized = true;
+  dev.gpfifo_comp_va = M2_VA_GPFIFO_COMP;
+  dev.gpfifo_comp_pa = dma_pa + HW_OFF_GPFIFO_COMP;
+  dev.userd_comp_pa = dma_pa + HW_OFF_USERD_COMP;
+  dev.pb_va = M2_VA_PB;
+  dev.pb_pa = dma_pa + HW_OFF_PB_BUF;
+  dev.comp_put = 0;
+  dev.sem_seq = 0;
+  ch := HwChanState.{
+    bar0 = bar0,
+    gpfifo_pa = dev.gpfifo_comp_pa,
+    userd_pa = dev.userd_comp_pa,
+    pb_va = dev.pb_va,
+    pb_pa = dev.pb_pa,
+    comp_put = 0,
+    sem_seq = 0,
+    work_token = dev.work_submit_token,
+  };
+  oa_dma_wr64(ch.pb_pa + 0x8000, 0);
+
+  m2_puts("RM_CHANNELS: OK token=");
+  m2_put_hex(cast(u64)ch.work_token, 8);
+  m2_puts(" grctx_bufs=");
+  m2_put_dec(cast(u64)entry_cnt);
+  m2_puts("\r\n");
+
+  // 10. Bare subc-0 semaphore test + Compute subc-1 init + Copy subc-4 init
+  pb: [32] u32;
+  ch.sem_seq += 1;
+  nw0 := pb_emit_sem_release64(pb[..], 0, M2_VA_PB + 0x8000, ch.sem_seq, false);
+  w0 := hw_submit_pb_and_wait(ch, pb[..], nw0, ch.sem_seq);
+  if !w0.ok {
+    m2_puts("M2_SILICON_FAIL step=60 (subc-0 sem timeout)\r\n");
+    return 60;
+  }
+  ch = w0.ch;
+
+  ch.sem_seq += 1;
+  nw1 := pb_build_compute_init(pb[..], dev.classes.compute_class, M2_VA_LMEM, M2_VA_PB + 0x8000, ch.sem_seq);
+  w1 := hw_submit_pb_and_wait(ch, pb[..], nw1, ch.sem_seq);
+  if !w1.ok {
+    m2_puts("M2_SILICON_FAIL step=61 (compute subc-1 init timeout)\r\n");
+    return 61;
+  }
+  ch = w1.ch;
+
+  ch.sem_seq += 1;
+  nw2 := pb_build_copy_init(pb[..], dev.classes.dma_copy_class, M2_VA_PB + 0x8000, ch.sem_seq);
+  w2 := hw_submit_pb_and_wait(ch, pb[..], nw2, ch.sem_seq);
+  if !w2.ok {
+    m2_puts("M2_SILICON_FAIL step=62 (copy subc-4 init timeout)\r\n");
+    return 62;
+  }
+  ch = w2.ch;
+  m2_puts("SUBCHANNELS: OK compute=");
+  m2_put_hex(cast(u64)dev.classes.compute_class, 4);
+  m2_puts(" copy=");
+  m2_put_hex(cast(u64)dev.classes.dma_copy_class, 4);
+  m2_puts("\r\n");
+
+  // 11. Verify \SMOKE.CGP (.coaxgpu v1 + SHA-256 + #authority SASS safety audit!)
+  audit_scr := dma[HW_OFF_SASS_SCRATCH..<HW_OFF_SASS_SCRATCH + 4096];
+  kern := hw_verify_coaxgpu_entry0(smoke_cgp, dev.classes.sass_version, audit_scr);
+  if !kern.ok {
+    m2_puts("M2_SILICON_FAIL step=64 (SMOKE.CGP header/SHA-256/SASS audit failed)\r\n");
+    return 64;
+  }
+  m2_puts("COAXGPU_AUDIT: PASS arch=");
+  m2_put_hex(cast(u64)kern.arch, 2);
+  m2_puts(" code_bytes=");
+  m2_put_dec(kern.code_bytes);
+  m2_puts(" regs=");
+  m2_put_dec(cast(u64)kern.num_regs);
+  m2_puts("\r\n");
+
+  // Copy verified SASS bytecode into mapped code buffer (M2_VA_CODE)
+  bytes_zero(dma, HW_OFF_CODE_BUF, 65536);
+  bytes_copy(dma, HW_OFF_CODE_BUF, smoke_cgp, cast(int)kern.code_offset, cast(int)kern.code_bytes);
+  oa_fence_sfence();
+
+  // Build QMD v03_00 + cbuf0 (including blockDim/gridDim @ 0x00..0x18 and oa_smoke_256 args @ 0x160..0x180!)
+  bytes_zero(dma, HW_OFF_QMD_BUF, 0x4000);
+  regs_use := ifx kern.num_regs < 16 then cast(u32)16 else kern.num_regs;
+  shmem_use := ifx kern.shmem_bytes < 0x400 then cast(u32)0x400 else kern.shmem_bytes;
+  if !gpu_fill_launch(dev.arch, LaunchDesc.{
+    prog_va = M2_VA_CODE,
+    prog_size = kern.code_bytes,
+    cbuf0_gpu_va = M2_VA_QMD + 0x100,
+    regs_per_thread = regs_use,
+    shmem_bytes = shmem_use,
+    grid_x = 1, grid_y = 1, grid_z = 1,
+    block_x = 256, block_y = 1, block_z = 1,
+    release_va = M2_VA_QMD + 0x2000,
+    release_val = M2_SMOKE_REL_VAL,
+    enable_release = true,
+    sass_version = 0,
+  }, dma[HW_OFF_QMD_BUF..<HW_OFF_QMD_BUF + 256], dma[HW_OFF_QMD_BUF + 0x100..<HW_OFF_QMD_BUF + 0x400]) {
+    m2_puts("M2_SILICON_FAIL step=66 (gpu_fill_launch failed)\r\n");
+    return 66;
+  }
+
+  // oa_smoke_256(int64_t coax_items @ 0x160, uint32_t l_base @ 0x168, coax_v_u32 {data @ 0x170, count @ 0x178})
+  cbuf0 := dma[HW_OFF_QMD_BUF + 0x100..<HW_OFF_QMD_BUF + 0x400];
+  le_wr64(cbuf0, 0x160, 1);                  // coax_items = 1
+  le_wr32(cbuf0, 0x168, M2_SMOKE_BASE_VAL);  // l_base = 0x1000
+  le_wr32(cbuf0, 0x16C, 0);
+  le_wr64(cbuf0, 0x170, M2_VA_SMOKE_VRAM);   // l_out.data = GDDR6X VRAM VA
+  le_wr64(cbuf0, 0x178, 256);                // l_out.count = 256
+
+  oa_dma_wr64(dma_pa + HW_OFF_QMD_BUF + 0x2000, 0);
+  oa_fence_sfence();
+
+  nw_launch := pb_build_compute_launch(pb[..], M2_VA_QMD);
+  for i: 0..<nw_launch {
+    oa_dma_wr32(ch.pb_pa + cast(u64)i * 4, pb[i]);
+  }
+  oa_fence_sfence();
+  ch = hw_chan_submit(ch, ch.pb_va, cast(u32)nw_launch);
+
+  w_qmd := gpu_wait_u64(GpuWaitDesc.{
+    sem_cpu_pa = dma_pa + HW_OFF_QMD_BUF + 0x2000,
+    target_val = M2_SMOKE_REL_VAL,
+    timeout_tsc = 45000000000,
+  });
+  if !w_qmd.ok {
+    m2_puts("M2_SILICON_FAIL step=67 (QMD RELEASE0 timeout)\r\n");
+    return 67;
+  }
+  m2_puts("QMD_LAUNCH: RELEASE0 SIGNALED\r\n");
+
+  // 12. 0xC7B5 DMA Copy 1024B from real GDDR6X VRAM -> coherent sysmem & verify 256/256 words exact!
+  bytes_zero(dma, HW_OFF_QMD_BUF + 0x3000, 1024);
+  oa_fence_sfence();
+  ch.sem_seq += 1;
+  nw_dma := pb_build_dma_copy(pb[..], M2_VA_QMD + 0x3000, M2_VA_SMOKE_VRAM, 1024, M2_VA_PB + 0x8000, ch.sem_seq);
+  w_dma := hw_submit_pb_and_wait(ch, pb[..], nw_dma, ch.sem_seq);
+  if !w_dma.ok {
+    m2_puts("M2_SILICON_FAIL step=68 (0xC7B5 DMA readback timeout)\r\n");
+    return 68;
+  }
+  ch = w_dma.ch;
+  dev.comp_put = ch.comp_put;
+  dev.sem_seq = ch.sem_seq;
+  oa_fence_lfence();
+
+  out_base := HW_OFF_QMD_BUF + 0x3000;
+  for tid: 0..<256 {
+    got := le_rd32_mut(dma, out_base + tid * 4);
+    want := cast(u32)tid * 3 + M2_SMOKE_BASE_VAL;
+    if got != want {
+      m2_puts("M2_SILICON_FAIL step=69 (SASS mismatch tid=");
+      m2_put_dec(cast(u64)tid);
+      m2_puts(" got=");
+      m2_put_hex(cast(u64)got, 8);
+      m2_puts(" exp=");
+      m2_put_hex(cast(u64)want, 8);
+      m2_puts(")\r\n");
+      return 69;
+    }
+  }
+
+  // 13. Live silicon telemetry (die temperature, PMC_BOOT_0/42, PGRAPH_STATUS, VRAM)
+  tel := gpu_query_telemetry(dev);
+  m2_puts("SILICON_SMOKE_256: PASS out[0]=");
+  m2_put_hex(cast(u64)le_rd32_mut(dma, out_base), 8);
+  m2_puts(" out[255]=");
+  m2_put_hex(cast(u64)le_rd32_mut(dma, out_base + 255 * 4), 8);
+  m2_puts(" temp_c=");
+  m2_put_dec(cast(u64)tel.temp_c);
+  m2_puts(" vram_mb=");
+  m2_put_dec(tel.vram_total_bytes >> 20);
+  m2_puts(" gr_busy=");
+  m2_put_dec(tel.gr_busy_samples);
+  m2_puts("\r\n");
+  m2_puts("M2_SILICON_SMOKE_PASS\r\n");
+  return 0;
+}
+
+#test "hw_bringup registry table builder, PROM scanner, and arena offsets are exact" {
+  reg: [128] u8;
+  n := hw_build_reg_table(reg[..]);
+  #assert n == 117;
+  #assert le_rd32_mut(reg[..], 0) == 117 && le_rd32_mut(reg[..], 4) == 3;
+  #assert le_rd32_mut(reg[..], 8) == 56 && le_rd32_mut(reg[..], 24) == 76 && le_rd32_mut(reg[..], 40) == 98;
+  #assert reg[56] == 'R' && reg[75] == 0 && reg[76] == 'R' && reg[97] == 0 && reg[98] == 'R' && reg[116] == 0;
+
+  prom: [1024] u8;
+  bytes_zero(prom[..], 0, 1024);
+  le_wr16(prom[..], 512, VBIOS_SIG_PCI);
+  le_wr16(prom[..], 512 + 24, 32);
+  le_wr32(prom[..], 512 + 32, VBIOS_SIG_PCIR);
+  #assert hw_find_vbios_rom_off(prom[..]) == 512;
+
+  #assert HW_OFF_LOG_INIT + 65536 == HW_OFF_LOG_INTR;
+  #assert HW_OFF_LOG_KRNL + 65536 == HW_OFF_RADIX3_TBL;
+  #assert HW_OFF_GMMU_ARENA + HW_GMMU_PAGE_CAP * 4096 == HW_OFF_GRCTX_MEM;
+  #assert HW_OFF_GRCTX_MEM + HW_SZ_GRCTX_MEM == HW_DMA_TOTAL_BYTES;
+}

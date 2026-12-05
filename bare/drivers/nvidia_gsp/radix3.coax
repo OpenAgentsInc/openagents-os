@@ -45,11 +45,16 @@ elf_cstr_eq :: (buf: [] const u8, off: int, max_len: int, want: string) -> bool 
   return buf[off + want.count] == 0;
 }
 
-// Extract `.fwimage`, `.fwversion` (must equal "610.43.02\0"), and `.fwsignature_ga10x`
+// Extract `.fwimage`, `.fwversion` (must equal "610.43.02\0"), and the chip-family
+// signature section (`.fwsignature_ga10x` for Ampere SM86, `.fwsignature_ad10x` for Ada SM89)
 // from a RISC-V ELF firmware image (`gsp_ga10x.bin`). Every file-backed section and
 // string-table entry is bounds-checked before returning success.
-fw_extract_sections :: (elf: [] const u8) -> FwSections #effects(reads, traps) {
+fw_extract_sections_for_arch :: (elf: [] const u8, arch: GpuArch) -> FwSections #effects(reads, traps) {
   fail: FwSections;
+  if arch != GpuArch.ampere_sm86 && arch != GpuArch.ada_sm89 {
+    return fail;
+  }
+  want_sig := ifx arch == GpuArch.ada_sm89 then ".fwsignature_ad10x" else ".fwsignature_ga10x";
   if elf.count < 64 {
     return fail;
   }
@@ -121,7 +126,7 @@ fw_extract_sections :: (elf: [] const u8) -> FwSections #effects(reads, traps) {
       match_idx = 0;
     } else if elf_cstr_eq(elf, cast(int)name_pos, cast(int)name_avail, ".fwversion") {
       match_idx = 1;
-    } else if elf_cstr_eq(elf, cast(int)name_pos, cast(int)name_avail, ".fwsignature_ga10x") {
+    } else if elf_cstr_eq(elf, cast(int)name_pos, cast(int)name_avail, want_sig) {
       match_idx = 2;
     }
 
@@ -156,6 +161,151 @@ fw_extract_sections :: (elf: [] const u8) -> FwSections #effects(reads, traps) {
   }
   res.ok = true;
   return res;
+}
+
+fw_extract_sections :: (elf: [] const u8) -> FwSections #effects(reads, traps) {
+  return fw_extract_sections_for_arch(elf, GpuArch.ampere_sm86);
+}
+
+// ---- OABL1 Booter Pack Parser (BooterLoad + GspRmBoot + optional AD10x Scrubber) ----
+
+OABL_HEADER_BYTES :: 160;
+OABL_VERSION :: 1;
+
+BooterHsSpec :: struct {
+  img_off: u32;
+  img_size: u32;
+  code_off: u32;
+  imem_size: u32;
+  data_off: u32;
+  dmem_size: u32;
+  patch_loc: u32;
+  sig_dmem: u32;
+  eng_mask: u32;
+  ucode_id: u32;
+  num_sigs: u32;
+  sig_size: u32;
+  sigs_off: u32;
+}
+
+BooterPack :: struct {
+  ok: bool;
+  arch_sass: u32;
+  booter_load: BooterHsSpec;
+  rb_img_off: u32;
+  rb_img_size: u32;
+  rb_app_ver: u32;
+  rb_manifest_off: u32;
+  rb_data_off: u32;
+  rb_code_off: u32;
+  has_scrubber: bool;
+  scrubber: BooterHsSpec;
+}
+
+booter_hs_spec_valid :: (s: BooterHsSpec, total_len: u64) -> bool #effects(traps) {
+  if s.img_size == 0 || s.img_size > 262144 || s.num_sigs == 0 || s.sig_size == 0 {
+    return false;
+  }
+  if !elf_span_in_bounds(total_len, cast(u64)s.img_off, cast(u64)s.img_size) {
+    return false;
+  }
+  sigs_total := cast(u64)s.num_sigs * cast(u64)s.sig_size;
+  if !elf_span_in_bounds(total_len, cast(u64)s.sigs_off, sigs_total) {
+    return false;
+  }
+  if cast(u64)s.code_off + cast(u64)s.imem_size > cast(u64)s.img_size {
+    return false;
+  }
+  if cast(u64)s.data_off + cast(u64)s.dmem_size > cast(u64)s.img_size {
+    return false;
+  }
+  if cast(u64)s.patch_loc + cast(u64)s.sig_size > cast(u64)s.img_size {
+    return false;
+  }
+  if s.patch_loc < s.data_off || s.sig_dmem != s.patch_loc - s.data_off {
+    return false;
+  }
+  if s.ucode_id == 0 || s.ucode_id > 16 {
+    return false;
+  }
+  return true;
+}
+
+booter_read_hs_spec :: (buf: [] const u8, base: int) -> BooterHsSpec #effects(reads, traps) {
+  return BooterHsSpec.{
+    img_off = le_rd32(buf, base + 0),
+    img_size = le_rd32(buf, base + 4),
+    code_off = le_rd32(buf, base + 8),
+    imem_size = le_rd32(buf, base + 12),
+    data_off = le_rd32(buf, base + 16),
+    dmem_size = le_rd32(buf, base + 20),
+    patch_loc = le_rd32(buf, base + 24),
+    sig_dmem = le_rd32(buf, base + 28),
+    eng_mask = le_rd32(buf, base + 32),
+    ucode_id = le_rd32(buf, base + 36),
+    num_sigs = le_rd32(buf, base + 40),
+    sig_size = le_rd32(buf, base + 44),
+    sigs_off = le_rd32(buf, base + 48),
+  };
+}
+
+// Parse and bounds-check a versioned `OABL1\0\0\0` booter pack for `arch`.
+booter_pack_parse :: (buf: [] const u8, arch: GpuArch) -> BooterPack #effects(reads, traps) {
+  fail: BooterPack;
+  if buf.count < OABL_HEADER_BYTES {
+    return fail;
+  }
+  if buf[0] != 'O' || buf[1] != 'A' || buf[2] != 'B' || buf[3] != 'L' ||
+     buf[4] != '1' || buf[5] != 0 || buf[6] != 0 || buf[7] != 0 {
+    return fail;
+  }
+  ver := le_rd32(buf, 8);
+  arch_sass := le_rd32(buf, 12);
+  total := le_rd32(buf, 16);
+  if ver != OABL_VERSION || cast(u64)total != cast(u64)buf.count {
+    return fail;
+  }
+  want_sass := ifx arch == GpuArch.ada_sm89 then cast(u32)GSP_SASS_SM89 else cast(u32)GSP_SASS_SM86;
+  if arch == GpuArch.unsupported || arch_sass != want_sass {
+    return fail;
+  }
+  total_len := cast(u64)buf.count;
+  bl := booter_read_hs_spec(buf, 20);
+  if !booter_hs_spec_valid(bl, total_len) {
+    return fail;
+  }
+  rb_off := le_rd32(buf, 72);
+  rb_sz := le_rd32(buf, 76);
+  rb_ver := le_rd32(buf, 80);
+  rb_man := le_rd32(buf, 84);
+  rb_data := le_rd32(buf, 88);
+  rb_code := le_rd32(buf, 92);
+  if rb_sz == 0 || rb_sz > 131072 || !elf_span_in_bounds(total_len, cast(u64)rb_off, cast(u64)rb_sz) {
+    return fail;
+  }
+  if rb_man >= rb_sz || rb_data >= rb_sz || rb_code >= rb_sz {
+    return fail;
+  }
+  sc := booter_read_hs_spec(buf, 96);
+  has_sc := sc.img_size != 0;
+  if has_sc {
+    if !booter_hs_spec_valid(sc, total_len) {
+      return fail;
+    }
+  }
+  return BooterPack.{
+    ok = true,
+    arch_sass = arch_sass,
+    booter_load = bl,
+    rb_img_off = rb_off,
+    rb_img_size = rb_sz,
+    rb_app_ver = rb_ver,
+    rb_manifest_off = rb_man,
+    rb_data_off = rb_data,
+    rb_code_off = rb_code,
+    has_scrubber = has_sc,
+    scrubber = sc,
+  };
 }
 
 // Compute bytes required for a 3-level Radix3 page tree (root + middle + leaf pages).
@@ -259,6 +409,29 @@ oa_fw_sections :: (elf: [] const u8, out6: [] u64) -> u32 #export_c #effects(rea
     return 0;
   }
   s := fw_extract_sections(elf);
+  if !s.ok {
+    return 0;
+  }
+  out6[0] = s.image_offset;
+  out6[1] = s.image_size;
+  out6[2] = s.version_offset;
+  out6[3] = s.version_size;
+  out6[4] = s.sig_offset;
+  out6[5] = s.sig_size;
+  return 1;
+}
+
+oa_fw_sections_arch :: (elf: [] const u8, arch_u8: u32, out6: [] u64) -> u32 #export_c #effects(reads, writes, traps) {
+  if out6.count < 6 {
+    return 0;
+  }
+  arch := GpuArch.unsupported;
+  if arch_u8 == 1 {
+    arch = GpuArch.ampere_sm86;
+  } else if arch_u8 == 2 {
+    arch = GpuArch.ada_sm89;
+  }
+  s := fw_extract_sections_for_arch(elf, arch);
   if !s.ok {
     return 0;
   }
@@ -387,4 +560,51 @@ radix3_build_synthetic_elf :: (elf: [] u8) -> int #effects(reads, writes, traps)
   #assert radix3_build(arena[0..<16383], base, frames[..]) == 0;
   frames[512] += 1;
   #assert radix3_build(arena[..], base, frames[..]) == 0;
+}
+
+#test "fw_extract_sections_for_arch selects .fwsignature_ad10x on Ada and OABL1 booter pack validates bounds" {
+  // Build minimal synthetic ELF with .fwsignature_ad10x
+  elf: [512] u8;
+  #assert radix3_build_synthetic_elf(elf[..]) == 512;
+  // Rename ".fwsignature_ga10x" at shstrtab+31 (elf+95) to ".fwsignature_ad10x"
+  elf[64 + 31 + 13] = 'a';
+  elf[64 + 31 + 14] = 'd';
+  #assert !fw_extract_sections_for_arch(elf[..], GpuArch.ampere_sm86).ok;
+  sec_ad := fw_extract_sections_for_arch(elf[..], GpuArch.ada_sm89);
+  #assert sec_ad.ok && sec_ad.sig_offset == 176 && sec_ad.sig_size == 16;
+
+  // Build synthetic valid OABL1 AD10x pack with BooterLoad + GspRmBoot + Scrubber
+  pack: [2048] u8;
+  bytes_zero(pack[..], 0, 2048);
+  pack[0] = 'O'; pack[1] = 'A'; pack[2] = 'B'; pack[3] = 'L'; pack[4] = '1';
+  le_wr32(pack[..], 8, 1);
+  le_wr32(pack[..], 12, 0x89);
+  le_wr32(pack[..], 16, 2048);
+  // BooterLoad @ 256 (size 512), sigs @ 768 (2 * 64 = 128)
+  le_wr32(pack[..], 20, 256); le_wr32(pack[..], 24, 512);
+  le_wr32(pack[..], 28, 256); le_wr32(pack[..], 32, 256);
+  le_wr32(pack[..], 36, 256); le_wr32(pack[..], 40, 256);
+  le_wr32(pack[..], 44, 272); le_wr32(pack[..], 48, 16);
+  le_wr32(pack[..], 52, 1);   le_wr32(pack[..], 56, 3);
+  le_wr32(pack[..], 60, 2);   le_wr32(pack[..], 64, 64);
+  le_wr32(pack[..], 68, 768);
+  // GspRmBoot @ 896 (size 256)
+  le_wr32(pack[..], 72, 896); le_wr32(pack[..], 76, 256);
+  le_wr32(pack[..], 80, 0);   le_wr32(pack[..], 84, 0);
+  le_wr32(pack[..], 88, 64);  le_wr32(pack[..], 92, 128);
+  // Scrubber @ 1152 (size 512), sigs @ 1664 (2 * 64 = 128)
+  le_wr32(pack[..], 96, 1152); le_wr32(pack[..], 100, 512);
+  le_wr32(pack[..], 104, 256); le_wr32(pack[..], 108, 256);
+  le_wr32(pack[..], 112, 256); le_wr32(pack[..], 116, 256);
+  le_wr32(pack[..], 120, 256); le_wr32(pack[..], 124, 0);
+  le_wr32(pack[..], 128, 1);   le_wr32(pack[..], 132, 13);
+  le_wr32(pack[..], 136, 2);   le_wr32(pack[..], 140, 64);
+  le_wr32(pack[..], 144, 1664);
+
+  bp := booter_pack_parse(pack[..], GpuArch.ada_sm89);
+  #assert bp.ok && bp.has_scrubber && bp.booter_load.ucode_id == 3 && bp.scrubber.ucode_id == 13 && bp.rb_code_off == 128;
+  // Wrong arch rejected
+  #assert !booter_pack_parse(pack[..], GpuArch.ampere_sm86).ok;
+  // Truncated rejected
+  #assert !booter_pack_parse(pack[0..<2047], GpuArch.ada_sm89).ok;
 }

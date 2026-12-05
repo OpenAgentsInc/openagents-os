@@ -287,7 +287,7 @@ m2_rehearsal_verify_all :: (
   return 0;
 }
 
-// Ring-0 UEFI rehearsal entrypoint called by `m2_efi_shim.c` after ExitBootServices.
+// Ring-0 UEFI rehearsal entrypoint called by `m2_hw_efi.c` after ExitBootServices.
 oa_m2_rehearsal_run :: (
   cr3: u64,
   ia32_pat: u64,
