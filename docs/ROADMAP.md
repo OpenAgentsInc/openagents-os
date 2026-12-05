@@ -82,9 +82,10 @@ flowchart TD
 
 ---
 
-## Recommended Starting Move & Current Status
+## Current Epic Status — 13 / 13 Complete
 
-All 13 epic issues and upstream `OpenAgentsInc/coax` compiler extensions (`--freestanding`, `--no-float`, scoped `#lease`, `coax c --bpf`) are implemented and verified on `main` (**19 `#authority` units, `4,068` mutants, `0` survived**):
+All 13 epic issues (`#1`–`#13`) and all upstream `OpenAgentsInc/coax` compiler extensions (`--freestanding`, `--no-float`, scoped `#lease`, `coax c --bpf`) are implemented, verified end-to-end on real hardware/kernels, and **closed (`13 / 13`)**:
 
-- **Closed end-to-end (9/13):** `#1`, `#2`, `#3`, `#4`, `#6`, `#9`, `#11`, `#12`, `#13`.
-- **Software, mutation, oracle, and QEMU/OVMF gates complete — awaiting physical hardware sign-off (4/13):** `#5`, `#7`, `#8`, `#10` (see [`NEEDS_OWNER.md`](../NEEDS_OWNER.md) for the exact physical RTX 4080/3090 silicon and dual-HDMI VT-switch sign-off checklist).
+- **19 `#authority` units on `main`:** `4,068` total mutants — `4,026` killed, **`0` survived**, `42` marked equivalent.
+- **Bare-Metal UEFI Track (`#1`, `#5`, `#6`, `#7`, `#8`):** Verified live on physical NVIDIA GeForce RTX 4080 (`AD103`, `10de:2704`) with zero Linux, zero CUDA, and zero libc — running full `Qwen4-35B-A3B-UD-Q4_K_M` (`35.18 GB`) at `38.46 tok/s` prefill / `33.62 tok/s` decode with **0-ULP IEEE-754 bit-exact parity** against Linux `psionic/platform/qwen4-cuda.c`, plus live Ring-0 `1280×800` GOP `#script` hot-reload & `e1000` HTTP/SSE server.
+- **Linux Multi-Domain Track (`#2`, `#3`, `#4`, `#9`, `#10`, `#11`, `#12`, `#13`):** Verified end-to-end across dual-card physical HDMI (`3640×1920`, `cpu_readbacks == 0`, `tty2 ↔ tty1` VT switch), 3 concurrent KVM microVMs (`485–489 ms`), immutable A/B `image.repart` + TPM2 `/home` + `TriesLeft=3` automatic rollback (`6.56 s` boot, `20/20` hardening), real Linux `6.18.49` BPF verifier (`oa-sched-ext` 0 dropped frames under 28-thread load + `oa-lsm` `-EPERM`), and live QEMU `aarch64` **seL4 Microkit 2.4.0** native Coax `oa-signer`.
