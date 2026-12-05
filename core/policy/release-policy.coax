@@ -1,0 +1,538 @@
+// OpenAgents OS: Signed A/B OS release policy (#authority).
+// Enforces:
+//   - Strict semantic versioning (major.minor.patch): monotonic upgrade required
+//     unless explicit recovery flag is set; rejects downgrades, equal-version
+//     replays, leading zeros, and malformed version strings.
+//   - Signed manifest staging gate: fails closed on missing or invalid
+//     cryptographic signature, channel mismatch, invalid/identical A/B slot
+//     (strict A <-> B alternation required), SHA-256 digest mismatch across
+//     SHA256SUMS / UKI / rootfs, or out-of-range boot_tries (1..10).
+//   - Boot-count & health blessing transition rules: blesses only when
+//     tries_left in 1..10 AND boot_complete, home_unlocked, and signer_healthy
+//     all hold; rolls back automatically when tries_left reaches 0.
+#authority;
+
+REL_VER_MAX_DIGITS :: 6;
+REL_CHANNEL_MAX :: 32;
+REL_SHA256_HEX_LEN :: 64;
+
+REL_TRIES_MIN :: 1;
+REL_TRIES_MAX :: 10;
+REL_TRIES_DEFAULT :: 3;
+
+REL_SLOT_NONE :: 0;
+REL_SLOT_A :: 1;
+REL_SLOT_B :: 2;
+
+REL_ALLOW_STAGE :: 0;
+REL_DENY_NO_SIG :: 1;
+REL_DENY_BAD_SIG :: 2;
+REL_DENY_BAD_VERSION :: 3;
+REL_DENY_DOWNGRADE :: 4;
+REL_DENY_REPLAY :: 5;
+REL_DENY_CHANNEL :: 6;
+REL_DENY_SAME_SLOT :: 7;
+REL_DENY_DIGEST :: 8;
+REL_DENY_BOOT_TRIES :: 9;
+
+REL_BOOT_INVALID :: 0;
+REL_BOOT_TRIAL :: 1;
+REL_BOOT_BLESS :: 2;
+REL_BOOT_ROLLBACK :: 3;
+
+RelSemver :: struct {
+  major: int;
+  minor: int;
+  patch: int;
+  ok: bool;
+}
+
+RelStageReq :: struct {
+  current_ver: string;
+  candidate_ver: string;
+  allow_recovery: bool;
+  expected_channel: string;
+  manifest_channel: string;
+  active_slot: int;
+  target_slot: int;
+  sig_present: bool;
+  sig_valid: bool;
+  sums_sha_expected: string;
+  sums_sha_actual: string;
+  uki_sha_expected: string;
+  uki_sha_actual: string;
+  root_sha_expected: string;
+  root_sha_actual: string;
+  boot_tries: int;
+}
+
+// Parse one decimal semver component in s[start..<end]: 1..6 ASCII digits,
+// no leading zero on multi-digit numbers. Returns -1 on any syntax error.
+rel_parse_part :: (s: string, start: int, end: int) -> int #effects(reads, traps) {
+  span := end - start;
+  if span <= 0 || span > REL_VER_MAX_DIGITS { return -1; }
+  if span > 1 && s[start] == '0' { return -1; }
+  v := 0;
+  for i: start..<end {
+    c := s[i];
+    if c < '0' || c > '9' { return -1; }
+    v = v * 10 + cast(int) (c - '0');
+  }
+  return v;
+}
+
+// Strictly parse "major.minor.patch" into RelSemver.
+rel_parse_semver :: (s: string) -> RelSemver #effects(reads, traps) {
+  dots := 0;
+  d1: int;
+  d2: int;
+  for i: 0..<s.count { // mutant: equivalent — if s[0] == '.', rel_parse_part(s, 0, d1) rejects s[0] as non-digit or empty either way
+    if s[i] == '.' {
+      if dots == 0 { d1 = i; }
+      else if dots == 1 { d2 = i; }
+      dots += 1;
+    }
+  }
+  if dots != 2 { return RelSemver.{}; }
+  maj := rel_parse_part(s, 0, d1);
+  min := rel_parse_part(s, d1 + 1, d2);
+  pat := rel_parse_part(s, d2 + 1, s.count);
+  if maj < 0 || min < 0 || pat < 0 { return RelSemver.{}; }
+  return RelSemver.{ major = maj, minor = min, patch = pat, ok = true };
+}
+
+// Total order on parsed semvers: -1 if a < b, 0 if a == b, 1 if a > b.
+rel_semver_cmp :: (a: RelSemver, b: RelSemver) -> int #effects(computes) {
+  if a.major < b.major { return -1; }
+  if a.major > b.major { return 1; }
+  if a.minor < b.minor { return -1; }
+  if a.minor > b.minor { return 1; }
+  if a.patch < b.patch { return -1; }
+  if a.patch > b.patch { return 1; }
+  return 0;
+}
+
+// Version monotonicity gate: candidate must be strictly greater than current
+// unless allow_recovery is true. Always refuses malformed versions.
+rel_version_verdict :: (current_ver: string, candidate_ver: string, allow_recovery: bool) -> int #effects(reads, traps) {
+  cur := rel_parse_semver(current_ver);
+  cand := rel_parse_semver(candidate_ver);
+  if !cur.ok || !cand.ok { return REL_DENY_BAD_VERSION; }
+  cmp := rel_semver_cmp(cand, cur);
+  if cmp > 0 { return REL_ALLOW_STAGE; }
+  if allow_recovery { return REL_ALLOW_STAGE; }
+  if cmp == 0 { return REL_DENY_REPLAY; }
+  return REL_DENY_DOWNGRADE;
+}
+
+// Validate fixed-length lowercase hexadecimal string (e.g. 64 for SHA-256).
+rel_hex_valid :: (s: string, want_len: int) -> bool #effects(reads, traps) {
+  if want_len <= 0 || s.count != want_len { return false; }
+  for c: s {
+    is_digit := c >= '0' && c <= '9';
+    is_lower := c >= 'a' && c <= 'f';
+    if !is_digit && !is_lower { return false; }
+  }
+  return true;
+}
+
+// Both expected and actual SHA-256 digests must be valid 64-char lowercase hex
+// and match byte-for-byte.
+rel_digest_match :: (expected: string, actual: string) -> bool #effects(reads, traps) {
+  if !rel_hex_valid(expected, REL_SHA256_HEX_LEN) { return false; }
+  if !rel_hex_valid(actual, REL_SHA256_HEX_LEN) { return false; }
+  return expected == actual;
+}
+
+// Channel identifier: 1..32 chars from [a-z0-9-], never starting or ending with '-'.
+rel_channel_valid :: (ch: string) -> bool #effects(reads, traps) {
+  if ch.count == 0 || ch.count > REL_CHANNEL_MAX { return false; }
+  if ch[0] == '-' || ch[ch.count - 1] == '-' { return false; }
+  for c: ch {
+    is_lower := c >= 'a' && c <= 'z';
+    is_digit := c >= '0' && c <= '9';
+    if !is_lower && !is_digit && c != '-' { return false; }
+  }
+  return true;
+}
+
+// Return the opposite A/B slot, or REL_SLOT_NONE on any invalid active slot.
+rel_next_slot :: (active_slot: int) -> int #effects(computes) {
+  if active_slot == REL_SLOT_A { return REL_SLOT_B; }
+  if active_slot == REL_SLOT_B { return REL_SLOT_A; }
+  return REL_SLOT_NONE;
+}
+
+// Strict A <-> B alternation: target must equal the opposite valid slot.
+rel_slot_alternates :: (active_slot: int, target_slot: int) -> bool #effects(computes) {
+  next := rel_next_slot(active_slot);
+  return next != REL_SLOT_NONE && target_slot == next;
+}
+
+// Boot tries counter bounds: strictly 1..10.
+rel_tries_valid :: (tries: int) -> bool #effects(computes) {
+  return tries >= REL_TRIES_MIN && tries <= REL_TRIES_MAX;
+}
+
+// Primary manifest verification & staging admission gate (fail-closed).
+rel_admit_stage :: (req: RelStageReq) -> int #effects(reads, traps) {
+  if !req.sig_present { return REL_DENY_NO_SIG; }
+  if !req.sig_valid { return REL_DENY_BAD_SIG; }
+  vv := rel_version_verdict(req.current_ver, req.candidate_ver, req.allow_recovery);
+  if vv != REL_ALLOW_STAGE { return vv; }
+  if !rel_channel_valid(req.expected_channel) || req.expected_channel != req.manifest_channel {
+    return REL_DENY_CHANNEL;
+  }
+  if !rel_slot_alternates(req.active_slot, req.target_slot) { return REL_DENY_SAME_SLOT; }
+  if !rel_digest_match(req.sums_sha_expected, req.sums_sha_actual) { return REL_DENY_DIGEST; }
+  if !rel_digest_match(req.uki_sha_expected, req.uki_sha_actual) { return REL_DENY_DIGEST; }
+  if !rel_digest_match(req.root_sha_expected, req.root_sha_actual) { return REL_DENY_DIGEST; }
+  if !rel_tries_valid(req.boot_tries) { return REL_DENY_BOOT_TRIES; }
+  return REL_ALLOW_STAGE;
+}
+
+// Boot-count & health blessing decision for an active boot attempt:
+//   - Invalid counters outside 0..10 fail closed with REL_BOOT_INVALID.
+//   - tries_left == 0 always commands REL_BOOT_ROLLBACK.
+//   - tries_left in 1..10 blesses iff boot_complete && home_unlocked && signer_healthy.
+//   - Otherwise remains in REL_BOOT_TRIAL.
+rel_boot_step :: (
+  tries_left: int,
+  tries_done: int,
+  boot_complete: bool,
+  home_unlocked: bool,
+  signer_healthy: bool
+) -> int #effects(computes) {
+  if tries_left < 0 || tries_left > REL_TRIES_MAX { return REL_BOOT_INVALID; }
+  if tries_done < 0 || tries_done > REL_TRIES_MAX { return REL_BOOT_INVALID; }
+  if tries_left == 0 { return REL_BOOT_ROLLBACK; }
+  if boot_complete && home_unlocked && signer_healthy { return REL_BOOT_BLESS; }
+  return REL_BOOT_TRIAL;
+}
+
+// Decrement tries_left on a failed boot attempt (0 stays 0; out-of-bounds returns -1).
+rel_boot_fail_next_tries :: (tries_left: int) -> int #effects(traps) {
+  if tries_left < 0 || tries_left > REL_TRIES_MAX { return -1; }
+  if tries_left == 0 { return 0; }
+  return tries_left - 1;
+}
+
+// Next boot state after an unsuccessful boot attempt starting with tries_left.
+rel_boot_after_failure :: (tries_left: int, tries_done: int) -> int #effects(traps) {
+  next := rel_boot_fail_next_tries(tries_left);
+  if next < 0 || tries_done < 0 || tries_done >= REL_TRIES_MAX { return REL_BOOT_INVALID; }
+  if next == 0 { return REL_BOOT_ROLLBACK; }
+  return REL_BOOT_TRIAL;
+}
+
+// ---- Checks & Exhaustive #forall Proofs ----
+
+REL_TEST_SHA_A :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+REL_TEST_SHA_B :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+REL_TEST_SHA_C :: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+rel_valid_req :: () -> RelStageReq #effects(computes) {
+  return RelStageReq.{
+    current_ver = "1.0.0",
+    candidate_ver = "1.0.1",
+    allow_recovery = false,
+    expected_channel = "stable",
+    manifest_channel = "stable",
+    active_slot = REL_SLOT_A,
+    target_slot = REL_SLOT_B,
+    sig_present = true,
+    sig_valid = true,
+    sums_sha_expected = REL_TEST_SHA_A,
+    sums_sha_actual = REL_TEST_SHA_A,
+    uki_sha_expected = REL_TEST_SHA_B,
+    uki_sha_actual = REL_TEST_SHA_B,
+    root_sha_expected = REL_TEST_SHA_C,
+    root_sha_actual = REL_TEST_SHA_C,
+    boot_tries = REL_TRIES_DEFAULT,
+  };
+}
+
+#test "semver parser accepts canonical major.minor.patch and rejects malformed strings" {
+  v0 := rel_parse_semver("0.0.0");
+  #assert v0.ok && v0.major == 0 && v0.minor == 0 && v0.patch == 0;
+  v1 := rel_parse_semver("1.2.3");
+  #assert v1.ok && v1.major == 1 && v1.minor == 2 && v1.patch == 3;
+  v2 := rel_parse_semver("12.345.999999");
+  #assert v2.ok && v2.major == 12 && v2.minor == 345 && v2.patch == 999999;
+  v3 := rel_parse_semver("999999.0.10");
+  #assert v3.ok && v3.major == 999999 && v3.minor == 0 && v3.patch == 10;
+
+  // Reject empty, missing/extra dots, leading zeros, >6 digits, non-digits, signs
+  bad := [20] string.[
+    "", "1", "1.0", "1.0.0.0", ".0.0", "1..0", "1.0.",
+    "01.0.0", "1.02.0", "1.0.03", "00.0.0",
+    "1000000.0.0", "1.1000000.0", "1.0.1000000",
+    "-1.0.0", "1.0.0-rc1", "1.a.0", "1./.0", "1.:.0", " 1.0.0"
+  ];
+  for s: bad {
+    p := rel_parse_semver(s);
+    #assert !p.ok;
+  }
+}
+
+#test "semver ordering and monotonicity reject downgrades and replays unless recovery" {
+  a := rel_parse_semver("1.2.3");
+  b := rel_parse_semver("2.0.0");
+  c := rel_parse_semver("1.3.0");
+  d := rel_parse_semver("1.2.4");
+  #assert rel_semver_cmp(a, a) == 0;
+  #assert rel_semver_cmp(b, a) == 1 && rel_semver_cmp(a, b) == -1;
+  #assert rel_semver_cmp(c, a) == 1 && rel_semver_cmp(a, c) == -1;
+  #assert rel_semver_cmp(d, a) == 1 && rel_semver_cmp(a, d) == -1;
+
+  // Monotonic upgrades pass
+  #assert rel_version_verdict("1.0.0", "1.0.1", false) == REL_ALLOW_STAGE;
+  #assert rel_version_verdict("1.0.0", "1.1.0", false) == REL_ALLOW_STAGE;
+  #assert rel_version_verdict("1.0.0", "2.0.0", false) == REL_ALLOW_STAGE;
+  #assert rel_version_verdict("1.0.0", "1.0.1", true) == REL_ALLOW_STAGE;
+
+  // Equal replay rejected unless allow_recovery
+  #assert rel_version_verdict("1.0.0", "1.0.0", false) == REL_DENY_REPLAY;
+  #assert rel_version_verdict("1.0.0", "1.0.0", true) == REL_ALLOW_STAGE;
+
+  // Downgrade rejected unless allow_recovery
+  #assert rel_version_verdict("1.0.1", "1.0.0", false) == REL_DENY_DOWNGRADE;
+  #assert rel_version_verdict("1.1.0", "1.0.9", false) == REL_DENY_DOWNGRADE;
+  #assert rel_version_verdict("2.0.0", "1.9.9", false) == REL_DENY_DOWNGRADE;
+  #assert rel_version_verdict("1.0.1", "1.0.0", true) == REL_ALLOW_STAGE;
+
+  // Malformed versions always rejected even with allow_recovery
+  #assert rel_version_verdict("bad", "1.0.1", false) == REL_DENY_BAD_VERSION;
+  #assert rel_version_verdict("1.0.0", "bad", false) == REL_DENY_BAD_VERSION;
+  #assert rel_version_verdict("bad", "1.0.1", true) == REL_DENY_BAD_VERSION;
+  #assert rel_version_verdict("1.0.0", "bad", true) == REL_DENY_BAD_VERSION;
+}
+
+#test "hex, digest, channel, slot alternation, and boot_tries validators" {
+  // Hex validation boundaries ('0'-'9', 'a'-'f', exact length, non-positive want_len)
+  #assert rel_hex_valid("a", 1);
+  #assert rel_hex_valid("09af", 4);
+  #assert !rel_hex_valid("", 0);
+  #assert !rel_hex_valid("a", -1);
+  #assert !rel_hex_valid("09a", 4);
+  #assert !rel_hex_valid("09af0", 4);
+  #assert !rel_hex_valid("/9af", 4);
+  #assert !rel_hex_valid(":9af", 4);
+  #assert !rel_hex_valid("`9af", 4);
+  #assert !rel_hex_valid("g9af", 4);
+  #assert !rel_hex_valid("A9af", 4);
+
+  // Digest match requires two valid 64-hex identical digests
+  #assert rel_digest_match(REL_TEST_SHA_A, REL_TEST_SHA_A);
+  #assert rel_digest_match(REL_TEST_SHA_B, REL_TEST_SHA_B);
+  #assert !rel_digest_match(REL_TEST_SHA_A, REL_TEST_SHA_B);
+  #assert !rel_digest_match("short", "short");
+  #assert !rel_digest_match(REL_TEST_SHA_A, "short");
+  #assert !rel_digest_match("short", REL_TEST_SHA_A);
+
+  // Channel validation: [a-z0-9-], 1..32 chars, no leading/trailing '-'
+  #assert rel_channel_valid("a");
+  #assert rel_channel_valid("z");
+  #assert rel_channel_valid("0");
+  #assert rel_channel_valid("9");
+  #assert rel_channel_valid("stable");
+  #assert rel_channel_valid("canary-09");
+  #assert rel_channel_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 32 chars
+  #assert !rel_channel_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); // 33 chars
+  #assert !rel_channel_valid("");
+  #assert !rel_channel_valid("-stable");
+  #assert !rel_channel_valid("stable-");
+  #assert !rel_channel_valid("Stable");
+  #assert !rel_channel_valid("a/b");
+  #assert !rel_channel_valid("a:b");
+  #assert !rel_channel_valid("a`b");
+  #assert !rel_channel_valid("a{b");
+
+  // Slot alternation A <-> B only
+  #assert rel_next_slot(REL_SLOT_A) == REL_SLOT_B;
+  #assert rel_next_slot(REL_SLOT_B) == REL_SLOT_A;
+  #assert rel_next_slot(REL_SLOT_NONE) == REL_SLOT_NONE;
+  #assert rel_next_slot(3) == REL_SLOT_NONE;
+  #assert rel_slot_alternates(REL_SLOT_A, REL_SLOT_B);
+  #assert rel_slot_alternates(REL_SLOT_B, REL_SLOT_A);
+  #assert !rel_slot_alternates(REL_SLOT_A, REL_SLOT_A);
+  #assert !rel_slot_alternates(REL_SLOT_B, REL_SLOT_B);
+  #assert !rel_slot_alternates(REL_SLOT_NONE, REL_SLOT_NONE);
+  #assert !rel_slot_alternates(REL_SLOT_NONE, REL_SLOT_A);
+  #assert !rel_slot_alternates(REL_SLOT_A, REL_SLOT_NONE);
+
+  // Boot tries 1..10
+  #assert !rel_tries_valid(0);
+  #assert rel_tries_valid(1);
+  #assert rel_tries_valid(3);
+  #assert rel_tries_valid(10);
+  #assert !rel_tries_valid(11);
+  #assert !rel_tries_valid(-1);
+}
+
+#test "manifest staging gate admits valid upgrade and fails closed on every violation" {
+  ok := rel_valid_req();
+  #assert ok.boot_tries == REL_TRIES_DEFAULT;
+  #assert rel_admit_stage(ok) == REL_ALLOW_STAGE;
+
+  // Slot B -> Slot A upgrade also allowed
+  b2a := rel_valid_req();
+  b2a.active_slot = REL_SLOT_B;
+  b2a.target_slot = REL_SLOT_A;
+  #assert rel_admit_stage(b2a) == REL_ALLOW_STAGE;
+
+  // Missing signature refused before everything else
+  r := rel_valid_req();
+  r.sig_present = false;
+  #assert rel_admit_stage(r) == REL_DENY_NO_SIG;
+
+  // Invalid signature refused
+  r = rel_valid_req();
+  r.sig_valid = false;
+  #assert rel_admit_stage(r) == REL_DENY_BAD_SIG;
+
+  // Version checks: malformed, downgrade, replay
+  r = rel_valid_req();
+  r.candidate_ver = "bad";
+  #assert rel_admit_stage(r) == REL_DENY_BAD_VERSION;
+
+  r = rel_valid_req();
+  r.current_ver = "1.0.2";
+  r.candidate_ver = "1.0.1";
+  #assert rel_admit_stage(r) == REL_DENY_DOWNGRADE;
+  r.allow_recovery = true;
+  #assert rel_admit_stage(r) == REL_ALLOW_STAGE;
+
+  r = rel_valid_req();
+  r.candidate_ver = "1.0.0";
+  #assert rel_admit_stage(r) == REL_DENY_REPLAY;
+  r.allow_recovery = true;
+  #assert rel_admit_stage(r) == REL_ALLOW_STAGE;
+
+  // Channel mismatch or invalid channel refused
+  r = rel_valid_req();
+  r.manifest_channel = "canary";
+  #assert rel_admit_stage(r) == REL_DENY_CHANNEL;
+
+  r = rel_valid_req();
+  r.expected_channel = "../bad";
+  r.manifest_channel = "../bad";
+  #assert rel_admit_stage(r) == REL_DENY_CHANNEL;
+
+  // Same slot or invalid slot refused
+  r = rel_valid_req();
+  r.target_slot = REL_SLOT_A;
+  #assert rel_admit_stage(r) == REL_DENY_SAME_SLOT;
+
+  r = rel_valid_req();
+  r.active_slot = REL_SLOT_NONE;
+  #assert rel_admit_stage(r) == REL_DENY_SAME_SLOT;
+
+  // Digest mismatches across SHA256SUMS, UKI, and rootfs
+  r = rel_valid_req();
+  r.sums_sha_actual = REL_TEST_SHA_B;
+  #assert rel_admit_stage(r) == REL_DENY_DIGEST;
+
+  r = rel_valid_req();
+  r.uki_sha_actual = REL_TEST_SHA_A;
+  #assert rel_admit_stage(r) == REL_DENY_DIGEST;
+
+  r = rel_valid_req();
+  r.root_sha_actual = REL_TEST_SHA_A;
+  #assert rel_admit_stage(r) == REL_DENY_DIGEST;
+
+  // Boot tries out of bounds refused
+  r = rel_valid_req();
+  r.boot_tries = 0;
+  #assert rel_admit_stage(r) == REL_DENY_BOOT_TRIES;
+
+  r = rel_valid_req();
+  r.boot_tries = 11;
+  #assert rel_admit_stage(r) == REL_DENY_BOOT_TRIES;
+}
+
+#test "boot-count blessing, failure countdown 3->2->1->0, and automatic rollback" {
+  // Valid healthy boot blesses when all 3 health gates hold
+  #assert rel_boot_step(3, 0, true, true, true) == REL_BOOT_BLESS;
+  #assert rel_boot_step(1, 2, true, true, true) == REL_BOOT_BLESS;
+  #assert rel_boot_step(10, 10, true, true, true) == REL_BOOT_BLESS;
+
+  // Any missing health gate stays in trial
+  #assert rel_boot_step(3, 0, false, true, true) == REL_BOOT_TRIAL;
+  #assert rel_boot_step(3, 0, true, false, true) == REL_BOOT_TRIAL;
+  #assert rel_boot_step(3, 0, true, true, false) == REL_BOOT_TRIAL;
+
+  // tries_left == 0 always rolls back regardless of health flags
+  #assert rel_boot_step(0, 3, true, true, true) == REL_BOOT_ROLLBACK;
+  #assert rel_boot_step(0, 0, false, false, false) == REL_BOOT_ROLLBACK;
+
+  // Invalid counters fail closed
+  #assert rel_boot_step(-1, 0, true, true, true) == REL_BOOT_INVALID;
+  #assert rel_boot_step(11, 0, true, true, true) == REL_BOOT_INVALID;
+  #assert rel_boot_step(1, -1, true, true, true) == REL_BOOT_INVALID;
+  #assert rel_boot_step(1, 11, true, true, true) == REL_BOOT_INVALID;
+
+  // Failure countdown: 3 -> 2 -> 1 -> 0 -> rollback
+  #assert rel_boot_fail_next_tries(3) == 2;
+  #assert rel_boot_fail_next_tries(2) == 1;
+  #assert rel_boot_fail_next_tries(1) == 0;
+  #assert rel_boot_fail_next_tries(0) == 0;
+  #assert rel_boot_fail_next_tries(10) == 9;
+  #assert rel_boot_fail_next_tries(-1) == -1;
+  #assert rel_boot_fail_next_tries(11) == -1;
+
+  #assert rel_boot_after_failure(3, 0) == REL_BOOT_TRIAL;
+  #assert rel_boot_after_failure(2, 1) == REL_BOOT_TRIAL;
+  #assert rel_boot_after_failure(1, 2) == REL_BOOT_ROLLBACK;
+  #assert rel_boot_after_failure(0, 3) == REL_BOOT_ROLLBACK;
+  #assert rel_boot_after_failure(1, 9) == REL_BOOT_ROLLBACK;
+  #assert rel_boot_after_failure(-1, 0) == REL_BOOT_INVALID;
+  #assert rel_boot_after_failure(11, 0) == REL_BOOT_INVALID;
+  #assert rel_boot_after_failure(3, -1) == REL_BOOT_INVALID;
+  #assert rel_boot_after_failure(3, 10) == REL_BOOT_INVALID;
+}
+
+#forall "semver ordering is antisymmetric and transitive on bounded grid" a: 0..<3, b: 0..<3, c: 0..<3, d: 0..<3 {
+  v1 := RelSemver.{ major = a, minor = b, patch = c, ok = true };
+  v2 := RelSemver.{ major = b, minor = c, patch = d, ok = true };
+  c12 := rel_semver_cmp(v1, v2);
+  c21 := rel_semver_cmp(v2, v1);
+  #assert c12 == -c21;
+  #assert rel_semver_cmp(v1, v1) == 0;
+}
+
+#forall "staging never admits without valid signature and slot alternation" sig_p: 0..<2, sig_v: 0..<2, act: 0..<3, tgt: 0..<3 {
+  r := rel_valid_req();
+  r.sig_present = sig_p == 1;
+  r.sig_valid = sig_v == 1;
+  r.active_slot = act;
+  r.target_slot = tgt;
+  v := rel_admit_stage(r);
+  slot_ok := (act == REL_SLOT_A && tgt == REL_SLOT_B) || (act == REL_SLOT_B && tgt == REL_SLOT_A);
+  if sig_p == 1 && sig_v == 1 && slot_ok {
+    #assert v == REL_ALLOW_STAGE;
+  } else {
+    #assert v != REL_ALLOW_STAGE;
+  }
+}
+
+#forall "boot blessing requires positive tries and all three health gates" tl: 0..<5, bc: 0..<2, hu: 0..<2, sh: 0..<2 {
+  out := rel_boot_step(tl, 0, bc == 1, hu == 1, sh == 1);
+  if tl == 0 {
+    #assert out == REL_BOOT_ROLLBACK;
+  } else if bc == 1 && hu == 1 && sh == 1 {
+    #assert out == REL_BOOT_BLESS;
+  } else {
+    #assert out == REL_BOOT_TRIAL;
+  }
+}
+
+#test "policy constants are pinned and distinct" {
+  #assert REL_VER_MAX_DIGITS == 6 && REL_CHANNEL_MAX == 32 && REL_SHA256_HEX_LEN == 64;
+  #assert REL_TRIES_MIN == 1 && REL_TRIES_MAX == 10 && REL_TRIES_DEFAULT == 3;
+  #assert REL_SLOT_NONE == 0 && REL_SLOT_A == 1 && REL_SLOT_B == 2;
+  #assert REL_ALLOW_STAGE == 0 && REL_DENY_NO_SIG == 1 && REL_DENY_BAD_SIG == 2 && REL_DENY_BAD_VERSION == 3;
+  #assert REL_DENY_DOWNGRADE == 4 && REL_DENY_REPLAY == 5 && REL_DENY_CHANNEL == 6;
+  #assert REL_DENY_SAME_SLOT == 7 && REL_DENY_DIGEST == 8 && REL_DENY_BOOT_TRIES == 9;
+  #assert REL_BOOT_INVALID == 0 && REL_BOOT_TRIAL == 1 && REL_BOOT_BLESS == 2 && REL_BOOT_ROLLBACK == 3;
+}

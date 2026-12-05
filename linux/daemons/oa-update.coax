@@ -27,7 +27,11 @@
 #load "@coax/sys/fs.coax";
 #load "@coax/sys/args.coax";
 #load "@coax/sys/proc.coax";
+#load "@coax/crypto/sha256.coax";
+#load "@coax/crypto/ed25519.coax";
+#load "@coax/json/json.coax";
 #load "@os/policy/update-policy.coax";
+#load "@os/policy/release-policy.coax";
 
 UP_PROGS :: 16;
 UP_PINNED_MAX :: 32;
@@ -152,6 +156,44 @@ up_run :: (argv: [] string, dir: string, timeout_ms: int, out: [] u8, out_n: [] 
   }
   done := proc_release(h);
   if late || cut { return -1; }
+  return status;
+}
+
+// Run argv with timeout_ms; returns exit status (0 on success) or -1 on start/timeout.
+// Tolerates long stdout lines without failing a zero-exit command.
+up_run_status :: (argv: [] string, dir: string, timeout_ms: int) -> int {
+  h := proc_new();
+  if h < 0 { return -1; }
+  ok := argv.count > 0;
+  for a: argv { ok = ok && proc_arg(h, a); }
+  if dir.count > 0 { ok = ok && proc_cwd(h, dir); }
+  if !ok || proc_start(h) != 0 { done := proc_release(h); return -1; }
+  c := proc_close_stdin(h);
+  deadline := proc_deadline(timeout_ms, proc_now_ms());
+  line: [65536] u8;
+  late := false;
+  while true {
+    n := proc_line(h, proc_left(deadline, proc_now_ms()), line[..]);
+    if n == PROC_EOF || n == PROC_ERROR { break; }
+    if n == PROC_TIMEOUT { late = true; break; }
+  }
+  if late { k := proc_kill(h, PROC_SIGKILL); }
+  status := proc_wait(h, ifx late then 2000 else proc_left(deadline, proc_now_ms()));
+  if status == PROC_RUNNING {
+    late = true;
+    k := proc_kill(h, PROC_SIGKILL);
+    status = proc_wait(h, 2000);
+  }
+  if status != 0 || late {
+    e: [4096] u8;
+    t := proc_stderr(h, e[..]);
+    if t.count > 0 {
+      tool_err(t);
+      if t[t.count - 1] != '\n' { tool_errln(""); }
+    }
+  }
+  done := proc_release(h);
+  if late { return -1; }
   return status;
 }
 
@@ -386,11 +428,18 @@ up_prune_builds :: (vers: string, keep: int, commit: string, before: string, pin
 tool_main :: () -> int #export_c #effects(all) {
   a: [1] Args;
   if !args_load(a[..]) {
-    tool_errln("usage: oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR] [--manifest FILE] [--coax PATH] [--df PATH] [--floor-gb N] [--keep N]");
+    up_print_usage(true);
     return 2;
   }
+  cmd := args_at(a[..], 0);
+  if cmd == "os-verify" {
+    return up_os_release_cmd(a[..], false);
+  }
+  if cmd == "os-apply" {
+    return up_os_release_cmd(a[..], true);
+  }
   if args_has(a[..], "--help") || args_has(a[..], "-h") {
-    print("usage: oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR] [--manifest FILE] [--coax PATH] [--df PATH] [--floor-gb N] [--keep N]\n");
+    up_print_usage(false);
     return 0;
   }
   hb: [1024] u8;
@@ -420,6 +469,525 @@ tool_main :: () -> int #export_c #effects(all) {
   code := up_once(a[..], state, floor_gb);
   u := fs_unlock();
   return code;
+}
+
+up_print_usage :: (to_err: bool) {
+  u1 := "usage: oa-update --state DIR [--commit ID] [--checkout DIR] [--candidate DIR] [--manifest FILE] [--coax PATH] [--df PATH] [--floor-gb N] [--keep N]\n";
+  u2 := "       oa-update os-verify (--url URL | --channel-dir DIR) --pubkey-file PATH [--current-version VER] [--channel NAME] [--active-slot A|B] [--target-slot A|B] [--gpg-keyring PATH] [--skip-gpg] [--allow-recovery] [--json]\n";
+  u3 := "       oa-update os-apply  [--url URL] [--pubkey-file PATH] [--current-version VER] [--channel NAME] [--active-slot A|B] [--target-slot A|B] [--definitions DIR] [--sysupdate-bin PATH] [--gpg-keyring PATH] [--allow-recovery] [--json]\n";
+  if to_err {
+    tool_err(u1);
+    tool_err(u2);
+    tool_err(u3);
+  } else {
+    print("%", u1);
+    print("%", u2);
+    print("%", u3);
+  }
+}
+
+// ---- Signed A/B OS Release Verification & systemd-sysupdate Gate ----
+
+UP_OS_MANIFEST_MAX :: 65536;
+UP_OS_SUMS_MAX :: 65536;
+
+up_hex_nibble :: (c: u8) -> int {
+  if c >= '0' && c <= '9' { return cast(int) (c - '0'); }
+  if c >= 'a' && c <= 'f' { return cast(int) (c - 'a') + 10; }
+  return -1;
+}
+
+// Strictly decode lowercase hex of exact length out.count * 2 into out[].
+up_hex_decode :: (hex: string, out: [] u8) -> bool {
+  if hex.count != out.count * 2 { return false; }
+  for i: 0..<out.count {
+    hi := up_hex_nibble(hex[i * 2]);
+    lo := up_hex_nibble(hex[i * 2 + 1]);
+    if hi < 0 || lo < 0 { return false; }
+    out[i] = cast(u8) ((hi << 4) | lo);
+  }
+  return true;
+}
+
+up_hex_encode :: (bytes: [] u8, out: [] u8) -> string {
+  digits := "0123456789abcdef";
+  if out.count < bytes.count * 2 { return ""; }
+  for i: 0..<bytes.count {
+    b := bytes[i];
+    out[i * 2] = digits[cast(int) (b >> 4)];
+    out[i * 2 + 1] = digits[cast(int) (b & 15)];
+  }
+  return cast(string) out[0..<bytes.count * 2];
+}
+
+// Compute lowercase 64-char SHA-256 hex digest of text in pure Coax.
+up_sha256_hex :: (text: string, out: [] u8) -> string {
+  if out.count < 64 { return ""; }
+  st: [SHA_STATE_BYTES] u8;
+  if sha256_init(st[..]) != SHA_OK { return ""; }
+  blk: [64] u8;
+  at := 0;
+  while at < text.count {
+    rem := text.count - at;
+    take := ifx rem < 64 then rem else 64;
+    for i: 0..<take { blk[i] = text[at + i]; }
+    if sha256_update_checked(st[..], blk[0..<take], false) != SHA_OK { return ""; }
+    at += take;
+  }
+  digest: [32] u8;
+  if sha256_final_checked(st[..], digest[..], false) != SHA_OK { return ""; }
+  return up_hex_encode(digest[..], out);
+}
+
+// Verify pure RFC 8032 Ed25519 detached signature (hex) over message bytes using pubkey (hex).
+up_ed25519_verify_hex :: (sig_hex: string, message: string, pubkey_hex: string) -> bool {
+  if message.count == 0 || message.count > UP_OS_MANIFEST_MAX { return false; }
+  sig: [64] u8;
+  pub: [32] u8;
+  if !up_hex_decode(up_trim(sig_hex), sig[..]) { return false; }
+  if !up_hex_decode(up_trim(pubkey_hex), pub[..]) { return false; }
+  msg_buf: [UP_OS_MANIFEST_MAX] u8;
+  for i: 0..<message.count { msg_buf[i] = message[i]; }
+  return ed25519_verify(sig[..], msg_buf[0..<message.count], pub[..]);
+}
+
+// Look up exact filename in GNU/systemd SHA256SUMS text; returns 64-char hex or "".
+// Rejects duplicate entries for the same filename.
+up_sha256sums_lookup :: (sums: string, filename: string) -> string {
+  if filename.count == 0 { return ""; }
+  found := "";
+  hits := 0;
+  s := 0;
+  while s < sums.count {
+    e := s;
+    while e < sums.count && sums[e] != '\n' { e += 1; }
+    line := sums[s..<e];
+    if line.count > 0 && line[line.count - 1] == '\r' { line = line[0..<line.count - 1]; }
+    s = e + 1;
+    if line.count < 67 { continue; }
+    if line[64] != ' ' || (line[65] != ' ' && line[65] != '*') { continue; }
+    name := line[66..<line.count];
+    if name == filename {
+      found = line[0..<64];
+      hits += 1;
+    }
+  }
+  if hits != 1 { return ""; }
+  return found;
+}
+
+// Parse KEY=VALUE or KEY="VALUE" from /etc/os-release or INI transfer file.
+up_kv_lookup :: (text: string, key: string) -> string {
+  s := 0;
+  while s < text.count {
+    e := s;
+    while e < text.count && text[e] != '\n' { e += 1; }
+    line := up_trim(text[s..<e]);
+    s = e + 1;
+    if line.count <= key.count + 1 { continue; }
+    if line[0..<key.count] == key && line[key.count] == '=' {
+      val := up_trim(line[key.count + 1..<line.count]);
+      if val.count >= 2 && val[0] == '"' && val[val.count - 1] == '"' {
+        val = val[1..<val.count - 1];
+      }
+      return val;
+    }
+  }
+  return "";
+}
+
+up_parse_slot :: (s: string) -> int {
+  t := up_trim(s);
+  if t == "A" || t == "a" { return REL_SLOT_A; }
+  if t == "B" || t == "b" { return REL_SLOT_B; }
+  return REL_SLOT_NONE;
+}
+
+up_slot_name :: (slot: int) -> string {
+  if slot == REL_SLOT_A { return "A"; }
+  if slot == REL_SLOT_B { return "B"; }
+  return "none";
+}
+
+up_verdict_name :: (v: int) -> string {
+  if v == REL_ALLOW_STAGE { return "allow_stage"; }
+  if v == REL_DENY_NO_SIG { return "deny_no_sig"; }
+  if v == REL_DENY_BAD_SIG { return "deny_bad_sig"; }
+  if v == REL_DENY_BAD_VERSION { return "deny_bad_version"; }
+  if v == REL_DENY_DOWNGRADE { return "deny_downgrade"; }
+  if v == REL_DENY_REPLAY { return "deny_replay"; }
+  if v == REL_DENY_CHANNEL { return "deny_channel"; }
+  if v == REL_DENY_SAME_SLOT { return "deny_same_slot"; }
+  if v == REL_DENY_DIGEST { return "deny_digest"; }
+  if v == REL_DENY_BOOT_TRIES { return "deny_boot_tries"; }
+  return "deny_unknown";
+}
+
+// Auto-detect active A/B slot by comparing /nix/store backing partition against GPT root partitions.
+up_detect_active_slot :: () -> int {
+  o1: [4096] u8;
+  n1: [1] int;
+  fm := [5] string.["findmnt", "-fn", "-o", "SOURCE", "/nix/store"];
+  if up_run(fm[..], "", 5000, o1[..], n1[..]) != 0 { return REL_SLOT_NONE; }
+  part := up_trim(cast(string) o1[0..<n1[0]]);
+  if part.count == 0 { return REL_SLOT_NONE; }
+
+  o2: [4096] u8;
+  n2: [1] int;
+  pk := [4] string.["lsblk", "-no", "PKNAME", part];
+  if up_run(pk[..], "", 5000, o2[..], n2[..]) != 0 { return REL_SLOT_NONE; }
+  pk_raw := up_trim(cast(string) o2[0..<n2[0]]);
+  pk_end := 0;
+  while pk_end < pk_raw.count && pk_raw[pk_end] != '\n' { pk_end += 1; }
+  pkname := up_trim(pk_raw[0..<pk_end]);
+  if pkname.count == 0 { return REL_SLOT_NONE; }
+
+  dbuf: [512] u8;
+  disk := up_cat(dbuf[..], "/dev/", pkname);
+  o3: [16384] u8;
+  n3: [1] int;
+  ls := [4] string.["lsblk", "-rnpo", "NAME,PARTTYPE", disk];
+  if up_run(ls[..], "", 5000, o3[..], n3[..]) != 0 { return REL_SLOT_NONE; }
+
+  text := cast(string) o3[0..<n3[0]];
+  root_idx := 0;
+  s := 0;
+  while s < text.count {
+    e := s;
+    while e < text.count && text[e] != '\n' { e += 1; }
+    line := up_trim(text[s..<e]);
+    s = e + 1;
+    sp := -1;
+    for i: 0..<line.count {
+      if line[i] == ' ' || line[i] == '\t' { sp = i; break; }
+    }
+    if sp <= 0 { continue; }
+    dev := up_trim(line[0..<sp]);
+    ptype := up_trim(line[sp + 1..<line.count]);
+    // x86_64 Discoverable Partitions Specification root type UUID
+    if ptype == "4f68bce3-e8cd-4db1-96e7-fbcaf984b709" || ptype == "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709" {
+      root_idx += 1;
+      if dev == part {
+        if root_idx == 1 { return REL_SLOT_A; }
+        if root_idx == 2 { return REL_SLOT_B; }
+        return REL_SLOT_NONE;
+      }
+    }
+  }
+  return REL_SLOT_NONE;
+}
+
+// Normalize base URL to end with a single '/'.
+up_url_join :: (base: string, name: string, out: [] u8) -> string {
+  b := base;
+  while b.count > 0 && b[b.count - 1] == '/' { b = b[0..<b.count - 1]; }
+  return up_cat3(out, b, "/", name);
+}
+
+// Fetch a remote file into dest using curl; returns true iff HTTP 2xx succeeded.
+up_curl_fetch :: (url: string, dest: string) -> bool {
+  a := [7] string.["curl", "-fsL", "--max-time", "30", "-o", dest, url];
+  return up_run_ok(a[..], "", 35000);
+}
+
+// Verify detached GPG signature SHA256SUMS.gpg over SHA256SUMS against keyring.
+up_verify_gpg_detached :: (keyring: string, sig_path: string, data_path: string) -> bool {
+  if !fs_exists(keyring) || !fs_exists(sig_path) || !fs_exists(data_path) { return false; }
+  tb: [4096] u8;
+  ghome := fs_temp("oa-update-gpg-", tb[..]);
+  if ghome.count == 0 { return false; }
+  a := [10] string.[
+    "gpg", "--batch", "--no-default-keyring",
+    "--keyring", keyring,
+    "--homedir", ghome,
+    "--verify", sig_path, data_path
+  ];
+  ok := up_run_ok(a[..], "", 20000);
+  rm := fs_remove(ghome);
+  return ok;
+}
+
+up_emit_os_result :: (
+  as_json: bool,
+  ok: bool,
+  verdict: int,
+  current_ver: string,
+  candidate_ver: string,
+  channel: string,
+  active_slot: int,
+  target_slot: int,
+  applied: bool,
+  detail: string
+) {
+  if as_json {
+    jbuf: [4096] u8;
+    jo: [1] Jo;
+    jo_start(jo[..], jbuf[..]);
+    jo_obj(jo[..]);
+    jo_key(jo[..], "ok"); jo_bool(jo[..], ok);
+    jo_key(jo[..], "verdict"); jo_str(jo[..], up_verdict_name(verdict));
+    jo_key(jo[..], "verdict_code"); jo_int(jo[..], verdict);
+    jo_key(jo[..], "current_version"); jo_str(jo[..], current_ver);
+    jo_key(jo[..], "candidate_version"); jo_str(jo[..], candidate_ver);
+    jo_key(jo[..], "channel"); jo_str(jo[..], channel);
+    jo_key(jo[..], "active_slot"); jo_str(jo[..], up_slot_name(active_slot));
+    jo_key(jo[..], "target_slot"); jo_str(jo[..], up_slot_name(target_slot));
+    jo_key(jo[..], "applied"); jo_bool(jo[..], applied);
+    jo_key(jo[..], "detail"); jo_str(jo[..], detail);
+    jo_end(jo[..]);
+    print("%\n", jo_text(jo[..]));
+  } else {
+    if ok {
+      print("oa-update: % current=% candidate=% channel=% slot=%->% applied=% (%)\n",
+        up_verdict_name(verdict), current_ver, candidate_ver, channel,
+        up_slot_name(active_slot), up_slot_name(target_slot),
+        ifx applied then "true" else "false", detail);
+    } else {
+      tool_err("oa-update: REFUSED (");
+      tool_err(up_verdict_name(verdict));
+      tool_err("): ");
+      tool_errln(detail);
+    }
+  }
+}
+
+// Verify signed A/B OS release metadata via Ed25519 + SHA-256 + GPG + #authority release-policy.coax,
+// and optionally execute `systemd-sysupdate --verify=yes update <version>`.
+up_os_release_cmd :: (a: [] Args, apply: bool) -> int {
+  if args_has(a, "--help") || args_has(a, "-h") {
+    up_print_usage(false);
+    return 0;
+  }
+
+  as_json := args_has(a, "--json");
+  allow_recovery := args_has(a, "--allow-recovery");
+  skip_gpg := args_has(a, "--skip-gpg");
+
+  url := args_value(a, "--url", "");
+  chan_dir := args_value(a, "--channel-dir", "");
+  pubkey_file := args_value(a, "--pubkey-file", "/etc/openagents-os/release-ed25519.pub.hex");
+  gpg_keyring := args_value(a, "--gpg-keyring", "/etc/systemd/import-pubring.gpg");
+  expected_channel := args_value(a, "--channel", "stable");
+  cur_ver := args_value(a, "--current-version", "");
+  active_slot_str := args_value(a, "--active-slot", "");
+  target_slot_str := args_value(a, "--target-slot", "");
+  defs_dir := args_value(a, "--definitions", "");
+  sysupdate_bin := args_value(a, "--sysupdate-bin", "");
+
+  // If no --url or --channel-dir given on os-apply, read default Path= from sysupdate.d/10-uki.transfer.
+  tbuf: [16384] u8;
+  ubuf: [4096] u8;
+  if url.count == 0 && chan_dir.count == 0 {
+    def_uki_path := ifx defs_dir.count > 0 then up_cat(ubuf[..], defs_dir, "/10-uki.transfer") else "/etc/sysupdate.d/10-uki.transfer";
+    tn := fs_read(def_uki_path, tbuf[..]);
+    if tn > 0 {
+      url = up_kv_lookup(cast(string) tbuf[0..<tn], "Path");
+    }
+  }
+
+  // Auto-detect current_version from /etc/os-release IMAGE_VERSION= if not specified.
+  osrel_buf: [8192] u8;
+  if cur_ver.count == 0 {
+    on := fs_read("/etc/os-release", osrel_buf[..]);
+    if on > 0 {
+      cur_ver = up_kv_lookup(cast(string) osrel_buf[0..<on], "IMAGE_VERSION");
+    }
+  }
+
+  // Determine active & target A/B slots.
+  active_slot := ifx active_slot_str.count > 0 then up_parse_slot(active_slot_str) else up_detect_active_slot();
+  target_slot := ifx target_slot_str.count > 0 then up_parse_slot(target_slot_str) else rel_next_slot(active_slot);
+
+  if url.count == 0 && chan_dir.count == 0 {
+    up_emit_os_result(as_json, false, REL_DENY_NO_SIG, cur_ver, "", expected_channel, active_slot, target_slot, false, "missing --url or --channel-dir");
+    return 1;
+  }
+
+  // Load trusted Ed25519 release public key (64 lowercase hex chars = 32 bytes).
+  pub_buf: [512] u8;
+  pub_n := fs_read(pubkey_file, pub_buf[..]);
+  if pub_n <= 0 {
+    up_emit_os_result(as_json, false, REL_DENY_NO_SIG, cur_ver, "", expected_channel, active_slot, target_slot, false, "cannot read trusted Ed25519 pubkey file");
+    return 1;
+  }
+  pubkey_hex := up_trim(cast(string) pub_buf[0..<pub_n]);
+
+  // Stage channel metadata (from --channel-dir directly or fetched via curl from --url).
+  tmp_dir_buf: [4096] u8;
+  work_dir := chan_dir;
+  created_tmp := false;
+  if chan_dir.count == 0 {
+    work_dir = fs_temp("oa-update-os-", tmp_dir_buf[..]);
+    if work_dir.count == 0 {
+      up_emit_os_result(as_json, false, REL_DENY_NO_SIG, cur_ver, "", expected_channel, active_slot, target_slot, false, "failed to create temp staging dir");
+      return 1;
+    }
+    created_tmp = true;
+  }
+
+  pb: [8] [4096] u8;
+  manifest_path := up_cat(pb[0][..], work_dir, "/manifest.json");
+  sig_path := up_cat(pb[1][..], work_dir, "/manifest.json.sig");
+  sums_path := up_cat(pb[2][..], work_dir, "/SHA256SUMS");
+  sums_gpg_path := up_cat(pb[3][..], work_dir, "/SHA256SUMS.gpg");
+
+  if created_tmp {
+    _ = up_curl_fetch(up_url_join(url, "manifest.json", pb[4][..]), manifest_path);
+    _ = up_curl_fetch(up_url_join(url, "manifest.json.sig", pb[5][..]), sig_path);
+    _ = up_curl_fetch(up_url_join(url, "SHA256SUMS", pb[6][..]), sums_path);
+    _ = up_curl_fetch(up_url_join(url, "SHA256SUMS.gpg", pb[7][..]), sums_gpg_path);
+  }
+
+  man_buf: [UP_OS_MANIFEST_MAX] u8;
+  sig_buf: [512] u8;
+  sums_buf: [UP_OS_SUMS_MAX] u8;
+
+  man_n := fs_read(manifest_path, man_buf[..]);
+  sig_n := fs_read(sig_path, sig_buf[..]);
+  sums_n := fs_read(sums_path, sums_buf[..]);
+  has_sums_gpg := fs_exists(sums_gpg_path);
+
+  require_gpg := !skip_gpg;
+  sig_present := sig_n > 0 && (!require_gpg || has_sums_gpg);
+  sig_valid := false;
+
+  manifest_text := ifx man_n > 0 then cast(string) man_buf[0..<man_n] else "";
+  sig_text := ifx sig_n > 0 then up_trim(cast(string) sig_buf[0..<sig_n]) else "";
+  sums_text := ifx sums_n > 0 then cast(string) sums_buf[0..<sums_n] else "";
+
+  // Cryptographic verification: pure Coax RFC 8032 Ed25519 over manifest.json AND GPG over SHA256SUMS.
+  if sig_present && man_n > 0 && sums_n > 0 {
+    ed_ok := up_ed25519_verify_hex(sig_text, manifest_text, pubkey_hex);
+    gpg_ok := ifx require_gpg then up_verify_gpg_detached(gpg_keyring, sums_gpg_path, sums_path) else true;
+    sig_valid = ed_ok && gpg_ok;
+  }
+
+  // Parse manifest.json via RFC 8259 parser.
+  nodes: [256] JvNode;
+  doc: [1] Jv;
+  schema_s: [128] u8;
+  cand_s: [64] u8;
+  mchan_s: [64] u8;
+  uki_file_s: [256] u8;
+  uki_sha_s: [128] u8;
+  root_file_s: [256] u8;
+  root_sha_s: [128] u8;
+  sums_sha_s: [128] u8;
+
+  schema_str := "";
+  cand_ver := "";
+  manifest_channel := "";
+  uki_file := "";
+  uki_sha_exp := "";
+  root_file := "";
+  root_sha_exp := "";
+  sums_sha_exp := "";
+  boot_tries := -1;
+
+  if man_n > 0 && jv_parse(doc[..], manifest_text, nodes[..]) && jv_kind(doc[0], 0) == JV_OBJECT {
+    v := doc[0];
+    sn := jv_str(v, jv_get(v, 0, "schema"), schema_s[..]);
+    if sn > 0 { schema_str = cast(string) schema_s[0..<sn]; }
+    vn := jv_str(v, jv_get(v, 0, "version"), cand_s[..]);
+    if vn > 0 { cand_ver = cast(string) cand_s[0..<vn]; }
+    cn := jv_str(v, jv_get(v, 0, "channel"), mchan_s[..]);
+    if cn > 0 { manifest_channel = cast(string) mchan_s[0..<cn]; }
+    un := jv_str(v, jv_get(v, 0, "uki_file"), uki_file_s[..]);
+    if un > 0 { uki_file = cast(string) uki_file_s[0..<un]; }
+    usn := jv_str(v, jv_get(v, 0, "uki_sha256"), uki_sha_s[..]);
+    if usn > 0 { uki_sha_exp = cast(string) uki_sha_s[0..<usn]; }
+    rn := jv_str(v, jv_get(v, 0, "root_file"), root_file_s[..]);
+    if rn > 0 { root_file = cast(string) root_file_s[0..<rn]; }
+    rsn := jv_str(v, jv_get(v, 0, "root_sha256"), root_sha_s[..]);
+    if rsn > 0 { root_sha_exp = cast(string) root_sha_s[0..<rsn]; }
+    ssn := jv_str(v, jv_get(v, 0, "sha256sums_sha256"), sums_sha_s[..]);
+    if ssn > 0 { sums_sha_exp = cast(string) sums_sha_s[0..<ssn]; }
+    boot_tries = jv_int(v, jv_get(v, 0, "boot_tries"), -1);
+  }
+
+  // Enforce schema pin.
+  if schema_str != "openagents.os.release.v1" && sig_valid {
+    // Reject wrong/missing schema as malformed version/manifest.
+    cand_ver = "";
+  }
+
+  // Compute actual SHA-256 of SHA256SUMS in pure Coax and cross-check UKI & rootfs hashes listed in SHA256SUMS.
+  sums_actual_buf: [64] u8;
+  sums_sha_actual := ifx sums_n > 0 then up_sha256_hex(sums_text, sums_actual_buf[..]) else "";
+  uki_sha_actual := up_sha256sums_lookup(sums_text, uki_file);
+  root_sha_actual := up_sha256sums_lookup(sums_text, root_file);
+
+  // Evaluate #authority release-policy.coax admission gate.
+  req := RelStageReq.{
+    current_ver = cur_ver,
+    candidate_ver = cand_ver,
+    allow_recovery = allow_recovery,
+    expected_channel = expected_channel,
+    manifest_channel = manifest_channel,
+    active_slot = active_slot,
+    target_slot = target_slot,
+    sig_present = sig_present,
+    sig_valid = sig_valid,
+    sums_sha_expected = sums_sha_exp,
+    sums_sha_actual = sums_sha_actual,
+    uki_sha_expected = uki_sha_exp,
+    uki_sha_actual = uki_sha_actual,
+    root_sha_expected = root_sha_exp,
+    root_sha_actual = root_sha_actual,
+    boot_tries = boot_tries,
+  };
+  verdict := rel_admit_stage(req);
+
+  if created_tmp {
+    _ = fs_remove(work_dir);
+  }
+
+  if verdict != REL_ALLOW_STAGE {
+    up_emit_os_result(as_json, false, verdict, cur_ver, cand_ver, expected_channel, active_slot, target_slot, false,
+      "release-policy.coax refused staging");
+    return 1;
+  }
+
+  if !apply {
+    up_emit_os_result(as_json, true, verdict, cur_ver, cand_ver, expected_channel, active_slot, target_slot, false,
+      "Ed25519 + SHA-256 + release-policy verified");
+    return 0;
+  }
+
+  // Resolve systemd-sysupdate binary path.
+  if sysupdate_bin.count == 0 {
+    if fs_exists("/run/current-system/systemd/lib/systemd/systemd-sysupdate") {
+      sysupdate_bin = "/run/current-system/systemd/lib/systemd/systemd-sysupdate";
+    } else if fs_exists("/usr/lib/systemd/systemd-sysupdate") {
+      sysupdate_bin = "/usr/lib/systemd/systemd-sysupdate";
+    } else {
+      sysupdate_bin = "systemd-sysupdate";
+    }
+  }
+
+  // Authorized by #authority release-policy.coax: execute systemd-sysupdate --verify=yes update <version>.
+  su_argv: [8] string;
+  su_n := 0;
+  su_argv[su_n] = sysupdate_bin; su_n += 1;
+  su_argv[su_n] = "--verify=yes"; su_n += 1;
+  su_argv[su_n] = "--no-pager"; su_n += 1;
+  def_flag_buf: [4096] u8;
+  if defs_dir.count > 0 {
+    su_argv[su_n] = up_cat(def_flag_buf[..], "--definitions=", defs_dir); su_n += 1;
+  }
+  su_argv[su_n] = "update"; su_n += 1;
+  su_argv[su_n] = cand_ver; su_n += 1;
+
+  su_rc := up_run_status(su_argv[0..<su_n], "", 600000);
+  if su_rc != 0 {
+    up_emit_os_result(as_json, false, REL_DENY_DIGEST, cur_ver, cand_ver, expected_channel, active_slot, target_slot, false,
+      "systemd-sysupdate failed");
+    return 1;
+  }
+
+  up_emit_os_result(as_json, true, verdict, cur_ver, cand_ver, expected_channel, active_slot, target_slot, true,
+    "signed A/B release staged via systemd-sysupdate");
+  return 0;
 }
 
 up_once :: (a: [] Args, state: string, floor_gb: int) -> int {
@@ -633,4 +1201,26 @@ up_once :: (a: [] Args, state: string, floor_gb: int) -> int {
   #assert p[0].nt == 2 && !p[0].trial_external && p[0].trial_args[0] == "--self-test";
   #assert p[0].na == 3 && p[0].after_external && p[0].after_args[0] == "/bin/check";
   #assert p[1].name == "b" && !p[1].is_copy && p[1].src == "src/b.coax" && p[1].nn == 1 && p[1].ncc == 1;
+}
+
+#test "pure Coax SHA-256, SHA256SUMS lookup, os-release parser, and RFC 8032 Ed25519 verification" #steps 500000000 {
+  hbuf: [64] u8;
+  #assert up_sha256_hex("", hbuf[..]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  #assert up_sha256_hex("abc", hbuf[..]) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+  sums := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  openagents-os_1.0.1.efi\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *openagents-os_1.0.1.root.raw.xz\n";
+  #assert up_sha256sums_lookup(sums, "openagents-os_1.0.1.efi") == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  #assert up_sha256sums_lookup(sums, "openagents-os_1.0.1.root.raw.xz") == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  #assert up_sha256sums_lookup(sums, "missing.efi") == "";
+
+  osrel := "ID=openagents-os\nIMAGE_VERSION=\"1.0.0\"\n";
+  #assert up_kv_lookup(osrel, "IMAGE_VERSION") == "1.0.0";
+  #assert up_kv_lookup(osrel, "ID") == "openagents-os";
+  #assert up_parse_slot("A") == REL_SLOT_A && up_parse_slot("B") == REL_SLOT_B && up_parse_slot("C") == REL_SLOT_NONE;
+
+  // RFC 8032 section 7.1 test vector 2 (1-byte message 0x72 = "r")
+  pub_hex := "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+  sig_hex := "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+  #assert up_ed25519_verify_hex(sig_hex, "r", pub_hex);
+  #assert !up_ed25519_verify_hex(sig_hex, "s", pub_hex);
 }

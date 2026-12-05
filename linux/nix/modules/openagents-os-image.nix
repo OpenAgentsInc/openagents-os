@@ -71,6 +71,12 @@ let
     fi
     disk="/dev/$pkname"
 
+    # Expose backing root-slot block device at /run/systemd/volatile-root so
+    # `systemd-sysupdate` (`Target.Path = "auto"`) locates the A/B disk cleanly
+    # even though `/` is an ephemeral tmpfs.
+    ${pkgs.coreutils}/bin/mkdir -p /run/systemd
+    ${pkgs.coreutils}/bin/ln -sfn "$part" /run/systemd/volatile-root
+
     # Wait briefly for TPM2 resource manager device before TPM2-encrypted /home creation.
     for _ in $(${pkgs.coreutils}/bin/seq 1 50); do
       if [ -c /dev/tpmrm0 ]; then
@@ -87,7 +93,7 @@ let
   # execution (NEVER enabled in production appliance builds).
   vmTestAgentScript = pkgs.writeShellScript "openagents-vm-test-agent" ''
     set -u
-    export PATH="/run/current-system/sw/bin:${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.util-linux pkgs.findutils pkgs.gnugrep pkgs.gawk pkgs.iproute2 pkgs.jq pkgs.systemd pkgs.cryptsetup pkgs.tpm2-tools pkgs.e2fsprogs pkgs.procps ]}"
+    export PATH="/run/current-system/sw/bin:/run/current-system/systemd/lib/systemd:${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.util-linux pkgs.findutils pkgs.gnugrep pkgs.gawk pkgs.iproute2 pkgs.jq pkgs.systemd pkgs.cryptsetup pkgs.tpm2-tools pkgs.e2fsprogs pkgs.procps pkgs.curl pkgs.gnupg ]}"
     port="/dev/virtio-ports/org.openagents.test"
     for _ in $(seq 1 100); do
       [ -e "$port" ] && break
@@ -240,7 +246,32 @@ in
       default = "https://updates.openagents.com/openagents-os/";
       description = ''
         HTTPS update feed consumed by `systemd-sysupdate` serving SHA256SUMS,
-        `openagents-os_@v.efi`, and `openagents-os_@v.root.raw.xz`.
+        SHA256SUMS.gpg, manifest.json, manifest.json.sig, `openagents-os_@v.efi`,
+        and `openagents-os_@v.root.raw.xz`.
+      '';
+    };
+
+    releaseChannel = lib.mkOption {
+      type = lib.types.str;
+      default = "stable";
+      description = "Signed A/B release channel enforced by `oa-update` and `core/policy/release-policy.coax`.";
+    };
+
+    releasePubringFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Binary OpenPGP public keyring baked read-only into `/etc/systemd/import-pubring.gpg`
+        and `/etc/openagents-os/release-pubring.gpg` for `systemd-sysupdate` (`Verify=yes`).
+      '';
+    };
+
+    releaseEd25519PubkeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        64-character lowercase hex RFC 8032 Ed25519 release public key baked read-only into
+        `/etc/openagents-os/release-ed25519.pub.hex` for pure-Coax `oa-update` verification.
       '';
     };
 
@@ -352,6 +383,16 @@ in
         assertion = config.image.repart.sectorSize == 512;
         message = "openagentsOs.image requires 512-byte GPT sectors for OVMF and bare-metal UEFI safety.";
       }
+      {
+        assertion = (config.systemd.sysupdate.transfers."10-uki".Transfer.Verify or "no") == "yes"
+          && (config.systemd.sysupdate.transfers."20-root".Transfer.Verify or "no") == "yes";
+        message = "openagentsOs.image requires Verify=yes on all systemd-sysupdate transfers (fail-closed cryptographic verification).";
+      }
+      {
+        assertion = (config.systemd.sysupdate.transfers."10-uki".Transfer.ProtectVersion or "") == "%A"
+          && (config.systemd.sysupdate.transfers."20-root".Transfer.ProtectVersion or "") == "%A";
+        message = "openagentsOs.image requires ProtectVersion=%A on all systemd-sysupdate transfers to protect the active booted slot.";
+      }
     ];
 
     # Image identity & versioning consumed by UKI (.osrel) and systemd-sysupdate.
@@ -458,7 +499,7 @@ in
       "nls_cp437"
       "nls_iso8859_1"
     ];
-    boot.kernelModules = lib.optionals cfg.vmTestConsole.enable [ "virtio_console" ];
+    boot.kernelModules = lib.optionals cfg.vmTestConsole.enable [ "virtio_console" "virtio_net" ];
 
     # Ephemeral tmpfs `/`, read-only `/nix/store` A/B slot, ESP at `/boot`, and TPM2-LUKS `/home`.
     fileSystems."/" = {
@@ -480,10 +521,6 @@ in
       neededForBoot = false;
       options = [ "umask=0077" "nofail" "x-systemd.device-timeout=15s" ];
     };
-
-    environment.etc."crypttab".text = ''
-      home PARTLABEL=openagents-home - tpm2-device=auto,x-systemd.device-timeout=30s
-    '';
 
     fileSystems."/home" = {
       device = "/dev/mapper/home";
@@ -566,11 +603,16 @@ in
       serviceConfig.ExecStart = lib.mkForce [ "" "${repartScript}" ];
     };
 
-    # Atomic A/B OS image updates via `systemd-sysupdate` with boot-counted UKIs (`TriesLeft = 3`).
+    # Atomic A/B OS image updates via `systemd-sysupdate` with cryptographic GPG verification
+    # (`Verify=yes`), active-slot protection (`ProtectVersion=%A`), and boot-counted UKIs (`TriesLeft = 3`).
     systemd.sysupdate = {
       enable = true;
       transfers = {
         "10-uki" = {
+          Transfer = {
+            ProtectVersion = "%A";
+            Verify = "yes";
+          };
           Source = {
             Type = "url-file";
             Path = cfg.updateUrl;
@@ -581,13 +623,17 @@ in
             Path = "/EFI/Linux";
             PathRelativeTo = "esp";
             MatchPattern = "openagents-os_@v+@l-@d.efi openagents-os_@v+@l.efi openagents-os_@v.efi";
-            Mode = "0444";
+            Mode = "0644";
             TriesLeft = bootTries;
             TriesDone = 0;
             InstancesMax = 2;
           };
         };
         "20-root" = {
+          Transfer = {
+            ProtectVersion = "%A";
+            Verify = "yes";
+          };
           Source = {
             Type = "url-file";
             Path = cfg.updateUrl;
@@ -599,10 +645,30 @@ in
             MatchPattern = "openagents-os_@v";
             MatchPartitionType = "root";
             ReadOnly = 1;
+            InstancesMax = 2;
           };
         };
       };
     };
+
+    systemd.services.systemd-sysupdate.path = [ pkgs.gnupg ];
+
+    # Read-only crypttab, release channel identity, and cryptographic verification keyrings.
+    environment.etc =
+      {
+        "crypttab".text = ''
+          home PARTLABEL=openagents-home - tpm2-device=auto,x-systemd.device-timeout=30s
+        '';
+        "openagents-os/release-version".text = "${cfg.version}\n";
+        "openagents-os/release-channel".text = "${cfg.releaseChannel}\n";
+      }
+      // lib.optionalAttrs (cfg.releasePubringFile != null) {
+        "systemd/import-pubring.gpg".source = cfg.releasePubringFile;
+        "openagents-os/release-pubring.gpg".source = cfg.releasePubringFile;
+      }
+      // lib.optionalAttrs (cfg.releaseEd25519PubkeyFile != null) {
+        "openagents-os/release-ed25519.pub.hex".source = cfg.releaseEd25519PubkeyFile;
+      };
 
     # Dedicated unprivileged custody UID for `oa-signer` (Invariant 9).
     users.users.oa-signer = {
@@ -621,8 +687,10 @@ in
     environment.systemPackages =
       [
         pkgs.cryptsetup
+        pkgs.curl
         pkgs.e2fsprogs
         pkgs.findutils
+        pkgs.gnupg
         pkgs.iproute2
         pkgs.jq
         pkgs.tpm2-tools
@@ -758,11 +826,12 @@ in
     };
 
     # Transactional Coax self-update verifier wired with `core/policy/update-policy.coax`
-    # alongside `systemd-sysupdate` A/B OS root + UKI transfers.
+    # and `core/policy/release-policy.coax` alongside `systemd-sysupdate` A/B OS transfers.
     systemd.services.oa-update = {
       description = "OpenAgents OS: transactional self-update daemon (oa-update)";
       after = [ "home.mount" "openagents-home-init.service" ];
       requires = [ "home.mount" "openagents-home-init.service" ];
+      path = [ pkgs.curl pkgs.gnupg pkgs.util-linux config.systemd.package ];
       unitConfig = {
         ConditionPathExists = "/home/.oa-update/programs";
       };
