@@ -600,7 +600,8 @@ in
 
       systemd.services.oa-signer = {
         description = "OpenAgents OS: TPM2-sealed key & wallet custody daemon (oa-signer)";
-        after = [ "local-fs.target" "systemd-udevd.service" ];
+        after = [ "local-fs.target" "systemd-udevd.service" "tpm2-udev-trigger.service" ];
+        wants = [ "tpm2-udev-trigger.service" ];
         wantedBy = [ "multi-user.target" ];
         path = [ pkgs.tpm2-tools pkgs.coreutils ];
         environment = {
