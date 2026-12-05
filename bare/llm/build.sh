@@ -77,6 +77,7 @@ FREESTANDING_UNITS=(
   "blockio_gguf:bare/boot/blockio_gguf.coax"
   "qwen4_bare:bare/llm/qwen4_bare.coax"
   "m3_rehearsal:bare/llm/m3_rehearsal.coax"
+  "m3_silicon_root:bare/llm/m3_silicon_root.coax"
 )
 for spec in "${FREESTANDING_UNITS[@]}"; do
   name="${spec%%:*}"
@@ -92,17 +93,23 @@ for spec in "${FREESTANDING_UNITS[@]}"; do
   verify_undef_symbols "$OUT_DIR/${name}.win.o" "$ALLOWED_COAX_RE"
 done
 
-echo "==> 3. Compiling freestanding UEFI BlockIO entry + MMIO boundary and linking BOOTX64_M3.EFI"
+echo "==> 3. Compiling freestanding UEFI dual-mode silicon entry + Qwen4 runtime + MMIO boundary and linking BOOTX64_M3.EFI"
 "$CLANG" "${WIN_CFLAGS[@]}" -c "$ROOT/bare/drivers/nvidia_gsp/mmio_boundary.c" -o "$OUT_DIR/mmio_boundary.win.o"
 verify_undef_symbols "$OUT_DIR/mmio_boundary.win.o" '^$'
 
+ALLOWED_Q4RT_RE='^(_fltused|com1_putc|oa_mmio_rd32|oa_mmio_wr32|oa_dma_wr32|oa_dma_wr64|oa_fence_mfence|oa_fence_sfence|oa_fence_lfence|oa_cpu_pause|oa_rdtsc|oa_hw_audit_coaxgpu|oa_hw_gmmu_map_2m|oa_hw_tlb_inv|oa_hw_query_telemetry)$'
+"$CLANG" "${WIN_CFLAGS[@]}" -c "$DIR/qwen4_silicon_rt.c" -o "$OUT_DIR/qwen4_silicon_rt.win.o"
+verify_undef_symbols "$OUT_DIR/qwen4_silicon_rt.win.o" "$ALLOWED_Q4RT_RE"
+
+ALLOWED_M3EFI_RE='^(_fltused|oa_rdtsc|oa_m3_blockio_ingest|oa_m3_rehearsal_run|oa_hw_gpu_boot|q4_silicon_init|q4_silicon_reset|q4_silicon_tokenize|q4_silicon_decode_token|q4_silicon_prefill|q4_silicon_step|q4_silicon_argmax|q4_silicon_top3_logits|q4_silicon_telemetry)$'
 "$CLANG" "${WIN_CFLAGS[@]}" -I"$OUT_DIR" -c "$DIR/m3_efi_entry.c" -o "$OUT_DIR/m3_efi_entry.win.o"
-verify_undef_symbols "$OUT_DIR/m3_efi_entry.win.o" '^(oa_m3_blockio_ingest|oa_m3_rehearsal_run)$'
+verify_undef_symbols "$OUT_DIR/m3_efi_entry.win.o" "$ALLOWED_M3EFI_RE"
 
 "$LLD_LINK" /subsystem:efi_application /entry:efi_main /nodefaultlib \
   /out:"$OUT_DIR/BOOTX64_M3.EFI" \
   "$OUT_DIR/m3_efi_entry.win.o" \
-  "$OUT_DIR/m3_rehearsal.win.o" \
+  "$OUT_DIR/m3_silicon_root.win.o" \
+  "$OUT_DIR/qwen4_silicon_rt.win.o" \
   "$OUT_DIR/mmio_boundary.win.o"
 
 echo "==> 4. Building native host tool (mkdisk + real multi-GiB GGUF inspector)"

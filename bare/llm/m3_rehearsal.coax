@@ -12,10 +12,10 @@
 //     dispatch, proves 3-tier bit-exact Qwen4 parity (270+ tokens + Ch. 96 decay + MTP rollback),
 //     and emits `M3_QWEN4_REHEARSAL_PASS` on COM1.
 #load "qwen4_bare.coax";
+#load "../boot/com1_foreign.coax";
 
 // ---- Narrow #foreign UEFI / COM1 shims (provided by m3_efi_entry.c) ----
 
-com1_putc :: (ch: u8) #foreign #effects(foreign);
 oa_efi_block_info :: (dev_idx: u32, out_sec_bytes: [] u32, out_last_lba: [] u64) -> u32 #foreign #effects(foreign, writes);
 oa_efi_block_read :: (dev_idx: u32, lba: u64, nbytes: u32, dst: [] u8) -> u32 #foreign #effects(foreign, writes);
 

@@ -108,6 +108,85 @@ hw_verify_coaxgpu_entry0 :: (bundle: [] const u8, want_arch: u32, audit_scr: [] 
   };
 }
 
+// Verify ALL kernels in a `.coaxgpu` v1 bundle (header + non-overlapping 128B-aligned blobs +
+// SHA-256 + `#authority` SM86/SM89 static SASS safety audit on every single kernel).
+// Returns kernel_count (> 0) on success, or negative error code.
+hw_verify_coaxgpu_all :: (bundle: [] const u8, want_arch: u32, audit_scr: [] u8) -> s32 #effects(all) {
+  if bundle.count < HW_CXG_HEADER_BYTES + HW_CXG_ENTRY_BYTES {
+    return -1;
+  }
+  if bundle[0] != 'C' || bundle[1] != 'X' || bundle[2] != 'G' || bundle[3] != 'P' ||
+     bundle[4] != 'U' || bundle[5] != '1' || bundle[6] != 0   || bundle[7] != 0 {
+    return -2;
+  }
+  ver := le_rd32(bundle, 8);
+  arch := le_rd32(bundle, 12);
+  kcount := le_rd32(bundle, 16);
+  esize := le_rd32(bundle, 20);
+  total := le_rd64(bundle, 24);
+  if ver != 1 || arch != want_arch || !sass_arch_valid(arch) ||
+     kcount < 1 || kcount > 256 || esize != HW_CXG_ENTRY_BYTES ||
+     total != cast(u64)bundle.count {
+    return -3;
+  }
+  dir_end := cast(u64)HW_CXG_HEADER_BYTES + cast(u64)kcount * cast(u64)HW_CXG_ENTRY_BYTES;
+  if dir_end > total {
+    return -4;
+  }
+  prev_end: u64 = 0;
+  for ki: 0..<cast(int)kcount {
+    eoff := HW_CXG_HEADER_BYTES + ki * HW_CXG_ENTRY_BYTES;
+    coff := le_rd64(bundle, eoff + 64);
+    cbytes := le_rd64(bundle, eoff + 72);
+    rsvd := le_rd32(bundle, eoff + 92);
+    if rsvd != 0 || coff < dir_end || (coff & 127) != 0 ||
+       cbytes == 0 || (cbytes & 15) != 0 || cbytes > cast(u64)SASS_MAX_KERNEL_BYTES ||
+       coff > total || cbytes > total - coff {
+      return -5;
+    }
+    if ki > 0 && coff < prev_end {
+      return -6;
+    }
+    prev_end = coff + cbytes;
+
+    code := bundle[cast(int)coff..<cast(int)(coff + cbytes)];
+    state: [112] u8;
+    if sha256_init(state[..]) != SHA_OK {
+      return -7;
+    }
+    chunk: [1024] u8;
+    at := 0;
+    while at < code.count {
+      take := ifx code.count - at < 1024 then code.count - at else 1024;
+      for i: 0..<take {
+        chunk[i] = code[at + i];
+      }
+      if sha256_update_checked(state[..], chunk[0..<take], false) != SHA_OK {
+        return -8;
+      }
+      at += take;
+    }
+    digest: [32] u8;
+    if sha256_final_checked(state[..], digest[..], false) != SHA_OK {
+      return -9;
+    }
+    for b: 0..<32 {
+      if digest[b] != bundle[eoff + 96 + b] {
+        return -10;
+      }
+    }
+    ares := sass_audit_kernel(arch, code, audit_scr);
+    if !ares.ok {
+      return -11;
+    }
+  }
+  return cast(s32)kcount;
+}
+
+oa_hw_audit_coaxgpu :: (bundle: [] const u8, want_arch: u32, audit_scr: [] u8) -> s32 #export_c #effects(all) {
+  return hw_verify_coaxgpu_all(bundle, want_arch, audit_scr);
+}
+
 // ---- Fixed 4 KiB-aligned DMA work-arena offsets (total 40 MiB = 0x0280_0000) ----
 
 HW_DMA_TOTAL_BYTES     :: 0x02800000; // 40 MiB
@@ -199,6 +278,9 @@ M2_VA_CODE                      :: 0x0000001000040000;
 M2_VA_LMEM                      :: 0x0000001000050000;
 M2_VA_GRCTX_BASE                :: 0x0000001800000000;
 M2_VA_SMOKE_VRAM                :: 0x0000002000000000;
+M3_VA_LMEM                      :: 0x0000001004000000;
+M3_LMEM_BYTES                   :: 0x04000000; // 64 MiB VRAM LMEM (32 x 2 MiB)
+M3_VA_VRAM_BASE                 :: 0x0000002000000000;
 
 M2_SMOKE_BASE_VAL               :: 0x00001000;
 M2_SMOKE_REL_VAL                :: (cast(u64)0xCAFEBABE << 32) | 0x12345678;
@@ -732,9 +814,7 @@ hw_submit_pb_and_wait :: (
   return HwChanWaitOut.{ ok = w.ok, ch = ch };
 }
 
-// ---- Ring-0 Real-Silicon Entrypoint called by `m2_hw_efi.c` ----
-// Returns 0 on `M2_SILICON_SMOKE_PASS`, non-zero diagnostic step code on failure.
-oa_m2_hw_run :: (
+hw_gpu_boot_core :: (
   cr3: u64,
   ia32_pat: u64,
   pcie_funcs: u32,
@@ -747,14 +827,16 @@ oa_m2_hw_run :: (
   bar3: u64,
   gsp_elf: [] const u8,
   booter_bin: [] const u8,
-  smoke_cgp: [] const u8,
   fw_img_pa: u64,
   fw_img_buf: [] u8,
   fw_frames: [] u64,
   dma_pa: u64,
-  dma: [] u8
-) -> u32 #export_c #effects(all) {
-  m2_puts("OPENAGENTS_OS_M2_SILICON_BOOT\r\n");
+  dma: [] u8,
+  full_vram: bool,
+  out_info: [] u64
+) -> u32 #effects(all) {
+  if out_info.count < 16 { return 99; }
+  m2_puts(ifx full_vram then "OPENAGENTS_OS_M3_SILICON_BOOT\r\n" else "OPENAGENTS_OS_M2_SILICON_BOOT\r\n");
   m2_puts("UEFI_RING0: cr3=");
   m2_put_hex(cr3, 16);
   m2_puts(" ia32_pat=");
@@ -1343,6 +1425,9 @@ oa_m2_hw_run :: (
   vram_start := ifx best_base > 0x04000000 then best_base else cast(u64)0x04000000;
   vram_start = (vram_start + 0x1FFFFF) & (U64_MAX_VAL - 0x1FFFFF);
   vram_limit := (best_base + best_size) & (U64_MAX_VAL - 0x1FFFFF);
+  if wpr.non_wpr_offset > 0x400000 && vram_limit > wpr.non_wpr_offset - 0x400000 {
+    vram_limit = (wpr.non_wpr_offset - 0x400000) & (U64_MAX_VAL - 0x1FFFFF);
+  }
   dev.vram_alloc_base = vram_start;
   dev.vram_alloc_cur = vram_start;
   dev.vram_alloc_limit = vram_limit;
@@ -1410,12 +1495,43 @@ oa_m2_hw_run :: (
   m_lm := hw_gmmu_map_4k_range(gctx, gmmu_tables, M2_VA_LMEM, dma_pa + HW_OFF_LMEM_BUF, 16, GMMU_DATA_AP_SYS_COH, 1);
   if !m_lm.ok { return 42; } gctx = m_lm.ctx;
 
-  // Map 2 MiB of REAL GDDR6X VRAM at M2_VA_SMOKE_VRAM (aperture=0 VIDMEM, vol=0 L2 cacheable)
-  smoke_vram_pa := dev.vram_alloc_cur;
-  dev.vram_alloc_cur += 0x200000;
-  m_vr := gmmu_map(gctx, gmmu_tables, M2_VA_SMOKE_VRAM, smoke_vram_pa, 21, GMMU_DATA_AP_FB, 0);
-  if !m_vr.ok { return 43; }
-  gctx = m_vr.ctx;
+  lmem_va_use: u64 = M2_VA_LMEM;
+  vram_mapped: u64 = 0;
+  if !full_vram {
+    // M2 smoke: map 2 MiB of REAL GDDR6X VRAM at M2_VA_SMOKE_VRAM
+    smoke_vram_pa := dev.vram_alloc_cur;
+    dev.vram_alloc_cur += 0x200000;
+    m_vr := gmmu_map(gctx, gmmu_tables, M2_VA_SMOKE_VRAM, smoke_vram_pa, 21, GMMU_DATA_AP_FB, 0);
+    if !m_vr.ok { return 43; }
+    gctx = m_vr.ctx;
+    vram_mapped = 0x200000;
+  } else {
+    // M3 silicon: reserve 64 MiB GDDR6X VRAM for LMEM at M3_VA_LMEM + map ALL remaining VRAM at M3_VA_VRAM_BASE!
+    if dev.vram_alloc_limit <= dev.vram_alloc_cur + M3_LMEM_BYTES + 0x1000000 {
+      return 43;
+    }
+    for lp: 0..<32 {
+      m_l := gmmu_map(gctx, gmmu_tables, M3_VA_LMEM + cast(u64)lp * 0x200000, dev.vram_alloc_cur, 21, GMMU_DATA_AP_FB, 0);
+      if !m_l.ok { return 43; }
+      gctx = m_l.ctx;
+      dev.vram_alloc_cur += 0x200000;
+    }
+    lmem_va_use = M3_VA_LMEM;
+    va_vr: u64 = M3_VA_VRAM_BASE;
+    while dev.vram_alloc_cur + 0x200000 <= dev.vram_alloc_limit {
+      m_v := gmmu_map(gctx, gmmu_tables, va_vr, dev.vram_alloc_cur, 21, GMMU_DATA_AP_FB, 0);
+      if !m_v.ok { return 43; }
+      gctx = m_v.ctx;
+      va_vr += 0x200000;
+      dev.vram_alloc_cur += 0x200000;
+      vram_mapped += 0x200000;
+    }
+    m2_puts("VRAM_MAPPED: mb=");
+    m2_put_dec(vram_mapped >> 20);
+    m2_puts(" lmem_mb=64 gmmu_pages=");
+    m2_put_dec(gctx.used_pages);
+    m2_puts("\r\n");
+  }
   oa_fence_mfence();
 
   pd_in: [28] u8;
@@ -1611,7 +1727,7 @@ oa_m2_hw_run :: (
   ch = w0.ch;
 
   ch.sem_seq += 1;
-  nw1 := pb_build_compute_init(pb[..], dev.classes.compute_class, M2_VA_LMEM, M2_VA_PB + 0x8000, ch.sem_seq);
+  nw1 := pb_build_compute_init(pb[..], dev.classes.compute_class, lmem_va_use, M2_VA_PB + 0x8000, ch.sem_seq);
   w1 := hw_submit_pb_and_wait(ch, pb[..], nw1, ch.sem_seq);
   if !w1.ok {
     m2_puts("M2_SILICON_FAIL step=61 (compute subc-1 init timeout)\r\n");
@@ -1632,6 +1748,208 @@ oa_m2_hw_run :: (
   m2_puts(" copy=");
   m2_put_hex(cast(u64)dev.classes.dma_copy_class, 4);
   m2_puts("\r\n");
+
+  out_info[0]  = cast(u64)dev.classes.sass_version;
+  out_info[1]  = bar0;
+  out_info[2]  = M3_VA_VRAM_BASE;
+  out_info[3]  = vram_mapped;
+  out_info[4]  = dev.usable_fb_bytes;
+  out_info[5]  = ch.gpfifo_pa;
+  out_info[6]  = ch.userd_pa;
+  out_info[7]  = cast(u64)ch.work_token;
+  out_info[8]  = gctx.dma_base;
+  out_info[9]  = gctx.used_pages;
+  out_info[10] = cast(u64)ch.comp_put;
+  out_info[11] = ch.sem_seq;
+  out_info[12] = cast(u64)rpc.tx_seq;
+  out_info[13] = cast(u64)rpc.rpc_seq;
+  out_info[14] = cast(u64)rpc.rb_app_ver;
+  out_info[15] = (cast(u64)dev.internal_client << 32) | cast(u64)dev.internal_subdevice;
+  return 0;
+}
+
+// ---- Reusable M3 Real-Silicon Cold-Boot, 2 MiB GMMU Mapper & Telemetry Exports ----
+
+oa_hw_gpu_boot :: (
+  cr3: u64,
+  ia32_pat: u64,
+  pcie_funcs: u32,
+  pci_domain: u32,
+  pci_bdf: u32,
+  vendor_device: u32,
+  ecam_base: u64,
+  bar0: u64,
+  bar1: u64,
+  bar3: u64,
+  gsp_elf: [] const u8,
+  booter_bin: [] const u8,
+  fw_img_pa: u64,
+  fw_img_buf: [] u8,
+  fw_frames: [] u64,
+  dma_pa: u64,
+  dma: [] u8,
+  out_info: [] u64
+) -> u32 #export_c #effects(all) {
+  return hw_gpu_boot_core(
+    cr3, ia32_pat, pcie_funcs, pci_domain, pci_bdf, vendor_device,
+    ecam_base, bar0, bar1, bar3, gsp_elf, booter_bin,
+    fw_img_pa, fw_img_buf, fw_frames, dma_pa, dma, true, out_info);
+}
+
+oa_hw_gmmu_map_2m :: (
+  dma: [] u8,
+  dma_pa: u64,
+  used_pages_io: [] u64,
+  va_start: u64,
+  pa_start: u64,
+  num_2m: u64,
+  aperture: u32,
+  is_vol: u32
+) -> u32 #export_c #effects(all) {
+  if dma.count < HW_DMA_TOTAL_BYTES || used_pages_io.count < 1 { return 0; }
+  gmmu_tables := dma[HW_OFF_GMMU_ARENA..<HW_OFF_GMMU_ARENA + HW_GMMU_PAGE_CAP * 4096];
+  gctx := GmmuCtx.{
+    ok = true,
+    dma_base = dma_pa + HW_OFF_GMMU_ARENA,
+    page_cap = HW_GMMU_PAGE_CAP,
+    used_pages = used_pages_io[0],
+    table_ap = GMMU_TBL_AP_SYS_COH,
+    policy = GMMU_POLICY_UVM_VOL,
+  };
+  for i: 0..<cast(int)num_2m {
+    off := cast(u64)i * 0x200000;
+    mr := gmmu_map(gctx, gmmu_tables, va_start + off, pa_start + off, 21, aperture, is_vol);
+    if !mr.ok { return 0; }
+    gctx = mr.ctx;
+  }
+  used_pages_io[0] = gctx.used_pages;
+  oa_fence_mfence();
+  return 1;
+}
+
+oa_hw_tlb_inv :: (bar0: u64, gmmu_dma_base: u64) -> u32 #export_c #effects(foreign, traps) {
+  return ifx gpu_tlb_invalidate(bar0, gmmu_dma_base) then cast(u32)1 else cast(u32)0;
+}
+
+oa_hw_query_telemetry :: (
+  bar0: u64,
+  dma: [] u8,
+  dma_pa: u64,
+  rpc_io: [] u64,
+  int_ids: u64,
+  out_tel: [] u64
+) -> u32 #export_c #effects(all) {
+  if dma.count < HW_DMA_TOTAL_BYTES || rpc_io.count < 3 || out_tel.count < 4 { return 0; }
+  dev: GpuDeviceState;
+  dev.present = true;
+  dev.bar0 = bar0;
+  dev.usable_fb_bytes = cast(u64)oa_mmio_rd32(bar0 + NV_USABLE_FB_SIZE_IN_MB) << 20;
+  tel := gpu_query_telemetry(dev);
+
+  rpc := HwRpcState.{
+    bar0 = bar0,
+    dma_pa = dma_pa,
+    tx_seq = cast(u32)rpc_io[0],
+    rpc_seq = cast(u32)rpc_io[1],
+    rb_app_ver = cast(u32)rpc_io[2],
+  };
+  pstate_num: u32 = 8;
+  le_wr32(dma, HW_SCR_PARAMS, 0);
+  r_ps := hw_rm_control(rpc, dma, M2_H_CLIENT, M2_H_SUBDEV, M2_CTRL_PERF_PSTATE, HW_SCR_PARAMS, 4);
+  if r_ps.ok {
+    rpc = r_ps.st;
+    pmask := le_rd32_mut(dma, HW_SCR_PARAMS);
+    if pmask != 0 {
+      for bit: 0..<16 {
+        if (pmask & (cast(u32)1 << cast(u32)bit)) != 0 {
+          pstate_num = cast(u32)bit;
+        }
+      }
+    }
+  }
+  if tel.temp_c == 0 {
+    ic := cast(u32)(int_ids >> 32);
+    isub := cast(u32)(int_ids & 0xFFFFFFFF);
+    bytes_zero(dma, HW_SCR_PARAMS, 1432);
+    le_wr32(dma, HW_SCR_PARAMS + 0, 1);
+    le_wr32(dma, HW_SCR_PARAMS + 8, 44);
+    le_wr32(dma, HW_SCR_PARAMS + 20, 1);
+    le_wr32(dma, HW_SCR_PARAMS + 32, THERM_OP_READ_SENS);
+    r_th := hw_rm_control(rpc, dma, ic, isub, M2_CTRL_THERM_EXEC2, HW_SCR_PARAMS, 1432);
+    if r_th.ok {
+      rpc = r_th.st;
+      if le_rd32_mut(dma, HW_SCR_PARAMS + 28) != 0 && le_rd32_mut(dma, HW_SCR_PARAMS + 24) == 0 {
+        tv := le_rd32_mut(dma, HW_SCR_PARAMS + 40);
+        if tv > 0 {
+          tel.temp_c = ifx tv <= 200 then tv else (tv >> 8);
+        }
+      }
+    }
+  }
+  rpc_io[0] = cast(u64)rpc.tx_seq;
+  rpc_io[1] = cast(u64)rpc.rpc_seq;
+  rpc_io[2] = cast(u64)rpc.rb_app_ver;
+  out_tel[0] = cast(u64)tel.temp_c;
+  out_tel[1] = cast(u64)pstate_num;
+  out_tel[2] = dev.usable_fb_bytes;
+  out_tel[3] = cast(u64)tel.pmc_boot_0;
+  return 1;
+}
+
+// ---- Ring-0 Real-Silicon Entrypoint called by `m2_hw_efi.c` ----
+// Returns 0 on `M2_SILICON_SMOKE_PASS`, non-zero diagnostic step code on failure.
+oa_m2_hw_run :: (
+  cr3: u64,
+  ia32_pat: u64,
+  pcie_funcs: u32,
+  pci_domain: u32,
+  pci_bdf: u32,
+  vendor_device: u32,
+  ecam_base: u64,
+  bar0: u64,
+  bar1: u64,
+  bar3: u64,
+  gsp_elf: [] const u8,
+  booter_bin: [] const u8,
+  smoke_cgp: [] const u8,
+  fw_img_pa: u64,
+  fw_img_buf: [] u8,
+  fw_frames: [] u64,
+  dma_pa: u64,
+  dma: [] u8
+) -> u32 #export_c #effects(all) {
+  info: [16] u64;
+  rc := hw_gpu_boot_core(
+    cr3, ia32_pat, pcie_funcs, pci_domain, pci_bdf, vendor_device,
+    ecam_base, bar0, bar1, bar3, gsp_elf, booter_bin,
+    fw_img_pa, fw_img_buf, fw_frames, dma_pa, dma, false, info[..]);
+  if rc != 0 { return rc; }
+  vendor_id := cast(u16)(vendor_device & 0xFFFF);
+  device_id := cast(u16)((vendor_device >> 16) & 0xFFFF);
+  dev := gpu_state_from_pci(vendor_id, device_id, bar0, bar1, bar3);
+  dev.initialized = true;
+  dev.usable_fb_bytes = info[4];
+  dev.internal_client = cast(u32)(info[15] >> 32);
+  dev.internal_subdevice = cast(u32)(info[15] & 0xFFFFFFFF);
+  dev.work_submit_token = cast(u32)info[7];
+  rpc := HwRpcState.{
+    bar0 = bar0,
+    dma_pa = dma_pa,
+    tx_seq = cast(u32)info[12],
+    rpc_seq = cast(u32)info[13],
+    rb_app_ver = cast(u32)info[14],
+  };
+  ch := HwChanState.{
+    bar0 = bar0,
+    gpfifo_pa = info[5],
+    userd_pa = info[6],
+    pb_va = M2_VA_PB,
+    pb_pa = dma_pa + HW_OFF_PB_BUF,
+    comp_put = info[10],
+    sem_seq = info[11],
+    work_token = cast(u32)info[7],
+  };
+  pb: [32] u32;
 
   // 11. Verify \SMOKE.CGP (.coaxgpu v1 + SHA-256 + #authority SASS safety audit!)
   audit_scr := dma[HW_OFF_SASS_SCRATCH..<HW_OFF_SASS_SCRATCH + 4096];

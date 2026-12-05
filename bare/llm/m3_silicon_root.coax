@@ -1,0 +1,7 @@
+// OpenAgents OS: Unified M3 Silicon + Rehearsal Freestanding Root Unit.
+// Loads BOTH `m3_rehearsal.coax` (BlockIO GPT + Qwen4 non-VFIO rehearsal) AND
+// `../drivers/nvidia_gsp/hw_bringup.coax` (physical GA10x/AD10x cold-boot, GMMU v2,
+// `.coaxgpu` SHA-256 + `#authority` SASS audit, and live telemetry) in ONE Coax
+// compilation unit so `BOOTX64_M3.EFI` links cleanly with zero duplicate symbols and 0 libc.
+#load "m3_rehearsal.coax";
+#load "../drivers/nvidia_gsp/hw_bringup.coax";

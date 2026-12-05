@@ -133,9 +133,16 @@ run_qemu() {
     -drive "id=nvme0,if=none,format=raw,file=$TD/m3_model_disk.img" \
     -device "nvme,drive=nvme0,serial=OAOSM3NVME01" || true
 }
-if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-  OVMF="$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
-  run_qemu "$OVMF"
+QEMU_FOUND="$(command -v qemu-system-x86_64 || ls /nix/store/*-qemu-*/bin/qemu-system-x86_64 2>/dev/null | head -n 1 || true)"
+OVMF="$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd 2>/dev/null | head -n 1 || true)"
+if [[ -n "$QEMU_FOUND" && -n "$OVMF" ]]; then
+  timeout 30 "$QEMU_FOUND" \
+    -machine q35 -m 512M -display none -vga std -no-reboot \
+    -serial "file:$TD/m3.serial.log" -monitor none \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
+    -drive "format=raw,file=fat:rw:$TD/esp" \
+    -drive "id=nvme0,if=none,format=raw,file=$TD/m3_model_disk.img" \
+    -device "nvme,drive=nvme0,serial=OAOSM3NVME01" || true
 else
   timeout 45 nix-shell -p qemu OVMF --run "
     set -euo pipefail
@@ -257,6 +264,128 @@ timeout 30 \"\$TD/m3_host_tools\" inspect-gguf \"\${FILES[@]}\"
   echo "PASS(Gate 5): real multi-GiB Qwen4 GGUF ingestion & #authority residency plan verified."
 else
   echo "SKIP(Gate 5): set QWEN4_GGUF_PATH=/path/to/qwen4-shard1.gguf[:shard2.gguf] to run real multi-GiB GGUF inspection."
+fi
+
+echo "================================================================"
+echo " Gate 6: Optional physical VFIO GPU Qwen4-35B-A3B silicon gate"
+echo "================================================================"
+if [[ "${OA_M3_VFIO:-0}" == "1" ]]; then
+  VFIO_PCI="${OA_VFIO_PCI:-01:00.0}"
+  VFIO_AUDIO="${OA_VFIO_AUDIO:-01:00.1}"
+  VFIO_MEM="${OA_VFIO_MEM:-48G}"
+  VFIO_GSP="${OA_VFIO_GSP:-}"
+  VFIO_BOOTER="${OA_VFIO_BOOTER:-}"
+  VFIO_MODEL_IMG="${OA_VFIO_MODEL_IMG:-}"
+  [[ -n "$VFIO_GSP" && -n "$VFIO_BOOTER" && -n "$VFIO_MODEL_IMG" ]] || {
+    echo "FAIL(Gate 6): OA_M3_VFIO=1 requires OA_VFIO_GSP, OA_VFIO_BOOTER, and OA_VFIO_MODEL_IMG" >&2
+    exit 1
+  }
+  VFIO_LOG="$WORK/m3_silicon.serial.log"
+  VFIO_ESP="$WORK/m3_vfio_esp.img"
+  SMOKE_PLACEHOLDER="$WORK/smoke_empty.bin"
+  printf 'CXGPU1' > "$SMOKE_PLACEHOLDER"
+  if [[ -n "$QEMU_BIN" && -n "$OVMF_CODE_PATH" ]]; then
+    "$ROOT/bare/drivers/nvidia_gsp/mk_vfio_esp.sh" \
+      --arch "${OA_VFIO_ARCH:-ad10x}" \
+      --efi "$BUILD_DIR/BOOTX64_M3.EFI" \
+      --gsp "$VFIO_GSP" \
+      --booter "$VFIO_BOOTER" \
+      --smoke "$SMOKE_PLACEHOLDER" \
+      --out "$VFIO_ESP" >/dev/null
+    set +e
+    sudo timeout 180 "$QEMU_BIN" \
+      -machine q35,accel=kvm -cpu host -smp 4 -m "$VFIO_MEM" \
+      -fw_cfg opt/ovmf/X-PciMmio64Mb,string=65536 \
+      -display none -vga none -no-reboot -monitor none \
+      -serial "file:$VFIO_LOG" \
+      -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE_PATH" \
+      -drive "id=esp,if=none,format=raw,readonly=on,file=$VFIO_ESP" \
+      -device virtio-blk-pci,drive=esp \
+      -drive "id=model,if=none,format=raw,readonly=on,file=$VFIO_MODEL_IMG" \
+      -device virtio-blk-pci,drive=model \
+      -device pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=0x4 \
+      -device "vfio-pci,host=$VFIO_PCI,bus=rp0,addr=0x0,multifunction=on,rombar=0" \
+      -device "vfio-pci,host=$VFIO_AUDIO,bus=rp0,addr=0x0.1"
+    set -e
+  elif [[ -n "${QEMU_SSH_HOST:-}" ]]; then
+    echo "  (running physical VFIO GPU Qwen4-35B-A3B boot on QEMU_SSH_HOST=$QEMU_SSH_HOST)"
+    cp "$BUILD_DIR/BOOTX64_M3.EFI" "$WORK/BOOTX64_M3.EFI"
+    cp "$ROOT/bare/drivers/nvidia_gsp/mk_vfio_esp.sh" "$WORK/mk_vfio_esp.sh"
+    cat > "$WORK/run_gate6_vfio.sh" <<'G6_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+TD="$(cd "$(dirname "$0")" && pwd -P)"
+printf 'CXGPU1' > "$TD/smoke.bin"
+bash "$TD/mk_vfio_esp.sh" \
+  --arch "$VFIO_ARCH" \
+  --efi "$TD/BOOTX64_M3.EFI" \
+  --gsp "$VFIO_GSP" \
+  --booter "$VFIO_BOOTER" \
+  --smoke "$TD/smoke.bin" \
+  --out "$TD/esp.img" >/dev/null
+QEMU="$(command -v qemu-system-x86_64 2>/dev/null || true)"
+if [[ -z "$QEMU" ]]; then
+  for p in /nix/store/*-qemu-*/bin/qemu-system-x86_64; do
+    if [[ -x "$p" ]]; then QEMU="$p"; break; fi
+  done
+fi
+OVMF=""
+for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /nix/store/*-OVMF-*-fd/FV/OVMF_CODE.fd; do
+  if [[ -f "$p" ]]; then OVMF="$p"; break; fi
+done
+[[ -n "$QEMU" && -n "$OVMF" ]] || { echo "FAIL(Gate 6): missing QEMU or OVMF" >&2; exit 1; }
+sudo timeout 180 "$QEMU" \
+  -machine q35,accel=kvm -cpu host -smp 4 -m "$VFIO_MEM" \
+  -fw_cfg opt/ovmf/X-PciMmio64Mb,string=65536 \
+  -display none -vga none -no-reboot -monitor none \
+  -serial "file:$TD/m3_silicon.serial.log" \
+  -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
+  -drive "id=esp,if=none,format=raw,readonly=on,file=$TD/esp.img" \
+  -device virtio-blk-pci,drive=esp \
+  -drive "id=model,if=none,format=raw,readonly=on,file=$VFIO_MODEL_IMG" \
+  -device virtio-blk-pci,drive=model \
+  -device pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=0x4 \
+  -device "vfio-pci,host=$VFIO_PCI,bus=rp0,addr=0x0,multifunction=on,rombar=0" \
+  -device "vfio-pci,host=$VFIO_AUDIO,bus=rp0,addr=0x0.1" || true
+cat "$TD/m3_silicon.serial.log"
+G6_EOF
+    chmod +x "$WORK/run_gate6_vfio.sh"
+    COPYFILE_DISABLE=1 tar -C "$WORK" -cf - BOOTX64_M3.EFI mk_vfio_esp.sh run_gate6_vfio.sh | \
+      timeout 210 ssh -o BatchMode=yes -o ConnectTimeout=10 "$QEMU_SSH_HOST" \
+        "VFIO_PCI=$(printf '%q' "$VFIO_PCI") VFIO_AUDIO=$(printf '%q' "$VFIO_AUDIO") VFIO_MEM=$(printf '%q' "$VFIO_MEM") VFIO_GSP=$(printf '%q' "$VFIO_GSP") VFIO_BOOTER=$(printf '%q' "$VFIO_BOOTER") VFIO_MODEL_IMG=$(printf '%q' "$VFIO_MODEL_IMG") VFIO_ARCH=$(printf '%q' "${OA_VFIO_ARCH:-ad10x}") bash -c '
+set -euo pipefail
+TD=\"\$(mktemp -d /tmp/oaos-m3-vfio.XXXXXXXX)\"
+trap \"rm -rf \\\"\$TD\\\"\" EXIT
+tar -C \"\$TD\" -xf -
+bash \"\$TD/run_gate6_vfio.sh\"
+'" > "$VFIO_LOG"
+  else
+    echo "FAIL(Gate 6): QEMU/OVMF not found locally and QEMU_SSH_HOST is unset" >&2
+    exit 1
+  fi
+
+  cat "$VFIO_LOG"
+  VFIO_MARKERS=(
+    "OPENAGENTS_OS_M3_SILICON_BOOT"
+    "GSP_INIT_DONE: RECEIVED FROM SILICON"
+    "COAXGPU_30_AUDIT: PASS kernels=30"
+    "QWEN4_SILICON_MODEL: arch=qwen4exp layers=40 experts=256/8"
+    "QWEN4_SILICON_PROMPT_TOKENS:"
+    "QWEN4_SILICON_LOGITS_STEP0:"
+    "QWEN4_SILICON_GEN_TOKENS:"
+    "QWEN4_SILICON_TEXT:"
+    "QWEN4_SILICON_BENCH:"
+    "M3_QWEN4_SILICON_PASS"
+  )
+  for m in "${VFIO_MARKERS[@]}"; do
+    if ! grep -Fq "$m" "$VFIO_LOG"; then
+      echo "FAIL(Gate 6): missing silicon marker: $m" >&2
+      exit 1
+    fi
+  done
+  echo "PASS(Gate 6): physical VFIO GPU full 40-layer Qwen4-35B-A3B silicon inference verified (M3_QWEN4_SILICON_PASS)."
+else
+  echo "SKIP(Gate 6): set OA_M3_VFIO=1 (with OA_VFIO_GSP, OA_VFIO_BOOTER, OA_VFIO_MODEL_IMG) to run physical GPU silicon gate."
 fi
 
 echo "================================================================"

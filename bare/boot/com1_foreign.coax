@@ -1,0 +1,2 @@
+// Shared COM1 serial foreign boundary for freestanding Ring-0 UEFI modules.
+com1_putc :: (ch: u8) #foreign #effects(foreign);
