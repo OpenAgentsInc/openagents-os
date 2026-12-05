@@ -1,4 +1,4 @@
-/* Firm reason: 6 (narrow #boundary C header declaring OS syscall effects for oa-compositor: portable AF_UNIX SCM_RIGHTS Wayland & desk-control-v2 sockets, memfd/SHM, zero-copy Vulkan/DMABUF fence sync, multi-card DRM/KMS, logind seat ownership, VT signals, evdev input, and rootless Xwayland) */
+/* Firm reason: 6 (narrow #boundary C header declaring OS syscall effects for oa-compositor: portable AF_UNIX SCM_RIGHTS Wayland & desk-control-v2 sockets, memfd/SHM, zero-copy DRM PRIME DMABUF fence sync & direct scanout, multi-card DRM/KMS modesetting, logind seat ownership, VT_PROCESS signals, evdev input, and rootless Xwayland -wm) */
 #ifndef OA_COMPOSITOR_BOUNDARY_H
 #define OA_COMPOSITOR_BOUNDARY_H
 
@@ -44,7 +44,7 @@ int64_t oa_desk_recv(int64_t h, coax_v_u8 out);
 int64_t oa_desk_send(int64_t h, coax_v_u8 s);
 int64_t oa_desk_close(int64_t h);
 
-/* Zero-copy Vulkan/EGL/DMABUF & virtio-gpu boundary (ZERO CPU pixel readback!) */
+/* Zero-copy DRM PRIME DMABUF & virtio-gpu boundary (ZERO CPU pixel readback!) */
 int64_t oa_gpu_open(coax_v_u8 node);
 int64_t oa_gpu_format_count(void);
 int64_t oa_gpu_format(int64_t idx, int64_t field);
@@ -54,6 +54,7 @@ int64_t oa_gpu_wait_fence(int64_t slot);
 int64_t oa_gpu_present_zero_copy(int64_t slot, int64_t head);
 int64_t oa_gpu_drop(int64_t slot);
 int64_t oa_gpu_cpu_readbacks(void);
+int64_t oa_gpu_stat(int64_t field);
 int64_t oa_gpu_close(void);
 
 /* logind seat ownership & non-root DRM/input fd handoff */
@@ -62,18 +63,23 @@ int64_t oa_logind_release_control(void);
 int64_t oa_logind_take_device(int64_t major, int64_t minor);
 int64_t oa_logind_release_device(int64_t major, int64_t minor);
 
-/* Multi-card DRM/KMS & hotplug + VT switching + evdev input + Xwayland */
+/* Multi-card DRM/KMS modesetting, page-flip & hotplug + VT_PROCESS switching + evdev input */
 int64_t oa_drm_open_all(void);
+int64_t oa_drm_card_count(void);
 int64_t oa_drm_head_count(void);
 int64_t oa_drm_head_w(int64_t i);
 int64_t oa_drm_head_h(int64_t i);
 int64_t oa_drm_head_refresh(int64_t i);
 int64_t oa_drm_head_card(int64_t i);
 int64_t oa_drm_head_conn(int64_t i);
+int64_t oa_drm_head_crtc(int64_t i);
+int64_t oa_drm_head_fb(int64_t i);
 int64_t oa_drm_head_name(int64_t i, coax_v_u8 out);
+int64_t oa_drm_present_head(int64_t i);
 int64_t oa_drm_drop_master(void);
 int64_t oa_drm_set_master(void);
 int64_t oa_drm_poll_hotplug(void);
+int64_t oa_drm_stat(int64_t field);
 int64_t oa_drm_close(void);
 
 int64_t oa_vt_open(void);
@@ -88,7 +94,12 @@ int64_t oa_in_code(int64_t i);
 int64_t oa_in_value(int64_t i);
 int64_t oa_in_close(void);
 
+/* Rootless Xwayland (-rootless -listenfd -wm) */
 int64_t oa_xwayland_start(coax_v_u8 wl_socket);
+int64_t oa_xwayland_display(void);
+int64_t oa_xwayland_client_handle(void);
+int64_t oa_xwm_send(coax_v_u8 data);
+int64_t oa_xwm_recv(coax_v_u8 out);
 int64_t oa_xwayland_stop(void);
 
 #ifdef __cplusplus

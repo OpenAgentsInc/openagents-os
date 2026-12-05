@@ -1,14 +1,15 @@
-// OpenAgents OS: Zero-copy Wayland/Vulkan/DMABUF Compositor (`linux/compositor/oa-compositor.coax`).
+// OpenAgents OS: Zero-copy Wayland/DRM/DMABUF Compositor (`linux/compositor/oa-compositor.coax`).
 // Serves:
-//   - Wayland core + desktop + zero-copy protocols: wl_compositor, wl_shm, xdg_wm_base,
-//     zwp_linux_dmabuf_v1 (via Coax #lease with 0 CPU readbacks), wl_seat (wl_keyboard + wl_pointer),
+//   - Wayland core + desktop + zero-copy protocols: wl_compositor, wl_subcompositor, wl_shm,
+//     xdg_wm_base, zxdg_decoration_manager_v1, zwp_linux_dmabuf_v1 (v3 & v4 via Coax #lease with
+//     real DRM PRIME import and 0 CPU readbacks), wl_seat (wl_keyboard + wl_pointer + XKB keymap),
 //     wl_output (per-head independent geometry & rotation transform), wl_data_device_manager.
 //   - Multi-card rotated screen topology (screens.coax): independent per-head framebuffers > 3840x2160,
 //     exact L-shaped monitor-union pointer clamping, per-head damage, runtime DRM hotplug add/remove.
-//   - Dwindle 9-desk tiling WM (wm.coax) + rootless Xwayland coordinate mapping (xwm.coax).
+//   - Dwindle 9-desk tiling WM (wm.coax) + rootless Xwayland -wm driver (xwm.coax).
 //   - virtio-gpu cross-domain guest window import via scoped #lease (dmabuf_lease.coax).
 //   - desk-control-v2 leased targeted input server (desk_control.coax + #authority desk-control-policy.coax).
-//   - logind seat takeover, VT-switch Ctrl+Alt+F1..F12 DRM master drop/reacquire (0 stuck keys),
+//   - logind seat takeover, VT_PROCESS Ctrl+Alt+F1..F12 DRM master drop/reacquire (0 stuck keys),
 //     and hold-Escape 3s session abort.
 #run_steps 100000000;
 
@@ -60,21 +61,27 @@ oa_gpu_wait_fence :: (slot: int) -> int #foreign #effects(all);
 oa_gpu_present_zero_copy :: (slot: int, head: int) -> int #foreign #effects(all);
 oa_gpu_drop :: (slot: int) -> int #foreign #effects(all);
 oa_gpu_cpu_readbacks :: () -> int #foreign #effects(all);
+oa_gpu_stat :: (field: int) -> int #foreign #effects(all);
 oa_gpu_close :: () -> int #foreign #effects(all);
 
 oa_logind_take_control :: () -> int #foreign #effects(all);
 oa_logind_release_control :: () -> int #foreign #effects(all);
 oa_drm_open_all :: () -> int #foreign #effects(all);
+oa_drm_card_count :: () -> int #foreign #effects(all);
 oa_drm_head_count :: () -> int #foreign #effects(all);
 oa_drm_head_w :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_h :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_refresh :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_card :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_conn :: (i: int) -> int #foreign #effects(all);
+oa_drm_head_crtc :: (i: int) -> int #foreign #effects(all);
+oa_drm_head_fb :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_name :: (i: int, out: [] u8) -> int #foreign #effects(all);
+oa_drm_present_head :: (i: int) -> int #foreign #effects(all);
 oa_drm_drop_master :: () -> int #foreign #effects(all);
 oa_drm_set_master :: () -> int #foreign #effects(all);
 oa_drm_poll_hotplug :: () -> int #foreign #effects(all);
+oa_drm_stat :: (field: int) -> int #foreign #effects(all);
 oa_drm_close :: () -> int #foreign #effects(all);
 
 oa_vt_open :: () -> int #foreign #effects(all);
@@ -90,6 +97,10 @@ oa_in_value :: (i: int) -> int #foreign #effects(all);
 oa_in_close :: () -> int #foreign #effects(all);
 
 oa_xwayland_start :: (wl_socket: [] u8) -> int #foreign #effects(all);
+oa_xwayland_display :: () -> int #foreign #effects(all);
+oa_xwayland_client_handle :: () -> int #foreign #effects(all);
+oa_xwm_send :: (data: [] u8) -> int #foreign #effects(all);
+oa_xwm_recv :: (out: [] u8) -> int #foreign #effects(all);
 oa_xwayland_stop :: () -> int #foreign #effects(all);
 
 // ---- Wayland object kinds & global names ----
@@ -111,6 +122,19 @@ WK_PARAMS :: 13;
 WK_BUFFER :: 14;
 WK_KEYBOARD :: 15;
 WK_POINTER :: 16;
+WK_POOL :: 17;
+WK_REGION :: 18;
+WK_SUBCOMP :: 19;
+WK_SUBSURF :: 20;
+WK_DECOMGR :: 21;
+WK_DECO :: 22;
+WK_FEEDBACK :: 23;
+WK_POSITIONER :: 24;
+WK_POPUP :: 25;
+WK_DDEV :: 26;
+WK_DSOURCE :: 27;
+WK_TOUCH :: 28;
+WK_CALLBACK :: 29;
 
 WG_COMPOSITOR :: 1;
 WG_SHM :: 2;
@@ -118,14 +142,20 @@ WG_WM_BASE :: 3;
 WG_DMABUF :: 4;
 WG_SEAT :: 5;
 WG_DDM :: 6;
+WG_SUBCOMP :: 7;
+WG_DECOMGR :: 8;
 WG_OUTPUT_BASE :: 10; // WG_OUTPUT_BASE + head_idx
 
 COMP_CLIENTS :: 16;
-COMP_OBJS :: 256;
+COMP_OBJS :: 512;
 COMP_SURFS :: 128;
+COMP_POOLS :: 128;
+COMP_BUFS :: 256;
+COMP_PARAMS :: 64;
 COMP_DESK_CLIENTS :: 8;
+WL_DMA_SERVER_BASE :: 4278190080; // 0xFF000000 server-allocated zwp_linux_buffer_params_v1.created IDs
 
-WlObj :: struct { kind: int; ref: int; }
+WlObj :: struct { kind: int; ref: int; ver: int; }
 
 WlClient :: struct {
   used: bool;
@@ -133,11 +163,45 @@ WlClient :: struct {
   objs: [COMP_OBJS] WlObj;
   inb: [8192] u8;
   nin: int;
-  fds: [16] int;
+  fds: [32] int;
   nfd: int;
   registry_id: int;
   kbd_id: int;
   ptr_id: int;
+  is_virtio_guest: bool;
+  virtio_vm_id: int;
+  virtio_res_seq: int;
+}
+
+WlPool :: struct {
+  used: bool;
+  client: int;
+  fd: int;
+  size: int;
+}
+
+WlBuf :: struct {
+  used: bool;
+  client: int;
+  wl_id: int;
+  is_dmabuf: bool;
+  dma_slot: int;
+  dma_gen: int;
+  gpu_slot: int;
+  w: int;
+  h: int;
+}
+
+WlParams :: struct {
+  used: bool;
+  client: int;
+  fd: int;
+  has_plane: bool;
+  consumed: bool;
+  offset: int;
+  stride: int;
+  mod_hi: int;
+  mod_lo: int;
 }
 
 CompSurf :: struct {
@@ -146,6 +210,14 @@ CompSurf :: struct {
   wl_id: int;
   win_id: int;
   revision: int;
+  xdg_id: int;
+  top_id: int;
+  configured: bool;
+  pend_buf: int;
+  pend_set: bool;
+  cur_buf: int;
+  frame_cb: int;
+  has_frame_cb: bool;
   dma_slot: int;
   dma_gen: int;
   is_xwayland: bool;
@@ -155,6 +227,8 @@ CompSurf :: struct {
   mapped: bool;
   title: [64] u8;
   nt: int;
+  app_id: [64] u8;
+  na: int;
 }
 
 DeskConn :: struct {
@@ -164,9 +238,22 @@ DeskConn :: struct {
   n: int;
 }
 
+XwPending :: struct {
+  used: bool;
+  xid: int;
+  sid: int;
+  mapped: bool;
+  ovr: bool;
+  x: int;
+  y: int;
+  w: int;
+  h: int;
+}
+
 Comp :: struct {
   session: int;
   running: bool;
+  use_screen: bool;
   aborted_by_escape: bool;
   logind_owned: bool;
   vt_state: VtState;
@@ -193,16 +280,45 @@ Comp :: struct {
   dma: [1] DmaPool;
   ctrl: [1] DeskControlMgr;
 
-  // Surfaces & clients
+  // Surfaces, buffers, pools & clients
   clients: [COMP_CLIENTS] WlClient;
+  pools: [COMP_POOLS] WlPool;
+  bufs: [COMP_BUFS] WlBuf;
+  params: [COMP_PARAMS] WlParams;
   surfs: [COMP_SURFS] CompSurf;
   win_surf: [256] int;
   focused_surf: int;
   next_rev: int;
   desk_conns: [COMP_DESK_CLIENTS] DeskConn;
   serial: int;
+  wl_clients_total: int;
   wl_messages_handled: int;
+  wl_commits: int;
+  shm_commits: int;
+  dmabuf_commits: int;
+  virtio_gpu_imports: int;
   desk_requests_handled: int;
+
+  // XKB keymap sent to Wayland clients on wl_seat.get_keyboard
+  keymap: [81920] u8;
+  nkeymap: int;
+
+  // Rootless Xwayland -wm state
+  xw_on: bool;
+  xw_up: bool;
+  xw_ready: bool;
+  xw_client: int;
+  xw_root: int;
+  xw_own: int;
+  xw_comp_seq: int;
+  xw_display: int;
+  xw_atoms: [6] int;
+  xw_atom_seq: [6] int;
+  xw_inb: [16384] u8;
+  xw_nin: int;
+  xw_out: [1] XOut;
+  xw_wins: [64] XwPending;
+  xw_windows_mapped: int;
 
   wl_sock: [256] u8;
   n_wl_sock: int;
@@ -259,6 +375,14 @@ c_parse_int :: (s: string) -> int {
   return v;
 }
 
+c_starts_with :: (s: string, pfx: string) -> bool {
+  if s.count < pfx.count { return false; }
+  for i: 0..<pfx.count {
+    if s[i] != pfx[i] { return false; }
+  }
+  return true;
+}
+
 // ---- Wayland wire framing (little-endian 32-bit words) ----
 
 wl_rd32 :: (b: [] u8, off: int) -> int {
@@ -282,6 +406,14 @@ wl_wr_str :: (b: [] u8, at: int, s: string) -> int {
   return n;
 }
 
+wl_send_delete_id :: (h: int, id: int) {
+  msg: [16] u8;
+  _ = wl_wr32(msg[..], 0, 1); // wl_display
+  _ = wl_wr32(msg[..], 4, (12 << 16) | 1); // wl_display.delete_id (op 1)
+  _ = wl_wr32(msg[..], 8, id);
+  _ = oa_wl_send(h, msg[0..<12], -1);
+}
+
 wl_send_global :: (h: int, reg_id: int, name: int, iface: string, ver: int) {
   msg: [128] u8;
   n := wl_wr32(msg[..], 0, reg_id);
@@ -299,9 +431,39 @@ wl_send_done :: (h: int, cb_id: int, data: int) {
   _ = wl_wr32(msg[..], 4, (12 << 16) | 0);
   _ = wl_wr32(msg[..], 8, data);
   _ = oa_wl_send(h, msg[0..<12], -1);
+  wl_send_delete_id(h, cb_id);
 }
 
-wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int) {
+wl_send_buf_release :: (h: int, buf_wl_id: int) {
+  msg: [12] u8;
+  _ = wl_wr32(msg[..], 0, buf_wl_id);
+  _ = wl_wr32(msg[..], 4, (8 << 16) | 0); // wl_buffer.release (op 0)
+  _ = oa_wl_send(h, msg[0..<8], -1);
+}
+
+wl_send_xdg_configure :: (c: [] Comp, h: int, xdg_id: int, top_id: int, w: int, hgt: int) {
+  if top_id > 0 {
+    // xdg_toplevel.configure(op 0): width, height, states_array([ACTIVATED=4])
+    tm: [32] u8;
+    _ = wl_wr32(tm[..], 0, top_id);
+    _ = wl_wr32(tm[..], 4, (24 << 16) | 0);
+    _ = wl_wr32(tm[..], 8, w);
+    _ = wl_wr32(tm[..], 12, hgt);
+    _ = wl_wr32(tm[..], 16, 4); // array byte len = 4
+    _ = wl_wr32(tm[..], 20, 4); // XDG_TOPLEVEL_STATE_ACTIVATED
+    _ = oa_wl_send(h, tm[0..<24], -1);
+  }
+  if xdg_id > 0 {
+    sm: [16] u8;
+    _ = wl_wr32(sm[..], 0, xdg_id);
+    _ = wl_wr32(sm[..], 4, (12 << 16) | 0); // xdg_surface.configure (op 0)
+    _ = wl_wr32(sm[..], 8, c[0].serial);
+    c[0].serial += 1;
+    _ = oa_wl_send(h, sm[0..<12], -1);
+  }
+}
+
+wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int, ver: int) {
   if head_idx < 0 || head_idx >= c[0].top[0].nheads { return; }
   hd := c[0].top[0].heads[head_idx];
   // wl_output.geometry (op 0)
@@ -310,9 +472,9 @@ wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int) {
   n = wl_wr32(msg[..], n, 0);
   n = wl_wr32(msg[..], n, hd.x);
   n = wl_wr32(msg[..], n, hd.y);
-  n = wl_wr32(msg[..], n, 600); // phys mm
+  n = wl_wr32(msg[..], n, 600);
   n = wl_wr32(msg[..], n, 340);
-  n = wl_wr32(msg[..], n, 0);   // subpixel unknown
+  n = wl_wr32(msg[..], n, 0);
   n = wl_wr_str(msg[..], n, "OpenAgentsOS");
   n = wl_wr_str(msg[..], n, cast(string) hd.name.b[0..<hd.name.n]);
   n = wl_wr32(msg[..], n, hd.quarter); // exact wl_output transform (0,1,2,3)
@@ -329,6 +491,23 @@ wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int) {
   n2 = wl_wr32(m2[..], n2, hd.refresh_mhz);
   _ = oa_wl_send(h, m2[0..<n2], -1);
 
+  if ver >= 2 {
+    // wl_output.scale (op 3) = 1
+    ms: [16] u8;
+    _ = wl_wr32(ms[..], 0, out_id);
+    _ = wl_wr32(ms[..], 4, (12 << 16) | 3);
+    _ = wl_wr32(ms[..], 8, 1);
+    _ = oa_wl_send(h, ms[0..<12], -1);
+  }
+  if ver >= 4 {
+    // wl_output.name (op 4)
+    mn: [128] u8;
+    nn := wl_wr32(mn[..], 0, out_id);
+    nn = wl_wr32(mn[..], nn, 0);
+    nn = wl_wr_str(mn[..], nn, cast(string) hd.name.b[0..<hd.name.n]);
+    _ = wl_wr32(mn[..], 4, (nn << 16) | 4);
+    _ = oa_wl_send(h, mn[0..<nn], -1);
+  }
   // wl_output.done (op 2)
   m3: [12] u8;
   _ = wl_wr32(m3[..], 0, out_id);
@@ -336,7 +515,85 @@ wl_send_output_info :: (c: [] Comp, h: int, out_id: int, head_idx: int) {
   _ = oa_wl_send(h, m3[0..<8], -1);
 }
 
+wl_send_dmabuf_feedback :: (h: int, fb_id: int) {
+  nf := oa_gpu_format_count();
+  if nf <= 0 || nf > 64 { nf = 4; }
+  tab: [1024] u8;
+  for i: 0..<nf {
+    vals := [4] int.[oa_gpu_format(i, 0), 0, oa_gpu_format(i, 2), oa_gpu_format(i, 1)];
+    for j: 0..<4 {
+      for b: 0..<4 {
+        tab[i * 16 + j * 4 + b] = cast,trunc(u8) ((vals[j] >> (8 * b)) & 255);
+      }
+    }
+  }
+  fd := oa_wl_memfd(tab[0..<nf * 16]);
+  if fd >= 0 {
+    // format_table (op 1): fd, size
+    m1: [16] u8;
+    _ = wl_wr32(m1[..], 0, fb_id);
+    _ = wl_wr32(m1[..], 4, (12 << 16) | 1);
+    _ = wl_wr32(m1[..], 8, nf * 16);
+    _ = oa_wl_send(h, m1[0..<12], fd);
+    _ = oa_wl_close_fd(fd);
+  }
+  dev := oa_gpu_device();
+  // main_device (op 2): array of 8 bytes (dev_t)
+  m2: [24] u8;
+  _ = wl_wr32(m2[..], 0, fb_id);
+  _ = wl_wr32(m2[..], 4, (20 << 16) | 2);
+  _ = wl_wr32(m2[..], 8, 8);
+  _ = wl_wr32(m2[..], 12, dev & 4294967295);
+  _ = wl_wr32(m2[..], 16, (dev >> 32) & 4294967295);
+  _ = oa_wl_send(h, m2[0..<20], -1);
+  // tranche_target_device (op 4)
+  _ = wl_wr32(m2[..], 4, (20 << 16) | 4);
+  _ = oa_wl_send(h, m2[0..<20], -1);
+  // tranche_flags (op 6) = 0
+  m3: [16] u8;
+  _ = wl_wr32(m3[..], 0, fb_id);
+  _ = wl_wr32(m3[..], 4, (12 << 16) | 6);
+  _ = wl_wr32(m3[..], 8, 0);
+  _ = oa_wl_send(h, m3[0..<12], -1);
+  // tranche_formats (op 5): array of u16 indices 0..<nf
+  m4: [160] u8;
+  words := (nf + 1) / 2;
+  n4 := wl_wr32(m4[..], 0, fb_id);
+  n4 = wl_wr32(m4[..], n4, ((12 + words * 4) << 16) | 5);
+  n4 = wl_wr32(m4[..], n4, nf * 2);
+  for i: 0..<words {
+    a := i * 2;
+    b := ifx a + 1 < nf then a + 1 else 0;
+    n4 = wl_wr32(m4[..], n4, a | (b << 16));
+  }
+  _ = oa_wl_send(h, m4[0..<n4], -1);
+  // tranche_done (op 3) + done (op 0)
+  m5: [16] u8;
+  _ = wl_wr32(m5[..], 0, fb_id);
+  _ = wl_wr32(m5[..], 4, (8 << 16) | 3);
+  _ = wl_wr32(m5[..], 8, fb_id);
+  _ = wl_wr32(m5[..], 12, (8 << 16) | 0);
+  _ = oa_wl_send(h, m5[0..<16], -1);
+}
+
 // ---- Compositor state initialization & input/VT logic ----
+
+comp_load_default_keymap :: (c: [] Comp, path: string) {
+  if path.count > 0 {
+    pb: [512] u8;
+    pn := c_str_buf(path, pb[..]);
+    n := oa_file_read(pb[0..<pn], c[0].keymap[0..<81918]);
+    if n > 0 {
+      c[0].nkeymap = n;
+      c[0].keymap[n] = 0;
+      return;
+    }
+  }
+  fallback := "xkb_keymap {\nxkb_keycodes \"evdev\" { minimum = 8; maximum = 255; <ESC> = 9; <AE01> = 10; <AD01> = 24; <RTRN> = 36; <SPCE> = 65; };\nxkb_types \"complete\" { type \"ONE_LEVEL\" { modifiers = none; }; };\nxkb_compatibility \"complete\" { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods); }; };\nxkb_symbols \"pc\" { key <ESC> { [ Escape ] }; key <AE01> { [ 1 ] }; key <AD01> { [ q ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; };\n};\n";
+  n := c_str_buf(fallback, c[0].keymap[0..<81918]);
+  c[0].nkeymap = n;
+  c[0].keymap[n] = 0;
+}
 
 comp_init :: (c: [] Comp) {
   c[0] = Comp.{
@@ -347,11 +604,14 @@ comp_init :: (c: [] Comp) {
     drm_master = true,
     focused_surf = -1,
     next_rev = 1,
-    serial = 1
+    serial = 1,
+    xw_client = -1,
+    xw_display = -1
   };
   for i: 0..<256 { c[0].win_surf[i] = -1; }
   wm_new(c[0].wm[..]);
   dma_pool_init(c[0].dma[..]);
+  comp_load_default_keymap(c, "");
 }
 
 comp_sync_wm_screens :: (c: [] Comp) {
@@ -412,6 +672,8 @@ comp_create_surface :: (
     wl_id = wl_id,
     win_id = win_id,
     revision = rev,
+    pend_buf = -1,
+    cur_buf = -1,
     dma_slot = -1,
     dma_gen = 0,
     is_xwayland = is_xwayland,
@@ -423,7 +685,6 @@ comp_create_surface :: (
   c[0].surfs[s_idx].nt = c_str_buf(title, c[0].surfs[s_idx].title[..]);
   c[0].win_surf[win_id] = s_idx;
   c[0].focused_surf = s_idx;
-  // Focus changed to new surface -> instant auto-release of any prior desk-control-v2 lease!
   _ = dc_on_focus_change(c[0].ctrl[..], s_idx);
   sc_damage_rect(c[0].top[..], 0, 0, c[0].top[0].bbox_w, c[0].top[0].bbox_h);
   return s_idx;
@@ -467,7 +728,6 @@ comp_vt_switch_event :: (c: [] Comp, ev: VtEvent, target_vt: int) -> VtOutcome {
 // Physical keyboard event handler enforcing #authority escape hatches FIRST (never blocked by desk-control-v2!).
 comp_handle_phys_key :: (c: [] Comp, keycode: int, down: bool, now_ms: int) -> EscapeAction {
   if keycode < 1 || keycode >= 256 { return EscapeAction.none; }
-  // Any physical user input immediately revokes an active desk-control-v2 lease!
   _ = dc_on_physical_input(c[0].ctrl[..]);
 
   c[0].phys_keys[keycode] = down;
@@ -505,30 +765,187 @@ comp_handle_phys_key :: (c: [] Comp, keycode: int, down: bool, now_ms: int) -> E
 
 // ---- Wayland client protocol dispatch ----
 
+comp_wl_take_fd :: (c: [] Comp, ci: int) -> int {
+  if c[0].clients[ci].nfd <= 0 { return -1; }
+  fd := c[0].clients[ci].fds[0];
+  for i: 0..<(c[0].clients[ci].nfd - 1) {
+    c[0].clients[ci].fds[i] = c[0].clients[ci].fds[i + 1];
+  }
+  c[0].clients[ci].nfd -= 1;
+  return fd;
+}
+
+comp_wl_find_buf :: (c: Comp, ci: int, wl_id: int) -> int {
+  if wl_id >= WL_DMA_SERVER_BASE && wl_id < WL_DMA_SERVER_BASE + COMP_BUFS {
+    idx := wl_id - WL_DMA_SERVER_BASE;
+    if c.bufs[idx].used && c.bufs[idx].client == ci && c.bufs[idx].wl_id == wl_id { return idx; }
+    return -1;
+  }
+  if wl_id > 0 && wl_id < COMP_OBJS && c.clients[ci].objs[wl_id].kind == WK_BUFFER {
+    idx := c.clients[ci].objs[wl_id].ref;
+    if idx >= 0 && idx < COMP_BUFS && c.bufs[idx].used { return idx; }
+  }
+  return -1;
+}
+
+comp_wl_free_buf :: (c: [] Comp, bi: int) {
+  if bi < 0 || bi >= COMP_BUFS || !c[0].bufs[bi].used { return; }
+  for s: 0..<COMP_SURFS {
+    if c[0].surfs[s].used {
+      if c[0].surfs[s].cur_buf == bi { c[0].surfs[s].cur_buf = -1; }
+      if c[0].surfs[s].pend_buf == bi { c[0].surfs[s].pend_buf = -1; }
+    }
+  }
+  if c[0].bufs[bi].is_dmabuf {
+    if c[0].bufs[bi].gpu_slot >= 0 { _ = oa_gpu_drop(c[0].bufs[bi].gpu_slot); }
+    if c[0].bufs[bi].dma_slot >= 0 { _ = dma_drop_buffer(c[0].dma[..], c[0].bufs[bi].dma_slot); }
+  }
+  c[0].bufs[bi].used = false;
+}
+
+comp_wl_drop_client :: (c: [] Comp, ci: int) {
+  for i: 0..<COMP_PARAMS {
+    if c[0].params[i].used && c[0].params[i].client == ci {
+      if c[0].params[i].fd >= 0 { _ = oa_wl_close_fd(c[0].params[i].fd); }
+      c[0].params[i].used = false;
+    }
+  }
+  for i: 0..<COMP_BUFS {
+    if c[0].bufs[i].used && c[0].bufs[i].client == ci { comp_wl_free_buf(c, i); }
+  }
+  for i: 0..<COMP_POOLS {
+    if c[0].pools[i].used && c[0].pools[i].client == ci {
+      if c[0].pools[i].fd >= 0 { _ = oa_wl_close_fd(c[0].pools[i].fd); }
+      c[0].pools[i].used = false;
+    }
+  }
+  for i: 0..<c[0].clients[ci].nfd {
+    _ = oa_wl_close_fd(c[0].clients[ci].fds[i]);
+  }
+  _ = oa_wl_hangup(c[0].clients[ci].h);
+  c[0].clients[ci].used = false;
+}
+
+comp_wl_dmabuf_create :: (c: [] Comp, ci: int, obj_id: int, p_idx: int, op: int, payload: [] u8) {
+  h := c[0].clients[ci].h;
+  q := c[0].params[p_idx];
+  if q.consumed || !q.has_plane {
+    if op == 2 {
+      m: [12] u8;
+      _ = wl_wr32(m[..], 0, obj_id);
+      _ = wl_wr32(m[..], 4, (8 << 16) | 1); // failed
+      _ = oa_wl_send(h, m[0..<8], -1);
+    }
+    return;
+  }
+  off := ifx op == 3 then 4 else 0;
+  if payload.count < off + 16 { return; }
+  new_id := ifx op == 3 then wl_rd32(payload, 0) else 0;
+  w := wl_rd32(payload, off);
+  hgt := wl_rd32(payload, off + 4);
+  fmt := wl_rd32(payload, off + 8);
+  flags := wl_rd32(payload, off + 12);
+  c[0].params[p_idx].consumed = true;
+
+  fd := q.fd;
+  c[0].params[p_idx].fd = -1;
+
+  // Allocate buffer slot
+  b_idx := -1;
+  for i: 0..<COMP_BUFS {
+    if !c[0].bufs[i].used { b_idx = i; break; }
+  }
+  gpu_slot := ifx b_idx >= 0 then oa_gpu_import_dmabuf(fd, w, hgt, q.stride, q.offset, fmt, q.mod_hi, q.mod_lo) else -1;
+  if gpu_slot >= 0 { _ = oa_gpu_wait_fence(gpu_slot); }
+
+  is_vg := c[0].clients[ci].is_virtio_guest;
+  vm_id := ifx is_vg then (ifx c[0].clients[ci].virtio_vm_id > 0 then c[0].clients[ci].virtio_vm_id else 1) else 0;
+  res_id := 0;
+  if is_vg {
+    c[0].clients[ci].virtio_res_seq += 1;
+    res_id = c[0].clients[ci].virtio_res_seq;
+  }
+  origin := ifx is_vg then BufferOrigin.virtio_gpu else BufferOrigin.dmabuf;
+
+  dma_slot := -1;
+  if gpu_slot >= 0 {
+    dma_slot = dma_import_buffer(
+      c[0].dma[..], origin, vm_id, res_id, fd,
+      w, hgt, q.stride, q.offset, fmt, flags,
+      q.mod_hi, q.mod_lo, true, true
+    );
+  }
+  if fd >= 0 { _ = oa_wl_close_fd(fd); }
+
+  if b_idx < 0 || gpu_slot < 0 || dma_slot < 0 {
+    if gpu_slot >= 0 { _ = oa_gpu_drop(gpu_slot); }
+    if dma_slot >= 0 { _ = dma_drop_buffer(c[0].dma[..], dma_slot); }
+    if op == 2 {
+      m: [12] u8;
+      _ = wl_wr32(m[..], 0, obj_id);
+      _ = wl_wr32(m[..], 4, (8 << 16) | 1); // zwp_linux_buffer_params_v1.failed
+      _ = oa_wl_send(h, m[0..<8], -1);
+    }
+    return;
+  }
+
+  if is_vg { c[0].virtio_gpu_imports += 1; }
+  if op == 2 {
+    new_id = WL_DMA_SERVER_BASE + b_idx;
+  } else if new_id > 0 && new_id < COMP_OBJS {
+    c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_BUFFER, ref = b_idx, ver = 1 };
+  }
+  c[0].bufs[b_idx] = WlBuf.{
+    used = true, client = ci, wl_id = new_id,
+    is_dmabuf = true, dma_slot = dma_slot,
+    dma_gen = c[0].dma[0].slots[dma_slot].generation,
+    gpu_slot = gpu_slot, w = w, h = hgt
+  };
+  if op == 2 {
+    m: [16] u8;
+    _ = wl_wr32(m[..], 0, obj_id);
+    _ = wl_wr32(m[..], 4, (12 << 16) | 0); // zwp_linux_buffer_params_v1.created(buffer)
+    _ = wl_wr32(m[..], 8, new_id);
+    _ = oa_wl_send(h, m[0..<12], -1);
+  }
+}
+
 comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] u8) {
-  if obj_id <= 0 || obj_id >= COMP_OBJS { return; }
-  obj := c[0].clients[ci].objs[obj_id];
   h := c[0].clients[ci].h;
   c[0].wl_messages_handled += 1;
 
+  // Handle server-allocated DMABUF wl_buffer destroy (op 0)
+  if obj_id >= WL_DMA_SERVER_BASE && obj_id < WL_DMA_SERVER_BASE + COMP_BUFS {
+    if op == 0 {
+      b_idx := obj_id - WL_DMA_SERVER_BASE;
+      if c[0].bufs[b_idx].used && c[0].bufs[b_idx].client == ci {
+        comp_wl_free_buf(c, b_idx);
+      }
+    }
+    return;
+  }
+
+  if obj_id <= 0 || obj_id >= COMP_OBJS { return; }
+  obj := c[0].clients[ci].objs[obj_id];
+
   if obj.kind == WK_DISPLAY {
     if op == 0 && payload.count >= 4 {
-      // wl_display.sync(callback)
       cb := wl_rd32(payload, 0);
       wl_send_done(h, cb, c[0].serial);
       c[0].serial += 1;
     } else if op == 1 && payload.count >= 4 {
-      // wl_display.get_registry(registry)
       reg := wl_rd32(payload, 0);
       if reg > 0 && reg < COMP_OBJS {
-        c[0].clients[ci].objs[reg] = WlObj.{ kind = WK_REGISTRY };
+        c[0].clients[ci].objs[reg] = WlObj.{ kind = WK_REGISTRY, ver = 1 };
         c[0].clients[ci].registry_id = reg;
-        wl_send_global(h, reg, WG_COMPOSITOR, "wl_compositor", 5);
+        wl_send_global(h, reg, WG_COMPOSITOR, "wl_compositor", 4);
         wl_send_global(h, reg, WG_SHM, "wl_shm", 1);
-        wl_send_global(h, reg, WG_WM_BASE, "xdg_wm_base", 3);
+        wl_send_global(h, reg, WG_WM_BASE, "xdg_wm_base", 2);
         wl_send_global(h, reg, WG_DMABUF, "zwp_linux_dmabuf_v1", 4);
-        wl_send_global(h, reg, WG_SEAT, "wl_seat", 7);
+        wl_send_global(h, reg, WG_SEAT, "wl_seat", 5);
         wl_send_global(h, reg, WG_DDM, "wl_data_device_manager", 3);
+        wl_send_global(h, reg, WG_SUBCOMP, "wl_subcompositor", 1);
+        wl_send_global(h, reg, WG_DECOMGR, "zxdg_decoration_manager_v1", 1);
         for i: 0..<c[0].top[0].nheads {
           wl_send_global(h, reg, WG_OUTPUT_BASE + i, "wl_output", 4);
         }
@@ -542,109 +959,498 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
     name := wl_rd32(payload, 0);
     slen := wl_rd32(payload, 4);
     padded := ((slen + 3) / 4) * 4;
-    id_off := 8 + padded + 4;
+    ver_off := 8 + padded;
+    id_off := ver_off + 4;
     if id_off + 4 <= payload.count {
+      ver := wl_rd32(payload, ver_off);
       new_id := wl_rd32(payload, id_off);
       if new_id > 0 && new_id < COMP_OBJS {
-        if name == WG_COMPOSITOR { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_COMPOSITOR }; }
-        else if name == WG_SHM { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_SHM }; }
-        else if name == WG_WM_BASE { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_WM_BASE }; }
-        else if name == WG_DMABUF { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_DMABUF }; }
-        else if name == WG_SEAT { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_SEAT }; }
-        else if name == WG_DDM { c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_DDM }; }
-        else if name >= WG_OUTPUT_BASE && name < WG_OUTPUT_BASE + c[0].top[0].nheads {
+        if name == WG_COMPOSITOR {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_COMPOSITOR, ver = ver };
+        } else if name == WG_SHM {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_SHM, ver = ver };
+          // Advertise ARGB8888 (0) and XRGB8888 (1) immediately (required by foot & Xwayland!)
+          m: [24] u8;
+          _ = wl_wr32(m[..], 0, new_id);
+          _ = wl_wr32(m[..], 4, (12 << 16) | 0);
+          _ = wl_wr32(m[..], 8, 0);
+          _ = wl_wr32(m[..], 12, new_id);
+          _ = wl_wr32(m[..], 16, (12 << 16) | 0);
+          _ = wl_wr32(m[..], 20, 1);
+          _ = oa_wl_send(h, m[0..<24], -1);
+        } else if name == WG_WM_BASE {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_WM_BASE, ver = ver };
+        } else if name == WG_DMABUF {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_DMABUF, ver = ver };
+          if ver < 4 {
+            nf := oa_gpu_format_count();
+            for fi: 0..<nf {
+              fmt := oa_gpu_format(fi, 0);
+              mf: [16] u8;
+              _ = wl_wr32(mf[..], 0, new_id);
+              _ = wl_wr32(mf[..], 4, (12 << 16) | 0); // format
+              _ = wl_wr32(mf[..], 8, fmt);
+              _ = oa_wl_send(h, mf[0..<12], -1);
+              if ver >= 3 {
+                mm: [24] u8;
+                _ = wl_wr32(mm[..], 0, new_id);
+                _ = wl_wr32(mm[..], 4, (20 << 16) | 1); // modifier
+                _ = wl_wr32(mm[..], 8, fmt);
+                _ = wl_wr32(mm[..], 12, oa_gpu_format(fi, 1));
+                _ = wl_wr32(mm[..], 16, oa_gpu_format(fi, 2));
+                _ = oa_wl_send(h, mm[0..<20], -1);
+              }
+            }
+          }
+        } else if name == WG_SEAT {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_SEAT, ver = ver };
+          // wl_seat.capabilities(pointer|keyboard = 3) + name("seat0")
+          mc: [16] u8;
+          _ = wl_wr32(mc[..], 0, new_id);
+          _ = wl_wr32(mc[..], 4, (12 << 16) | 0);
+          _ = wl_wr32(mc[..], 8, 3);
+          _ = oa_wl_send(h, mc[0..<12], -1);
+          if ver >= 2 {
+            mn: [32] u8;
+            nn := wl_wr32(mn[..], 0, new_id);
+            nn = wl_wr32(mn[..], nn, 0);
+            nn = wl_wr_str(mn[..], nn, "seat0");
+            _ = wl_wr32(mn[..], 4, (nn << 16) | 1);
+            _ = oa_wl_send(h, mn[0..<nn], -1);
+          }
+        } else if name == WG_DDM {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_DDM, ver = ver };
+        } else if name == WG_SUBCOMP {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_SUBCOMP, ver = ver };
+        } else if name == WG_DECOMGR {
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_DECOMGR, ver = ver };
+        } else if name >= WG_OUTPUT_BASE && name < WG_OUTPUT_BASE + c[0].top[0].nheads {
           hi := name - WG_OUTPUT_BASE;
-          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_OUTPUT, ref = hi };
-          wl_send_output_info(c, h, new_id, hi);
+          c[0].clients[ci].objs[new_id] = WlObj.{ kind = WK_OUTPUT, ref = hi, ver = ver };
+          wl_send_output_info(c, h, new_id, hi, ver);
         }
       }
     }
     return;
   }
 
-  if obj.kind == WK_COMPOSITOR && op == 0 && payload.count >= 4 {
-    // wl_compositor.create_surface(id)
-    sid := wl_rd32(payload, 0);
-    if sid > 0 && sid < COMP_OBJS {
-      s_idx := comp_create_surface(c, ci, sid, 1280, 720, false, false, "wl-client");
-      if s_idx >= 0 {
-        c[0].clients[ci].objs[sid] = WlObj.{ kind = WK_SURFACE, ref = s_idx };
+  if obj.kind == WK_COMPOSITOR {
+    if op == 0 && payload.count >= 4 {
+      sid := wl_rd32(payload, 0);
+      if sid > 0 && sid < COMP_OBJS {
+        is_xw := c[0].xw_client == ci;
+        s_idx := comp_create_surface(c, ci, sid, 1280, 720, is_xw, c[0].clients[ci].is_virtio_guest, ifx is_xw then "xwayland" else "wl-client");
+        if s_idx >= 0 {
+          c[0].clients[ci].objs[sid] = WlObj.{ kind = WK_SURFACE, ref = s_idx, ver = obj.ver };
+        }
+      }
+    } else if op == 1 && payload.count >= 4 {
+      rid := wl_rd32(payload, 0);
+      if rid > 0 && rid < COMP_OBJS {
+        c[0].clients[ci].objs[rid] = WlObj.{ kind = WK_REGION, ver = obj.ver };
       }
     }
     return;
   }
 
-  if obj.kind == WK_WM_BASE && op == 2 && payload.count >= 8 {
-    // xdg_wm_base.get_xdg_surface(id, surface)
-    xid := wl_rd32(payload, 0);
-    sid := wl_rd32(payload, 4);
-    if xid > 0 && xid < COMP_OBJS && sid > 0 && sid < COMP_OBJS {
-      c[0].clients[ci].objs[xid] = WlObj.{ kind = WK_XDG_SURF, ref = c[0].clients[ci].objs[sid].ref };
+  if obj.kind == WK_SHM && op == 0 && payload.count >= 8 {
+    // wl_shm.create_pool(id, size) + fd
+    pid := wl_rd32(payload, 0);
+    sz := wl_rd32(payload, 4);
+    fd := comp_wl_take_fd(c, ci);
+    p_idx := -1;
+    for i: 0..<COMP_POOLS {
+      if !c[0].pools[i].used { p_idx = i; break; }
+    }
+    if p_idx >= 0 && pid > 0 && pid < COMP_OBJS {
+      c[0].pools[p_idx] = WlPool.{ used = true, client = ci, fd = fd, size = sz };
+      c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POOL, ref = p_idx, ver = 1 };
+    } else if fd >= 0 {
+      _ = oa_wl_close_fd(fd);
     }
     return;
   }
 
-  if obj.kind == WK_XDG_SURF && op == 1 && payload.count >= 4 {
-    // xdg_surface.get_toplevel(id)
-    tid := wl_rd32(payload, 0);
-    if tid > 0 && tid < COMP_OBJS {
-      c[0].clients[ci].objs[tid] = WlObj.{ kind = WK_TOPLEVEL, ref = obj.ref };
-      // Send xdg_surface.configure(serial)
-      m: [16] u8;
-      _ = wl_wr32(m[..], 0, obj_id);
-      _ = wl_wr32(m[..], 4, (12 << 16) | 0);
-      _ = wl_wr32(m[..], 8, c[0].serial);
-      c[0].serial += 1;
-      _ = oa_wl_send(h, m[0..<12], -1);
+  if obj.kind == WK_POOL {
+    p_idx := obj.ref;
+    if op == 0 && payload.count >= 24 {
+      // wl_shm_pool.create_buffer(id, offset, w, h, stride, fmt)
+      bid := wl_rd32(payload, 0);
+      w := wl_rd32(payload, 8);
+      hgt := wl_rd32(payload, 12);
+      b_idx := -1;
+      for i: 0..<COMP_BUFS {
+        if !c[0].bufs[i].used { b_idx = i; break; }
+      }
+      if b_idx >= 0 && bid > 0 && bid < COMP_OBJS {
+        c[0].bufs[b_idx] = WlBuf.{ used = true, client = ci, wl_id = bid, is_dmabuf = false, dma_slot = -1, gpu_slot = -1, w = w, h = hgt };
+        c[0].clients[ci].objs[bid] = WlObj.{ kind = WK_BUFFER, ref = b_idx, ver = 1 };
+      }
+    } else if op == 1 {
+      // destroy
+      if p_idx >= 0 && p_idx < COMP_POOLS && c[0].pools[p_idx].used {
+        if c[0].pools[p_idx].fd >= 0 { _ = oa_wl_close_fd(c[0].pools[p_idx].fd); }
+        c[0].pools[p_idx].used = false;
+      }
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 2 && payload.count >= 4 {
+      if p_idx >= 0 && p_idx < COMP_POOLS && c[0].pools[p_idx].used {
+        c[0].pools[p_idx].size = wl_rd32(payload, 0);
+      }
     }
     return;
   }
 
-  if obj.kind == WK_SURFACE && op == 6 {
-    // wl_surface.commit: mark head damage & present zero-copy if backed by #lease DMABUF
+  if obj.kind == WK_BUFFER {
+    if op == 0 {
+      comp_wl_free_buf(c, obj.ref);
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    }
+    return;
+  }
+
+  if obj.kind == WK_DMABUF {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 4 {
+      pid := wl_rd32(payload, 0);
+      p_idx := -1;
+      for i: 0..<COMP_PARAMS {
+        if !c[0].params[i].used { p_idx = i; break; }
+      }
+      if p_idx >= 0 && pid > 0 && pid < COMP_OBJS {
+        c[0].params[p_idx] = WlParams.{ used = true, client = ci, fd = -1 };
+        c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_PARAMS, ref = p_idx, ver = obj.ver };
+      }
+    } else if (op == 2 && payload.count >= 4) || (op == 3 && payload.count >= 8) {
+      fid := wl_rd32(payload, 0);
+      if fid > 0 && fid < COMP_OBJS {
+        c[0].clients[ci].objs[fid] = WlObj.{ kind = WK_FEEDBACK, ver = 4 };
+        wl_send_dmabuf_feedback(h, fid);
+      }
+    }
+    return;
+  }
+
+  if obj.kind == WK_PARAMS {
+    p_idx := obj.ref;
+    if p_idx < 0 || p_idx >= COMP_PARAMS || !c[0].params[p_idx].used { return; }
+    if op == 0 {
+      if c[0].params[p_idx].fd >= 0 { _ = oa_wl_close_fd(c[0].params[p_idx].fd); }
+      c[0].params[p_idx].used = false;
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 20 {
+      // add(plane_idx, offset, stride, mod_hi, mod_lo) + fd
+      fd := comp_wl_take_fd(c, ci);
+      plane := wl_rd32(payload, 0);
+      if plane == 0 && !c[0].params[p_idx].has_plane && fd >= 0 {
+        c[0].params[p_idx].fd = fd;
+        c[0].params[p_idx].has_plane = true;
+        c[0].params[p_idx].offset = wl_rd32(payload, 4);
+        c[0].params[p_idx].stride = wl_rd32(payload, 8);
+        c[0].params[p_idx].mod_hi = wl_rd32(payload, 12);
+        c[0].params[p_idx].mod_lo = wl_rd32(payload, 16);
+      } else if fd >= 0 {
+        _ = oa_wl_close_fd(fd);
+      }
+    } else if op == 2 || op == 3 {
+      comp_wl_dmabuf_create(c, ci, obj_id, p_idx, op, payload);
+    }
+    return;
+  }
+
+  if obj.kind == WK_FEEDBACK {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    }
+    return;
+  }
+
+  if obj.kind == WK_WM_BASE {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 4 {
+      pid := wl_rd32(payload, 0);
+      if pid > 0 && pid < COMP_OBJS { c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POSITIONER, ver = obj.ver }; }
+    } else if op == 2 && payload.count >= 8 {
+      xid := wl_rd32(payload, 0);
+      sid := wl_rd32(payload, 4);
+      if xid > 0 && xid < COMP_OBJS && sid > 0 && sid < COMP_OBJS {
+        s_idx := c[0].clients[ci].objs[sid].ref;
+        c[0].clients[ci].objs[xid] = WlObj.{ kind = WK_XDG_SURF, ref = s_idx, ver = obj.ver };
+        if s_idx >= 0 && s_idx < COMP_SURFS { c[0].surfs[s_idx].xdg_id = xid; }
+      }
+    }
+    return;
+  }
+
+  if obj.kind == WK_XDG_SURF {
     s_idx := obj.ref;
-    if s_idx >= 0 && s_idx < COMP_SURFS && c[0].surfs[s_idx].used {
-      ds := c[0].surfs[s_idx].dma_slot;
-      if ds >= 0 {
-        _ = dma_present_zero_copy(c[0].dma[..], ds, c[0].surfs[s_idx].dma_gen);
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 4 {
+      tid := wl_rd32(payload, 0);
+      if tid > 0 && tid < COMP_OBJS {
+        c[0].clients[ci].objs[tid] = WlObj.{ kind = WK_TOPLEVEL, ref = s_idx, ver = obj.ver };
+        if s_idx >= 0 && s_idx < COMP_SURFS {
+          c[0].surfs[s_idx].top_id = tid;
+          c[0].surfs[s_idx].configured = true;
+        }
+        wl_send_xdg_configure(c, h, obj_id, tid, 1080, 960);
+      }
+    } else if op == 2 && payload.count >= 4 {
+      pid := wl_rd32(payload, 0);
+      if pid > 0 && pid < COMP_OBJS { c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POPUP, ref = s_idx, ver = obj.ver }; }
+    }
+    return;
+  }
+
+  if obj.kind == WK_TOPLEVEL {
+    s_idx := obj.ref;
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if (op == 2 || op == 3) && payload.count >= 4 {
+      // set_title (op 2) / set_app_id (op 3)
+      sl := wl_rd32(payload, 0);
+      n := ifx sl > 1 then sl - 1 else 0;
+      if n > 63 { n = 63; }
+      if 4 + n <= payload.count && s_idx >= 0 && s_idx < COMP_SURFS {
+        if op == 2 {
+          for i: 0..<n { c[0].surfs[s_idx].title[i] = payload[4 + i]; }
+          c[0].surfs[s_idx].nt = n;
+        } else {
+          for i: 0..<n { c[0].surfs[s_idx].app_id[i] = payload[4 + i]; }
+          c[0].surfs[s_idx].na = n;
+          app := cast(string) c[0].surfs[s_idx].app_id[0..<n];
+          if c_starts_with(app, "virtio-gpu") {
+            c[0].surfs[s_idx].is_virtio_gpu = true;
+            c[0].clients[ci].is_virtio_guest = true;
+            c[0].clients[ci].virtio_vm_id = 1;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if obj.kind == WK_DECOMGR {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 8 {
+      did := wl_rd32(payload, 0);
+      if did > 0 && did < COMP_OBJS {
+        c[0].clients[ci].objs[did] = WlObj.{ kind = WK_DECO, ver = 1 };
+        // zxdg_toplevel_decoration_v1.configure(SERVER_SIDE = 2)
+        md: [16] u8;
+        _ = wl_wr32(md[..], 0, did);
+        _ = wl_wr32(md[..], 4, (12 << 16) | 0);
+        _ = wl_wr32(md[..], 8, 2);
+        _ = oa_wl_send(h, md[0..<12], -1);
+      }
+    }
+    return;
+  }
+
+  if obj.kind == WK_DECO {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 || op == 2 {
+      md: [16] u8;
+      _ = wl_wr32(md[..], 0, obj_id);
+      _ = wl_wr32(md[..], 4, (12 << 16) | 0);
+      _ = wl_wr32(md[..], 8, 2);
+      _ = oa_wl_send(h, md[0..<12], -1);
+    }
+    return;
+  }
+
+  if obj.kind == WK_SURFACE {
+    s_idx := obj.ref;
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+      return;
+    }
+    if s_idx < 0 || s_idx >= COMP_SURFS || !c[0].surfs[s_idx].used { return; }
+    if op == 1 && payload.count >= 12 {
+      // wl_surface.attach(buffer, x, y)
+      bid := wl_rd32(payload, 0);
+      bi := ifx bid != 0 then comp_wl_find_buf(c[0], ci, bid) else -1;
+      c[0].surfs[s_idx].pend_buf = bi;
+      c[0].surfs[s_idx].pend_set = true;
+    } else if op == 3 && payload.count >= 4 {
+      // wl_surface.frame(callback)
+      cb := wl_rd32(payload, 0);
+      if cb > 0 && cb < COMP_OBJS {
+        c[0].clients[ci].objs[cb] = WlObj.{ kind = WK_CALLBACK, ver = 1 };
+        c[0].surfs[s_idx].frame_cb = cb;
+        c[0].surfs[s_idx].has_frame_cb = true;
+      }
+    } else if op == 6 {
+      // wl_surface.commit: promote pending buffer, present zero-copy (#lease) or SHM, fire frame cb!
+      if c[0].surfs[s_idx].pend_set {
+        old := c[0].surfs[s_idx].cur_buf;
+        cur := c[0].surfs[s_idx].pend_buf;
+        c[0].surfs[s_idx].cur_buf = cur;
+        c[0].surfs[s_idx].pend_set = false;
+        if old >= 0 && old != cur && old < COMP_BUFS && c[0].bufs[old].used {
+          wl_send_buf_release(h, c[0].bufs[old].wl_id);
+        }
+        if cur >= 0 && cur < COMP_BUFS && c[0].bufs[cur].used {
+          b := c[0].bufs[cur];
+          c[0].surfs[s_idx].w = b.w;
+          c[0].surfs[s_idx].h = b.h;
+          c[0].surfs[s_idx].mapped = true;
+          c[0].wl_commits += 1;
+          if b.is_dmabuf {
+            c[0].dmabuf_commits += 1;
+            c[0].surfs[s_idx].dma_slot = b.dma_slot;
+            c[0].surfs[s_idx].dma_gen = b.dma_gen;
+            _ = dma_present_zero_copy(c[0].dma[..], b.dma_slot, b.dma_gen);
+            _ = oa_gpu_present_zero_copy(b.gpu_slot, -1);
+          } else {
+            c[0].shm_commits += 1;
+            if c[0].use_screen && c[0].drm_master {
+              nh := oa_drm_head_count();
+              for hi: 0..<nh { _ = oa_drm_present_head(hi); }
+            }
+            wl_send_buf_release(h, b.wl_id);
+          }
+        }
+      } else {
+        ds := c[0].surfs[s_idx].dma_slot;
+        if ds >= 0 {
+          _ = dma_present_zero_copy(c[0].dma[..], ds, c[0].surfs[s_idx].dma_gen);
+        }
+      }
+      if c[0].surfs[s_idx].xdg_id > 0 && c[0].surfs[s_idx].top_id > 0 && !c[0].surfs[s_idx].configured {
+        c[0].surfs[s_idx].configured = true;
+        wl_send_xdg_configure(c, h, c[0].surfs[s_idx].xdg_id, c[0].surfs[s_idx].top_id, 1080, 960);
+      }
+      if c[0].surfs[s_idx].has_frame_cb {
+        cb := c[0].surfs[s_idx].frame_cb;
+        c[0].surfs[s_idx].has_frame_cb = false;
+        wl_send_done(h, cb, oa_now_ms() & 2147483647);
       }
       sc_damage_rect(c[0].top[..], 0, 0, c[0].surfs[s_idx].w, c[0].surfs[s_idx].h);
     }
     return;
   }
 
-  if obj.kind == WK_DMABUF && op == 1 && payload.count >= 4 {
-    // zwp_linux_dmabuf_v1.create_params(params_id)
-    pid := wl_rd32(payload, 0);
-    if pid > 0 && pid < COMP_OBJS {
-      c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_PARAMS, ref = -1 };
+  if obj.kind == WK_SEAT {
+    if op == 0 && payload.count >= 4 {
+      pid := wl_rd32(payload, 0);
+      if pid > 0 && pid < COMP_OBJS {
+        c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POINTER, ver = obj.ver };
+        c[0].clients[ci].ptr_id = pid;
+      }
+    } else if op == 1 && payload.count >= 4 {
+      kid := wl_rd32(payload, 0);
+      if kid > 0 && kid < COMP_OBJS {
+        c[0].clients[ci].objs[kid] = WlObj.{ kind = WK_KEYBOARD, ver = obj.ver };
+        c[0].clients[ci].kbd_id = kid;
+        // Send XKB keymap memfd + repeat_info (required by foot & Xwayland!)
+        km_len := c[0].nkeymap + 1;
+        fd := oa_wl_memfd(c[0].keymap[0..<km_len]);
+        if fd >= 0 {
+          mk: [20] u8;
+          _ = wl_wr32(mk[..], 0, kid);
+          _ = wl_wr32(mk[..], 4, (16 << 16) | 0); // wl_keyboard.keymap (op 0)
+          _ = wl_wr32(mk[..], 8, 1); // XKB_V1
+          _ = wl_wr32(mk[..], 12, km_len);
+          _ = oa_wl_send(h, mk[0..<16], fd);
+          _ = oa_wl_close_fd(fd);
+        }
+        if obj.ver >= 4 {
+          mr: [20] u8;
+          _ = wl_wr32(mr[..], 0, kid);
+          _ = wl_wr32(mr[..], 4, (16 << 16) | 5); // wl_keyboard.repeat_info (op 5)
+          _ = wl_wr32(mr[..], 8, 25);
+          _ = wl_wr32(mr[..], 12, 600);
+          _ = oa_wl_send(h, mr[0..<16], -1);
+        }
+      }
+    } else if op == 2 && payload.count >= 4 {
+      tid := wl_rd32(payload, 0);
+      if tid > 0 && tid < COMP_OBJS { c[0].clients[ci].objs[tid] = WlObj.{ kind = WK_TOUCH, ver = obj.ver }; }
+    } else if op == 3 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
     }
     return;
   }
 
-  if obj.kind == WK_SEAT {
-    if op == 1 && payload.count >= 4 {
-      kid := wl_rd32(payload, 0);
-      if kid > 0 && kid < COMP_OBJS {
-        c[0].clients[ci].objs[kid] = WlObj.{ kind = WK_KEYBOARD };
-        c[0].clients[ci].kbd_id = kid;
-      }
-    } else if op == 0 && payload.count >= 4 {
-      pid := wl_rd32(payload, 0);
-      if pid > 0 && pid < COMP_OBJS {
-        c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POINTER };
-        c[0].clients[ci].ptr_id = pid;
-      }
+  if obj.kind == WK_DDM {
+    if op == 0 && payload.count >= 4 {
+      id := wl_rd32(payload, 0);
+      if id > 0 && id < COMP_OBJS { c[0].clients[ci].objs[id] = WlObj.{ kind = WK_DSOURCE, ver = obj.ver }; }
+    } else if op == 1 && payload.count >= 8 {
+      id := wl_rd32(payload, 0);
+      if id > 0 && id < COMP_OBJS { c[0].clients[ci].objs[id] = WlObj.{ kind = WK_DDEV, ver = obj.ver }; }
     }
+    return;
+  }
+
+  if obj.kind == WK_SUBCOMP {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 12 {
+      id := wl_rd32(payload, 0);
+      if id > 0 && id < COMP_OBJS { c[0].clients[ci].objs[id] = WlObj.{ kind = WK_SUBSURF, ver = 1 }; }
+    }
+    return;
+  }
+
+  if obj.kind == WK_REGION || obj.kind == WK_CALLBACK || obj.kind == WK_POSITIONER || obj.kind == WK_POPUP || obj.kind == WK_SUBSURF || obj.kind == WK_KEYBOARD || obj.kind == WK_TOUCH || obj.kind == WK_OUTPUT {
+    if op == 0 {
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    }
+    return;
+  }
+
+  if obj.kind == WK_POINTER && op == 1 {
+    c[0].clients[ci].objs[obj_id] = WlObj.{};
+    wl_send_delete_id(h, obj_id);
+    return;
+  }
+  if obj.kind == WK_DDEV && op == 2 {
+    c[0].clients[ci].objs[obj_id] = WlObj.{};
+    wl_send_delete_id(h, obj_id);
+    return;
+  }
+  if obj.kind == WK_DSOURCE && op == 1 {
+    c[0].clients[ci].objs[obj_id] = WlObj.{};
+    wl_send_delete_id(h, obj_id);
   }
 }
 
 comp_wl_pump_client :: (c: [] Comp, ci: int) {
   tmp: [4096] u8;
   n := oa_wl_recv(c[0].clients[ci].h, tmp[..]);
+  nf := oa_wl_fd_count();
+  for fi: 0..<nf {
+    fd := oa_wl_fd(fi);
+    if c[0].clients[ci].nfd < 32 {
+      c[0].clients[ci].fds[c[0].clients[ci].nfd] = fd;
+      c[0].clients[ci].nfd += 1;
+    } else if fd >= 0 {
+      _ = oa_wl_close_fd(fd);
+    }
+  }
   if n < 0 {
-    _ = oa_wl_hangup(c[0].clients[ci].h);
-    c[0].clients[ci].used = false;
+    comp_wl_drop_client(c, ci);
     return;
   }
   if n == 0 { return; }
@@ -663,6 +1469,7 @@ comp_wl_pump_client :: (c: [] Comp, ci: int) {
     if sz < 8 || sz > 4096 { break; }
     if off + sz > c[0].clients[ci].nin { break; }
     comp_wl_dispatch_msg(c, ci, obj_id, op, c[0].clients[ci].inb[off + 8..<off + sz]);
+    if !c[0].clients[ci].used { return; }
     off += sz;
   }
   if off > 0 {
@@ -670,6 +1477,167 @@ comp_wl_pump_client :: (c: [] Comp, ci: int) {
     for i: 0..<rem { c[0].clients[ci].inb[i] = c[0].clients[ci].inb[off + i]; }
     c[0].clients[ci].nin = rem;
   }
+}
+
+// ---- Rootless Xwayland -wm driver (uses xwm.coax!) ----
+
+comp_xw_atom_name :: (i: int) -> string {
+  if i == 0 { return "WL_SURFACE_ID"; }
+  if i == 1 { return "WM_PROTOCOLS"; }
+  if i == 2 { return "WM_DELETE_WINDOW"; }
+  if i == 3 { return "_NET_WM_NAME"; }
+  if i == 4 { return "UTF8_STRING"; }
+  return "WM_S0";
+}
+
+comp_xw_flush :: (c: [] Comp) {
+  o := c[0].xw_out[..];
+  if o[0].n > 0 {
+    r := oa_xwm_send(o[0].b[0..<o[0].n]);
+    o[0].n = 0;
+    if r < 0 { c[0].xw_on = false; }
+  }
+}
+
+comp_xw_take :: (c: [] Comp, n: int) {
+  rem := c[0].xw_nin - n;
+  for i: 0..<rem { c[0].xw_inb[i] = c[0].xw_inb[n + i]; }
+  c[0].xw_nin = rem;
+}
+
+comp_xw_find :: (c: Comp, xid: int) -> int {
+  for i: 0..<64 {
+    if c.xw_wins[i].used && c.xw_wins[i].xid == xid { return i; }
+  }
+  return -1;
+}
+
+comp_xw_handle_msg :: (c: [] Comp, b: [] u8) {
+  if b[0] == 0 { return; } // X11 error
+  if b[0] == 1 {
+    // X11 reply
+    seq := xr_u16(b, 2);
+    for i: 0..<6 {
+      if c[0].xw_atom_seq[i] == seq && c[0].xw_atoms[i] == 0 {
+        c[0].xw_atoms[i] = xr_u32(b, 8);
+        c[0].xw_atom_seq[i] = -1;
+        return;
+      }
+    }
+    if seq == c[0].xw_comp_seq {
+      c[0].xw_comp_seq = -1;
+      o := c[0].xw_out[..];
+      if b[8] != 0 {
+        major := cast(int) b[9];
+        xw_composite_version(o, major);
+        xw_composite_redirect(o, major, c[0].xw_root);
+        xw_own_selection(o, c[0].xw_own, c[0].xw_atoms[5]);
+        c[0].xw_ready = true;
+      }
+    }
+    return;
+  }
+  t := cast(int) (b[0] & 127);
+  o := c[0].xw_out[..];
+  if t == XE_CREATE {
+    xid := xr_u32(b, 8);
+    if xid == c[0].xw_own { return; }
+    for i: 0..<64 {
+      if !c[0].xw_wins[i].used {
+        c[0].xw_wins[i] = XwPending.{
+          used = true, xid = xid, ovr = b[22] != 0,
+          x = xr_i16(b, 12), y = xr_i16(b, 14),
+          w = xr_u16(b, 16), h = xr_u16(b, 18)
+        };
+        return;
+      }
+    }
+  } else if t == XE_DESTROY || t == XE_UNMAP {
+    idx := comp_xw_find(c[0], xr_u32(b, 8));
+    if idx >= 0 {
+      c[0].xw_wins[idx].mapped = false;
+      if t == XE_DESTROY { c[0].xw_wins[idx].used = false; }
+    }
+  } else if t == XE_MAP_REQUEST {
+    win := xr_u32(b, 8);
+    xw_map(o, win);
+    xw_event_mask(o, win, XM_PROPERTY_CHANGE | XM_FOCUS_CHANGE);
+    idx := comp_xw_find(c[0], win);
+    if idx >= 0 {
+      w := ifx c[0].xw_wins[idx].w > 0 then c[0].xw_wins[idx].w else 640;
+      h := ifx c[0].xw_wins[idx].h > 0 then c[0].xw_wins[idx].h else 480;
+      c[0].xw_wins[idx].mapped = true;
+      _ = xwm_register(c[0].xwm[..], win, c[0].xw_wins[idx].sid, c[0].xw_wins[idx].x, c[0].xw_wins[idx].y, w, h, c[0].xw_wins[idx].ovr);
+      c[0].xw_windows_mapped += 1;
+    }
+  } else if t == XE_MAP {
+    win := xr_u32(b, 8);
+    idx := comp_xw_find(c[0], win);
+    if idx >= 0 && !c[0].xw_wins[idx].mapped {
+      w := ifx c[0].xw_wins[idx].w > 0 then c[0].xw_wins[idx].w else 640;
+      h := ifx c[0].xw_wins[idx].h > 0 then c[0].xw_wins[idx].h else 480;
+      c[0].xw_wins[idx].mapped = true;
+      _ = xwm_register(c[0].xwm[..], win, c[0].xw_wins[idx].sid, c[0].xw_wins[idx].x, c[0].xw_wins[idx].y, w, h, b[12] != 0);
+      c[0].xw_windows_mapped += 1;
+    }
+  } else if t == XE_CONFIGURE_REQUEST {
+    win := xr_u32(b, 8);
+    v: [7] int;
+    v[0] = xr_i16(b, 16); v[1] = xr_i16(b, 18);
+    v[2] = xr_u16(b, 20); v[3] = xr_u16(b, 22);
+    v[4] = xr_u16(b, 24); v[5] = xr_u32(b, 12);
+    v[6] = cast(int) b[1];
+    xw_configure_some(o, win, xr_u16(b, 26), v[..]);
+  } else if t == XE_CLIENT_MESSAGE {
+    win := xr_u32(b, 4);
+    atom := xr_u32(b, 8);
+    idx := comp_xw_find(c[0], win);
+    if idx >= 0 && c[0].xw_atoms[0] != 0 && atom == c[0].xw_atoms[0] {
+      sid := xr_u32(b, 12);
+      c[0].xw_wins[idx].sid = sid;
+      w := ifx c[0].xw_wins[idx].w > 0 then c[0].xw_wins[idx].w else 640;
+      h := ifx c[0].xw_wins[idx].h > 0 then c[0].xw_wins[idx].h else 480;
+      _ = xwm_register(c[0].xwm[..], win, sid, c[0].xw_wins[idx].x, c[0].xw_wins[idx].y, w, h, c[0].xw_wins[idx].ovr);
+    }
+  }
+}
+
+comp_xw_tick :: (c: [] Comp) {
+  if !c[0].xw_on { return; }
+  while c[0].xw_nin < 16384 {
+    r := oa_xwm_recv(c[0].xw_inb[c[0].xw_nin..<16384]);
+    if r < 0 { c[0].xw_on = false; return; }
+    if r == 0 { break; }
+    c[0].xw_nin += r;
+  }
+  o := c[0].xw_out[..];
+  if !c[0].xw_up {
+    sz := xr_setup_size(c[0].xw_inb[..], c[0].xw_nin);
+    if sz == 0 { return; }
+    root := xr_setup_root(c[0].xw_inb[..]);
+    c[0].xw_own = xr_setup_id_base(c[0].xw_inb[..]) | 1;
+    comp_xw_take(c, sz);
+    if root < 0 { c[0].xw_on = false; return; }
+    c[0].xw_up = true;
+    c[0].xw_root = root;
+    xw_event_mask(o, root, XM_SUBSTRUCTURE_REDIRECT | XM_SUBSTRUCTURE_NOTIFY | XM_PROPERTY_CHANGE);
+    xw_create_window(o, c[0].xw_own, root);
+    for i: 0..<6 {
+      xw_intern_atom(o, comp_xw_atom_name(i));
+      c[0].xw_atom_seq[i] = o[0].seq;
+    }
+    xw_query_extension(o, "Composite");
+    c[0].xw_comp_seq = o[0].seq;
+  }
+  while true {
+    sz := xr_size(c[0].xw_inb[..], c[0].xw_nin);
+    if sz == 0 || sz > 4096 { break; }
+    m: [4096] u8;
+    for k: 0..<sz { m[k] = c[0].xw_inb[k]; }
+    comp_xw_take(c, sz);
+    comp_xw_handle_msg(c, m[0..<sz]);
+  }
+  comp_xw_flush(c);
 }
 
 // ---- desk-control-v2 JSON protocol handling ----
@@ -689,6 +1657,44 @@ comp_desk_reply_done :: (c: [] Comp, out: [] u8) -> int {
   k := c_put(out, 0, "{\"generation\":2,\"type\":\"done\",\"session\":");
   k = c_put_int(out, k, c[0].session);
   return c_put(out, k, "}\n");
+}
+
+comp_put_head_details :: (c: Comp, out: [] u8, at: int) -> int {
+  k := c_put(out, at, "[");
+  for i: 0..<c.top[0].nheads {
+    if i > 0 { k = c_put(out, k, ","); }
+    h := c.top[0].heads[i];
+    k = c_put(out, k, "{\"card\":");
+    k = c_put_int(out, k, h.card_id);
+    k = c_put(out, k, ",\"conn\":");
+    k = c_put_int(out, k, h.connector_id);
+    k = c_put(out, k, ",\"name\":\"");
+    k = c_put(out, k, cast(string) h.name.b[0..<h.name.n]);
+    k = c_put(out, k, "\",\"panel_w\":");
+    k = c_put_int(out, k, h.panel_w);
+    k = c_put(out, k, ",\"panel_h\":");
+    k = c_put_int(out, k, h.panel_h);
+    k = c_put(out, k, ",\"stood_w\":");
+    k = c_put_int(out, k, h.stood_w);
+    k = c_put(out, k, ",\"stood_h\":");
+    k = c_put_int(out, k, h.stood_h);
+    k = c_put(out, k, ",\"transform\":");
+    k = c_put_int(out, k, h.quarter);
+    k = c_put(out, k, ",\"x\":");
+    k = c_put_int(out, k, h.x);
+    k = c_put(out, k, ",\"y\":");
+    k = c_put_int(out, k, h.y);
+    k = c_put(out, k, ",\"refresh_mhz\":");
+    k = c_put_int(out, k, h.refresh_mhz);
+    if c.use_screen && i < oa_drm_head_count() {
+      k = c_put(out, k, ",\"crtc\":");
+      k = c_put_int(out, k, oa_drm_head_crtc(i));
+      k = c_put(out, k, ",\"fb_id\":");
+      k = c_put_int(out, k, oa_drm_head_fb(i));
+    }
+    k = c_put(out, k, "}");
+  }
+  return c_put(out, k, "]");
 }
 
 comp_desk_handle_line :: (c: [] Comp, owner: int, line: string, out: [] u8) -> int {
@@ -715,6 +1721,54 @@ comp_desk_handle_line :: (c: [] Comp, owner: int, line: string, out: [] u8) -> i
     k = c_put_int(out, k, c[0].dma[0].total_cpu_readbacks + oa_gpu_cpu_readbacks());
     k = c_put(out, k, ",\"stuck_keys\":");
     k = c_put_int(out, k, comp_total_stuck_keys(c[0]));
+    k = c_put(out, k, ",\"drm_cards\":");
+    k = c_put_int(out, k, oa_drm_card_count());
+    k = c_put(out, k, ",\"drm_master\":");
+    k = c_put_bool(out, k, c[0].drm_master);
+    k = c_put(out, k, ",\"drm_setcrtcs\":");
+    k = c_put_int(out, k, oa_drm_stat(0));
+    k = c_put(out, k, ",\"drm_pageflips\":");
+    k = c_put_int(out, k, oa_drm_stat(1));
+    k = c_put(out, k, ",\"drm_master_drops\":");
+    k = c_put_int(out, k, oa_drm_stat(2));
+    k = c_put(out, k, ",\"drm_master_reacquires\":");
+    k = c_put_int(out, k, oa_drm_stat(3));
+    k = c_put(out, k, ",\"vt_active_num\":");
+    k = c_put_int(out, k, c[0].vt_active_num);
+    k = c_put(out, k, ",\"vt_sigusr1\":");
+    k = c_put_int(out, k, oa_drm_stat(4));
+    k = c_put(out, k, ",\"vt_sigusr2\":");
+    k = c_put_int(out, k, oa_drm_stat(5));
+    k = c_put(out, k, ",\"vt_switches\":");
+    k = c_put_int(out, k, c[0].vt_switches);
+    k = c_put(out, k, ",\"wl_clients\":");
+    k = c_put_int(out, k, c[0].wl_clients_total);
+    k = c_put(out, k, ",\"wl_commits\":");
+    k = c_put_int(out, k, c[0].wl_commits);
+    k = c_put(out, k, ",\"shm_commits\":");
+    k = c_put_int(out, k, c[0].shm_commits);
+    k = c_put(out, k, ",\"dmabuf_commits\":");
+    k = c_put_int(out, k, c[0].dmabuf_commits);
+    k = c_put(out, k, ",\"dmabuf_imports\":");
+    k = c_put_int(out, k, c[0].dma[0].total_imports);
+    k = c_put(out, k, ",\"dmabuf_presents\":");
+    k = c_put_int(out, k, c[0].dma[0].total_presents);
+    k = c_put(out, k, ",\"prime_imports\":");
+    k = c_put_int(out, k, oa_gpu_stat(0));
+    k = c_put(out, k, ",\"fb2_imports\":");
+    k = c_put_int(out, k, oa_gpu_stat(1));
+    k = c_put(out, k, ",\"direct_scanouts\":");
+    k = c_put_int(out, k, oa_gpu_stat(2));
+    k = c_put(out, k, ",\"virtio_gpu_imports\":");
+    k = c_put_int(out, k, c[0].virtio_gpu_imports);
+    k = c_put(out, k, ",\"xwayland_display\":");
+    k = c_put_int(out, k, c[0].xw_display);
+    k = c_put(out, k, ",\"xwayland_ready\":");
+    k = c_put_bool(out, k, c[0].xw_ready);
+    k = c_put(out, k, ",\"xwayland_windows\":");
+    k = c_put_int(out, k, c[0].xw_windows_mapped);
+    k = c_put(out, k, ",\"head_details\":");
+    k = comp_put_head_details(c[0], out, k);
     return c_put(out, k, "}\n");
   }
 
@@ -816,7 +1870,7 @@ comp_desk_pump :: (c: [] Comp) {
     for j: 0..<got {
       ch := tmp[j];
       if ch == '\n' {
-        reply: [4096] u8;
+        reply: [8192] u8;
         rn := comp_desk_handle_line(
           c, c[0].desk_conns[i].h,
           cast(string) c[0].desk_conns[i].buf[0..<c[0].desk_conns[i].n],
@@ -841,7 +1895,6 @@ comp_add_screen_spec :: (c: [] Comp, spec: string) {
     j := i;
     while j < spec.count && spec[j] != ',' { j += 1; }
     item := spec[i..<j];
-    // parse WxH[@DEG]
     xpos := -1; atpos := -1;
     for k: 0..<item.count {
       if item[k] == 'x' && xpos < 0 { xpos = k; }
@@ -865,6 +1918,78 @@ comp_add_screen_spec :: (c: [] Comp, spec: string) {
     i = j + 1;
   }
   comp_sync_wm_screens(c);
+}
+
+// ---- Standalone Live Multi-Card Hardware Verification Mode (--live-drm-verify) ----
+
+comp_live_drm_verify :: (screens_file: string, leave_to: int) -> int {
+  _ = oa_signal_install();
+  c: [1] Comp;
+  comp_init(c[..]);
+  c[0].use_screen = true;
+
+  if screens_file.count > 0 {
+    pb: [512] u8; pn := c_str_buf(screens_file, pb[..]);
+    fb: [8192] u8; fn := oa_file_read(pb[0..<pn], fb[..]);
+    if fn > 0 { _ = sc_parse(c[0].arr[..], cast(string) fb[0..<fn]); }
+  }
+
+  vt := oa_vt_open();
+  if vt > 0 { c[0].vt_active_num = vt; }
+  nh := oa_drm_open_all();
+  for hi: 0..<nh {
+    nb: [64] u8;
+    nn := oa_drm_head_name(hi, nb[..]);
+    _ = sc_hotplug_add(
+      c[0].top[..], c[0].arr[0],
+      oa_drm_head_card(hi), oa_drm_head_conn(hi),
+      cast(string) nb[0..<nn],
+      oa_drm_head_w(hi), oa_drm_head_h(hi), oa_drm_head_refresh(hi), -1
+    );
+    _ = oa_drm_present_head(hi);
+  }
+  comp_sync_wm_screens(c[..]);
+
+  // Verify DRM master drop & reacquire + zero stuck keys cleanly
+  c[0].phys_keys[29] = true;
+  c[0].phys_keys[30] = true;
+  _ = comp_vt_switch_event(c[..], VtEvent.leave, 0);
+  _ = comp_vt_switch_event(c[..], VtEvent.enter, c[0].vt_active_num);
+  for hi: 0..<nh { _ = oa_drm_present_head(hi); }
+
+  out: [4096] u8;
+  k := c_put(out[..], 0, "{\"ok\":");
+  k = c_put_bool(out[..], k, nh > 0 && oa_gpu_cpu_readbacks() == 0 && comp_total_stuck_keys(c[0]) == 0);
+  k = c_put(out[..], k, ",\"vt\":");
+  k = c_put_int(out[..], k, c[0].vt_active_num);
+  k = c_put(out[..], k, ",\"drm_cards\":");
+  k = c_put_int(out[..], k, oa_drm_card_count());
+  k = c_put(out[..], k, ",\"heads\":");
+  k = c_put_int(out[..], k, c[0].top[0].nheads);
+  k = c_put(out[..], k, ",\"bbox_w\":");
+  k = c_put_int(out[..], k, c[0].top[0].bbox_w);
+  k = c_put(out[..], k, ",\"bbox_h\":");
+  k = c_put_int(out[..], k, c[0].top[0].bbox_h);
+  k = c_put(out[..], k, ",\"drm_setcrtcs\":");
+  k = c_put_int(out[..], k, oa_drm_stat(0));
+  k = c_put(out[..], k, ",\"drm_pageflips\":");
+  k = c_put_int(out[..], k, oa_drm_stat(1));
+  k = c_put(out[..], k, ",\"drm_master_drops\":");
+  k = c_put_int(out[..], k, oa_drm_stat(2));
+  k = c_put(out[..], k, ",\"drm_master_reacquires\":");
+  k = c_put_int(out[..], k, oa_drm_stat(3));
+  k = c_put(out[..], k, ",\"cpu_readbacks\":");
+  k = c_put_int(out[..], k, oa_gpu_cpu_readbacks());
+  k = c_put(out[..], k, ",\"stuck_keys\":");
+  k = c_put_int(out[..], k, comp_total_stuck_keys(c[0]));
+  k = c_put(out[..], k, ",\"head_details\":");
+  k = comp_put_head_details(c[0], out[..], k);
+  k = c_put(out[..], k, "}\n");
+
+  _ = oa_drm_close();
+  _ = oa_vt_close(leave_to);
+  c_stdout(cast(string) out[0..<k]);
+  return ifx nh > 0 then 0 else 1;
 }
 
 // ---- Comprehensive Headless End-to-End Verification Mode (--headless-check) ----
@@ -899,11 +2024,9 @@ comp_headless_check :: () -> int {
   if h2 < 0 || wide_bbox_w != 6200 || wide_bbox_h != 2160 {
     c_stderr("FAIL: >3840x2160 independent per-head hotplug add failed\n"); return 1;
   }
-  // Remove 3rd head via runtime hotplug and verify clean relayout back to 3640x1920
   if !sc_hotplug_remove(c[0].top[..], c[0].arr[0], "DP-1") || c[0].top[0].bbox_w != 3640 {
     c_stderr("FAIL: runtime hotplug remove failed\n"); return 1;
   }
-  // Also verify 5120x2160 two-head ultrawide/dual-4K > 3840x2160 independent framebuffer sizing!
   top5k: [1] ScTopology;
   arr5k: [1] ScArrangement;
   _ = sc_hotplug_add(top5k[..], arr5k[0], 0, 1, "DP-A", 2560, 2160, 60000, 0);
@@ -919,18 +2042,15 @@ comp_headless_check :: () -> int {
   s_vg := comp_create_surface(c[..], 0, 12, 1920, 1080, false, true, "microvm-1-panel");
   if s_wl < 0 || s_xw < 0 || s_vg < 0 { c_stderr("FAIL: surface creation\n"); return 1; }
 
-  // Register rootless Xwayland window & verify coordinate mapping onto rotated head 1 (HDMI-A-2 at x=0) and head 0 (HDMI-A-3 at x=1080)
   _ = xwm_register(c[0].xwm[..], 0x200001, 11, 1200, 100, 800, 600, false);
   xw_loc: [2] int;
   if !xwm_map_to_head(1200, 100, c[0].top[0].heads[0].x, 0, c[0].top[0].heads[0].stood_w, c[0].top[0].heads[0].stood_h, xw_loc[..]) || xw_loc[0] != 120 {
     c_stderr("FAIL: Xwayland head mapping\n"); return 1;
   }
 
-  // Import native DMABUF (5120x2160) & virtio-gpu cross-domain guest window (vm_id=1, res_id=77) via #lease!
   d_wl := dma_import_buffer(c[0].dma[..], BufferOrigin.dmabuf, 0, 0, 3, 5120, 2160, 20480, 0, DESK_FMT_AR24, 0, 0, 0, true, false);
   d_vg := dma_import_buffer(c[0].dma[..], BufferOrigin.virtio_gpu, 1, 77, 4, 1920, 1080, 7680, 0, DESK_FMT_XR24, 0, 0, 0, true, false);
   if d_wl < 0 || d_vg < 0 { c_stderr("FAIL: zero-copy DMABUF/virtio-gpu import\n"); return 1; }
-  // Fence-before-map: MUST refuse before signal!
   if dma_present_zero_copy(c[0].dma[..], d_wl, c[0].dma[0].slots[d_wl].generation).ok {
     c_stderr("FAIL: unsignaled fence was not refused\n"); return 1;
   }
@@ -948,7 +2068,6 @@ comp_headless_check :: () -> int {
   w_vg := c[0].surfs[s_vg].win_id;
   r_vg := c[0].surfs[s_vg].revision;
   c[0].focused_surf = s_vg;
-  // 3a. Focus loss
   if dc_acquire(c[0].ctrl[..], 1, w_vg, s_vg, r_vg, 0, 0, true, false, true, 1000, 2000) != CtrlAcquireVerdict.admit {
     c_stderr("FAIL: desk-control acquire 1\n"); return 1;
   }
@@ -956,7 +2075,6 @@ comp_headless_check :: () -> int {
   if !dc_on_focus_change(c[0].ctrl[..], s_wl) || c[0].ctrl[0].on || dc_active_keys(c[0].ctrl[0]) != 0 {
     c_stderr("FAIL: desk-control focus-loss auto-release\n"); return 1;
   }
-  // 3b. Physical user input
   if dc_acquire(c[0].ctrl[..], 1, w_vg, s_vg, r_vg, 0, 0, true, false, true, 1000, 2000) != CtrlAcquireVerdict.admit {
     c_stderr("FAIL: desk-control acquire 2\n"); return 1;
   }
@@ -965,14 +2083,12 @@ comp_headless_check :: () -> int {
   if c[0].ctrl[0].on || c[0].ctrl[0].last_release_reason != CtrlLeaseVerdict.physical_input {
     c_stderr("FAIL: desk-control physical-input auto-release\n"); return 1;
   }
-  // 3c. TTL expiry
   if dc_acquire(c[0].ctrl[..], 1, w_vg, s_vg, r_vg, 0, 0, true, false, true, 1000, 500) != CtrlAcquireVerdict.admit {
     c_stderr("FAIL: desk-control acquire 3\n"); return 1;
   }
   if !dc_tick(c[0].ctrl[..], s_vg, r_vg, 1500) || c[0].ctrl[0].on || c[0].ctrl[0].last_release_reason != CtrlLeaseVerdict.expired {
     c_stderr("FAIL: desk-control TTL expiry auto-release\n"); return 1;
   }
-  // 3d. Client disconnect
   if dc_acquire(c[0].ctrl[..], 7, w_vg, s_vg, r_vg, 0, 0, true, false, true, 2000, 2000) != CtrlAcquireVerdict.admit {
     c_stderr("FAIL: desk-control acquire 4\n"); return 1;
   }
@@ -981,14 +2097,13 @@ comp_headless_check :: () -> int {
   }
 
   // 4. Simulated Ctrl+Alt+F2 / Ctrl+Alt+F1 VT-switch DRM master drop & reacquire verifying stuck_keys == 0!
-  c[0].phys_keys[29] = true; // Left Ctrl
-  c[0].phys_keys[56] = true; // Left Alt
-  c[0].phys_keys[30] = true; // 'A' held simultaneously
-  esc_vt := comp_handle_phys_key(c[..], 60, true, 3000); // F2 -> VT2
+  c[0].phys_keys[29] = true;
+  c[0].phys_keys[56] = true;
+  c[0].phys_keys[30] = true;
+  esc_vt := comp_handle_phys_key(c[..], 60, true, 3000);
   if esc_vt != EscapeAction.vt_switch || c[0].drm_master || c[0].vt_state != VtState.inactive || comp_total_stuck_keys(c[0]) != 0 {
     c_stderr("FAIL: Ctrl+Alt+F2 VT drop master or stuck keys\n"); return 1;
   }
-  // Return to VT1 -> reacquire DRM master with 0 stuck keys!
   vt_back := comp_vt_switch_event(c[..], VtEvent.enter, 1);
   if !vt_back.drm_master || !c[0].drm_master || c[0].vt_state != VtState.active || comp_total_stuck_keys(c[0]) != 0 {
     c_stderr("FAIL: VT1 DRM master reacquire or stuck keys\n"); return 1;
@@ -1002,7 +2117,6 @@ comp_headless_check :: () -> int {
     c_stderr("FAIL: hold-Escape 3s abort failed\n"); return 1;
   }
 
-  // Emit structured JSON report
   out: [2048] u8;
   k := c_put(out[..], 0, "{\"ok\":true,\"dual_rotated_bbox\":\"3640x1920\",\"wide_hotplug_bbox\":\"");
   k = c_put_int(out[..], k, wide_bbox_w); k = c_put(out[..], k, "x"); k = c_put_int(out[..], k, wide_bbox_h);
@@ -1039,29 +2153,35 @@ comp_headless_check :: () -> int {
 tool_main :: () -> int #export_c #effects(all) {
   a: [1] Args;
   if !args_load(a[..]) {
-    c_stderr("usage: oa-compositor [--headless-check] [--socket PATH] [--desk-socket PATH] [--screens WxH[@DEG],...] [--screens-file FILE] [--screen] [--xwayland] [--max-ms N]\n");
+    c_stderr("usage: oa-compositor [--headless-check] [--live-drm-verify] [--socket PATH] [--desk-socket PATH] [--screens WxH[@DEG],...] [--screens-file FILE] [--keymap FILE] [--screen] [--xwayland] [--leave-to VT] [--max-ms N]\n");
     return 2;
   }
   argc := args_count(a[..]);
   headless_check := false;
+  live_drm_verify := false;
   use_screen := false;
   use_xwayland := false;
   wl_path := "";
   desk_path := "";
   screens_spec := "";
   screens_file := "";
+  keymap_file := "";
+  leave_to := 0;
   max_ms := 0;
 
   i := 0;
   while i < argc {
     arg := args_at(a[..], i);
     if arg == "--headless-check" { headless_check = true; }
+    else if arg == "--live-drm-verify" { live_drm_verify = true; }
     else if arg == "--screen" { use_screen = true; }
     else if arg == "--xwayland" { use_xwayland = true; }
     else if arg == "--socket" && i + 1 < argc { i += 1; wl_path = args_at(a[..], i); }
     else if arg == "--desk-socket" && i + 1 < argc { i += 1; desk_path = args_at(a[..], i); }
     else if arg == "--screens" && i + 1 < argc { i += 1; screens_spec = args_at(a[..], i); }
     else if arg == "--screens-file" && i + 1 < argc { i += 1; screens_file = args_at(a[..], i); }
+    else if arg == "--keymap" && i + 1 < argc { i += 1; keymap_file = args_at(a[..], i); }
+    else if arg == "--leave-to" && i + 1 < argc { i += 1; leave_to = c_parse_int(args_at(a[..], i)); }
     else if arg == "--max-ms" && i + 1 < argc { i += 1; max_ms = c_parse_int(args_at(a[..], i)); }
     i += 1;
   }
@@ -1069,10 +2189,15 @@ tool_main :: () -> int #export_c #effects(all) {
   if headless_check {
     return comp_headless_check();
   }
+  if live_drm_verify {
+    return comp_live_drm_verify(screens_file, leave_to);
+  }
 
   _ = oa_signal_install();
   c: [1] Comp;
   comp_init(c[..]);
+  c[0].use_screen = use_screen;
+  if keymap_file.count > 0 { comp_load_default_keymap(c[..], keymap_file); }
 
   if screens_file.count > 0 {
     pb: [512] u8; pn := c_str_buf(screens_file, pb[..]);
@@ -1094,6 +2219,7 @@ tool_main :: () -> int #export_c #effects(all) {
         cast(string) nb[0..<nn],
         oa_drm_head_w(hi), oa_drm_head_h(hi), oa_drm_head_refresh(hi), -1
       );
+      _ = oa_drm_present_head(hi);
     }
     comp_sync_wm_screens(c[..]);
   } else if screens_spec.count > 0 {
@@ -1112,6 +2238,7 @@ tool_main :: () -> int #export_c #effects(all) {
     c[0].n_wl_sock = c_str_buf(wl_path, c[0].wl_sock[..]);
     if oa_wl_listen(wl_pb[0..<wl_pn]) != 0 {
       c_stderr("oa-compositor: failed to bind Wayland socket\n");
+      if use_screen { _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
       return 1;
     }
   }
@@ -1120,11 +2247,21 @@ tool_main :: () -> int #export_c #effects(all) {
     desk_pn = c_str_buf(desk_path, desk_pb[..]);
     if oa_desk_listen(desk_pb[0..<desk_pn]) != 0 {
       c_stderr("oa-compositor: failed to bind desk-control-v2 socket\n");
+      if wl_pn > 0 { _ = oa_wl_unlisten(wl_pb[0..<wl_pn]); }
+      if use_screen { _ = oa_drm_close(); _ = oa_vt_close(leave_to); }
       return 1;
     }
   }
-  if use_xwayland && wl_pn > 0 {
-    _ = oa_xwayland_start(wl_pb[0..<wl_pn]);
+  if use_xwayland {
+    xdisp := oa_xwayland_start(wl_pb[0..<wl_pn]);
+    if xdisp >= 0 {
+      c[0].xw_on = true;
+      c[0].xw_display = xdisp;
+      c[0].xwm[0].display_num = xdisp;
+      c[0].xwm[0].active = true;
+      xw_setup(c[0].xw_out[..]);
+      comp_xw_flush(c[..]);
+    }
   }
 
   start_ms := oa_now_ms();
@@ -1134,14 +2271,16 @@ tool_main :: () -> int #export_c #effects(all) {
 
     _ = oa_poll(20);
 
-    // Accept Wayland clients
+    // Accept Wayland clients (including Xwayland's socketpair)
     wh := oa_wl_accept();
     while wh >= 0 {
       placed := false;
       for ci: 0..<COMP_CLIENTS {
         if !c[0].clients[ci].used {
           c[0].clients[ci] = WlClient.{ used = true, h = wh };
-          c[0].clients[ci].objs[1] = WlObj.{ kind = WK_DISPLAY };
+          c[0].clients[ci].objs[1] = WlObj.{ kind = WK_DISPLAY, ver = 1 };
+          c[0].wl_clients_total += 1;
+          if wh == oa_xwayland_client_handle() { c[0].xw_client = ci; }
           placed = true;
           break;
         }
@@ -1153,6 +2292,9 @@ tool_main :: () -> int #export_c #effects(all) {
       if c[0].clients[ci].used { comp_wl_pump_client(c[..], ci); }
     }
 
+    // Pump rootless Xwayland -wm handshake & window events
+    if c[0].xw_on { comp_xw_tick(c[..]); }
+
     // Pump desk-control-v2 clients and expire stale TTL leases
     comp_desk_pump(c[..]);
     if c[0].ctrl[0].on {
@@ -1161,7 +2303,7 @@ tool_main :: () -> int #export_c #effects(all) {
       _ = dc_tick(c[0].ctrl[..], c[0].focused_surf, rev, oa_now_ms());
     }
 
-    // Pump VT release/acquire signals & physical evdev events when running on --screen
+    // Pump VT_PROCESS release/acquire signals & physical evdev events when running on --screen
     if use_screen {
       vt_ev := oa_vt_poll();
       if vt_ev == 1 { _ = comp_vt_switch_event(c[..], VtEvent.leave, 0); }
@@ -1178,11 +2320,11 @@ tool_main :: () -> int #export_c #effects(all) {
   if use_xwayland { _ = oa_xwayland_stop(); }
   if wl_pn > 0 { _ = oa_wl_unlisten(wl_pb[0..<wl_pn]); }
   if desk_pn > 0 { _ = oa_desk_unlisten(desk_pb[0..<desk_pn]); }
+  _ = oa_gpu_close();
   if use_screen {
     _ = oa_drm_close();
-    _ = oa_vt_close(0);
+    _ = oa_vt_close(leave_to);
     if c[0].logind_owned { _ = oa_logind_release_control(); }
   }
-  _ = oa_gpu_close();
   return 0;
 }

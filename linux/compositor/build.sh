@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Firm reason: 5 (thin build wrapper invoking ./coax/bin/coax c and host C11 compiler for oa-compositor)
+# Firm reason: 5 (thin build wrapper invoking ./coax/bin/coax c and host C11 compiler for oa-compositor with Linux DRM/KMS headers)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -17,16 +17,20 @@ mkdir -p "$out_dir"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-builtin-pow)
 if [[ "$(uname -s)" == Darwin ]]; then
   cc=(/usr/bin/clang -D_DARWIN_C_SOURCE)
   libs=(-lm)
 else
   cc=("${CC:-cc}" -D_DEFAULT_SOURCE -D_GNU_SOURCE)
   libs=(-lpthread -lm)
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libdrm 2>/dev/null; then
+    # shellcheck disable=SC2207
+    cflags+=($(pkg-config --cflags libdrm))
+  fi
 fi
 
 pkgs=(--pkg "coax=$repo/coax/lib" --pkg "os=$repo/core")
-cflags=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-builtin-pow)
 
 echo "==> emitting C for oa-compositor"
 "$coax" c "$here/oa-compositor.coax" --library "${pkgs[@]}" --run-steps 100000000 > "$work/oa-compositor.c"

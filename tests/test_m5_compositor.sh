@@ -364,4 +364,416 @@ assert dct["ok"] and dct["engine"] == "psionic-parakeet" and "parakeet-tdt-0.6b-
 print("  PASS 4c: oa-camera-serve (#lease drop-oldest), oa-hands (asymmetric Y band), oa-screen-record (Veltkamp), oa-recording-hud, oa-presentation-mode, oa-dictate (Parakeet)")
 ' "$cam_out" "$hands_out" "$rec_out" "$hud_out" "$pm_out" "$dict_out"
 
+if [[ "${OA_M5_LIVE_DRM:-0}" == "1" || "${1:-}" == "--live-drm" ]]; then
+  echo "==> [Gate 5] Live Linux physical multi-card DRM/KMS + Wayland + Xwayland + virtio-gpu DMABUF + VT_PROCESS switch gate"
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "FAIL: Gate 5 requires Linux DRM/KMS hardware" >&2
+    exit 1
+  fi
+
+  live_tmp="$(mktemp -d /tmp/oaos-hw-m5-live.XXXXXX)"
+  chmod 0755 "$live_tmp"
+  live_comp_pid=""
+  live_foot_pid=""
+  orig_vt="$(cat /sys/class/tty/tty0/active 2>/dev/null || echo tty1)"
+  orig_vt_num="${orig_vt#tty}"
+  [[ "$orig_vt_num" =~ ^[0-9]+$ ]] || orig_vt_num=1
+  test_vt="${OA_M5_TEST_VT:-2}"
+  sudo_cmd=()
+  if [[ "$(id -u)" -ne 0 ]]; then
+    sudo_cmd=(sudo -n)
+  fi
+
+  live_cleanup() {
+    if [[ -n "$live_foot_pid" ]]; then
+      kill "$live_foot_pid" 2>/dev/null || true
+    fi
+    local cpid=""
+    if [[ -f "$live_tmp/comp.pid" ]]; then
+      cpid="$(cat "$live_tmp/comp.pid" 2>/dev/null || true)"
+    fi
+    [[ -z "$cpid" ]] && cpid="$live_comp_pid"
+    if [[ -n "$cpid" ]]; then
+      "${sudo_cmd[@]}" kill -TERM "$cpid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        "${sudo_cmd[@]}" kill -0 "$cpid" 2>/dev/null || break
+        sleep 0.1
+      done
+      "${sudo_cmd[@]}" kill -KILL "$cpid" 2>/dev/null || true
+    fi
+    "${sudo_cmd[@]}" chvt "$orig_vt_num" 2>/dev/null || true
+    rm -rf "$live_tmp"
+  }
+  trap 'live_cleanup; cleanup' EXIT
+
+  screens_json="${OA_M5_SCREENS_FILE:-$live_tmp/screens.json}"
+  if [[ ! -f "$screens_json" ]]; then
+    cat > "$screens_json" <<'JSONEOF'
+{"order":["HDMI-A-2","HDMI-A-3"],"rotate":{"HDMI-A-2":90}}
+JSONEOF
+  fi
+
+  live_wl="$live_tmp/wayland-oa-test"
+  live_desk="$live_tmp/oa-desk-control.sock"
+  foot_bin="$(command -v foot || true)"
+
+  "${sudo_cmd[@]}" env \
+    OA_COMPOSITOR_TTY="/dev/tty${test_vt}" \
+    PATH="$PATH" \
+    GBM_BACKENDS_PATH="${GBM_BACKENDS_PATH:-/run/opengl-driver/lib/gbm}" \
+    __EGL_VENDOR_LIBRARY_DIRS="${__EGL_VENDOR_LIBRARY_DIRS:-/run/opengl-driver/share/glvnd/egl_vendor.d}" \
+    sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$live_tmp/comp.pid" \
+    "$build_dir/oa-compositor" \
+      --screen \
+      --xwayland \
+      --socket "$live_wl" \
+      --desk-socket "$live_desk" \
+      --screens-file "$screens_json" \
+      --keymap "$repo/linux/compositor/compositor-us.xkb" \
+      --leave-to "$orig_vt_num" \
+      --max-ms 30000 \
+      >"$live_tmp/comp.out" 2>"$live_tmp/comp.err" &
+  live_comp_pid=$!
+
+  "${sudo_cmd[@]}" env PATH="$PATH" \
+    GBM_BACKENDS_PATH="${GBM_BACKENDS_PATH:-/run/opengl-driver/lib/gbm}" \
+    timeout 35 python3 - "$live_wl" "$live_desk" "$orig_vt_num" "$test_vt" "$foot_bin" "$live_tmp" <<'PYEOF'
+import ctypes, glob, json, os, socket, struct, subprocess, sys, time
+
+wl_sock, desk_sock, orig_vt, test_vt, foot_bin, live_tmp = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
+)
+
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if os.path.exists(wl_sock) and os.path.exists(desk_sock):
+        break
+    time.sleep(0.05)
+assert os.path.exists(wl_sock) and os.path.exists(desk_sock), "live compositor sockets did not appear"
+
+def dc_rpc(obj):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(4.0)
+    s.connect(desk_sock)
+    s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+    data = b""
+    while b"\n" not in data:
+        chunk = s.recv(8192)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return json.loads(data.decode("utf-8").splitlines()[0])
+
+def active_tty():
+    with open("/sys/class/tty/tty0/active", "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+# 1. Wait for Xwayland -wm handshake & verify real multi-card DRM/KMS enumeration
+info = None
+for _ in range(100):
+    info = dc_rpc({"generation": 2, "type": "info"})
+    if info.get("xwayland_ready"):
+        break
+    time.sleep(0.05)
+
+print("  [5.1] Live DRM/KMS multi-card state:", json.dumps({
+    "vt_active_num": info["vt_active_num"],
+    "active_tty": active_tty(),
+    "drm_cards": info["drm_cards"],
+    "heads": info["heads"],
+    "bbox": f"{info['bbox_w']}x{info['bbox_h']}",
+    "drm_setcrtcs": info["drm_setcrtcs"],
+    "drm_pageflips": info["drm_pageflips"],
+    "drm_master": info["drm_master"],
+    "cpu_readbacks": info["cpu_readbacks"],
+    "head_details": info["head_details"],
+}))
+assert active_tty() == f"tty{test_vt}", f"expected tty{test_vt}, got {active_tty()}"
+assert info["drm_cards"] >= 1 and info["heads"] >= 1, info
+want_cards = int(os.environ.get("OA_M5_EXPECT_CARDS", "0"))
+want_heads = int(os.environ.get("OA_M5_EXPECT_HEADS", "0"))
+want_bbox = os.environ.get("OA_M5_EXPECT_BBOX", "")
+if want_cards > 0:
+    assert info["drm_cards"] == want_cards, f"expected {want_cards} cards, got {info}"
+if want_heads > 0:
+    assert info["heads"] == want_heads, f"expected {want_heads} heads, got {info}"
+if want_bbox:
+    assert f"{info['bbox_w']}x{info['bbox_h']}" == want_bbox, f"expected bbox {want_bbox}, got {info}"
+assert info["drm_setcrtcs"] >= info["heads"], info
+assert info["drm_master"] is True and info["cpu_readbacks"] == 0, info
+assert info["xwayland_ready"] is True and info["xwayland_display"] >= 50, info
+
+# 2. Launch real Wayland client (foot terminal if installed)
+foot_proc = None
+if foot_bin:
+    env_foot = os.environ.copy()
+    env_foot["XDG_RUNTIME_DIR"] = os.path.dirname(wl_sock)
+    env_foot["WAYLAND_DISPLAY"] = os.path.basename(wl_sock)
+    env_foot.pop("DISPLAY", None)
+    foot_proc = subprocess.Popen(
+        [foot_bin, "--config=/dev/null", "--", "sh", "-c", "sleep 6"],
+        env=env_foot, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(80):
+        info = dc_rpc({"generation": 2, "type": "info"})
+        if info["shm_commits"] >= 1:
+            break
+        time.sleep(0.05)
+    print("  [5.2] Real foot Wayland client:", json.dumps({
+        "foot_alive": foot_proc.poll() is None,
+        "wl_clients": info["wl_clients"],
+        "shm_commits": info["shm_commits"],
+        "drm_pageflips": info["drm_pageflips"],
+        "cpu_readbacks": info["cpu_readbacks"],
+    }))
+    assert info["shm_commits"] >= 1 and foot_proc.poll() is None, info
+
+# 3. Connect real X11 client to rootless Xwayland, map & draw a real X11 window (GLAMOR DMABUF)
+xdisp = info["xwayland_display"]
+xs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+xs.settimeout(3.0)
+xs.connect(f"/tmp/.X11-unix/X{xdisp}")
+xs.sendall(struct.pack("<BBHHHHH", 0x6c, 0, 11, 0, 0, 0, 0))
+hdr = xs.recv(8)
+assert hdr[0] == 1, f"X11 setup refused: {hdr}"
+add_len = struct.unpack_from("<H", hdr, 6)[0] * 4
+body = b""
+while len(body) < add_len:
+    body += xs.recv(add_len - len(body))
+full = hdr + body
+res_base = struct.unpack_from("<I", full, 12)[0]
+vlen = struct.unpack_from("<H", full, 24)[0]
+nfmt = full[29]
+so = 40 + ((vlen + 3) // 4) * 4 + 8 * nfmt
+root_win = struct.unpack_from("<I", full, so)[0]
+white_px = struct.unpack_from("<I", full, so + 8)[0]
+xwin, xgc = res_base | 1, res_base | 2
+xs.sendall(
+    struct.pack("<BBHIIhhHHHHII", 1, 0, 8, xwin, root_win, 120, 80, 640, 480, 0, 1, 0, 0) +
+    struct.pack("<BBHIIII", 55, 0, 5, xgc, xwin, 4, white_px) +
+    struct.pack("<BBHI", 8, 0, 2, xwin)
+)
+time.sleep(0.25)
+xs.sendall(struct.pack("<BBHIIhhHH", 70, 0, 5, xwin, xgc, 0, 0, 640, 480) + struct.pack("<BBH", 43, 0, 1))
+rep = xs.recv(32)
+assert len(rep) == 32 and rep[0] == 1, f"X11 draw sync failed: {rep[:16]}"
+for _ in range(40):
+    info = dc_rpc({"generation": 2, "type": "info"})
+    if info["xwayland_windows"] >= 1 and info["dmabuf_commits"] >= 1:
+        break
+    time.sleep(0.05)
+print("  [5.3] Real rootless Xwayland + X11 window:", json.dumps({
+    "xwayland_display": info["xwayland_display"],
+    "xwayland_windows": info["xwayland_windows"],
+    "dmabuf_commits": info["dmabuf_commits"],
+    "prime_imports": info["prime_imports"],
+    "cpu_readbacks": info["cpu_readbacks"],
+}))
+assert info["xwayland_windows"] >= 1, info
+
+# 4. Real virtio-gpu cross-domain GBM DMABUF guest windows on physical GPU render nodes -> direct zero-copy scanout!
+gbm = None
+for cand in ["libgbm.so.1"] + sorted(glob.glob("/nix/store/*-mesa-libgbm-*/lib/libgbm.so.1")):
+    try:
+        gbm = ctypes.CDLL(cand)
+        break
+    except OSError:
+        continue
+assert gbm is not None, "libgbm.so.1 not found for real GBM DMABUF allocation"
+gbm.gbm_create_device.argtypes = [ctypes.c_int]; gbm.gbm_create_device.restype = ctypes.c_void_p
+gbm.gbm_bo_create.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]; gbm.gbm_bo_create.restype = ctypes.c_void_p
+gbm.gbm_bo_get_fd.argtypes = [ctypes.c_void_p]; gbm.gbm_bo_get_fd.restype = ctypes.c_int
+gbm.gbm_bo_get_stride.argtypes = [ctypes.c_void_p]; gbm.gbm_bo_get_stride.restype = ctypes.c_uint32
+gbm.gbm_bo_get_modifier.argtypes = [ctypes.c_void_p]; gbm.gbm_bo_get_modifier.restype = ctypes.c_uint64
+gbm.gbm_bo_destroy.argtypes = [ctypes.c_void_p]
+gbm.gbm_device_destroy.argtypes = [ctypes.c_void_p]
+
+def wl_str(s):
+    b = s.encode("utf-8") + b"\x00"
+    return struct.pack("<I", len(b)) + b + (b"\x00" * ((4 - (len(b) % 4)) % 4))
+
+def wl_msg(obj, op, payload=b""):
+    return struct.pack("<II", obj, ((8 + len(payload)) << 16) | op) + payload
+
+DRM_FORMAT_XRGB8888 = 0x34325258
+ws = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ws.settimeout(4.0)
+ws.connect(wl_sock)
+ws.sendall(wl_msg(1, 1, struct.pack("<I", 2)) + wl_msg(1, 0, struct.pack("<I", 3)))
+buf = b""
+gmap = {}
+while True:
+    buf += ws.recv(4096)
+    off = 0
+    done = False
+    while off + 8 <= len(buf):
+        obj, h = struct.unpack_from("<II", buf, off)
+        op, sz = h & 0xFFFF, (h >> 16) & 0xFFFF
+        if off + sz > len(buf): break
+        pl = buf[off + 8 : off + sz]
+        if obj == 2 and op == 0:
+            nm, sl = struct.unpack_from("<II", pl, 0)
+            gmap[pl[8 : 8 + sl - 1].decode()] = nm
+        elif obj == 3 and op == 0:
+            done = True
+        off += sz
+    buf = buf[off:]
+    if done: break
+
+def bind(iface, ver, nid):
+    return wl_msg(2, 0, struct.pack("<I", gmap[iface]) + wl_str(iface) + struct.pack("<II", ver, nid))
+
+ws.sendall(
+    bind("wl_compositor", 4, 10) +
+    bind("xdg_wm_base", 2, 11) +
+    bind("zwp_linux_dmabuf_v1", 3, 12) +
+    wl_msg(10, 0, struct.pack("<I", 13)) +
+    wl_msg(11, 2, struct.pack("<II", 14, 13)) +
+    wl_msg(14, 1, struct.pack("<I", 15)) +
+    wl_msg(15, 3, wl_str("virtio-gpu:vm=1:res=77"))
+)
+
+# Submit real GBM DMABUFs matching every connected physical head's native scanout mode!
+next_id = 20
+for hd in info["head_details"]:
+    rcands = sorted(glob.glob(f"/sys/class/drm/card{hd['card']}/device/drm/renderD*"))
+    rnode = f"/dev/dri/{os.path.basename(rcands[0])}" if rcands else "/dev/dri/renderD128"
+    rfd = os.open(rnode, os.O_RDWR)
+    gdev = gbm.gbm_create_device(rfd)
+    bo = gbm.gbm_bo_create(gdev, hd["panel_w"], hd["panel_h"], DRM_FORMAT_XRGB8888, (1 << 0) | (1 << 4))
+    assert bo, f"gbm_bo_create failed on {rnode} {hd['panel_w']}x{hd['panel_h']}"
+    dfd = gbm.gbm_bo_get_fd(bo)
+    stride = gbm.gbm_bo_get_stride(bo)
+    mod = gbm.gbm_bo_get_modifier(bo)
+    pid, bid, sid = next_id, next_id + 1, next_id + 2
+    next_id += 3
+    ws.sendall(wl_msg(12, 1, struct.pack("<I", pid)))
+    add_pkt = wl_msg(pid, 1, struct.pack("<IIIII", 0, 0, stride, (mod >> 32) & 0xFFFFFFFF, mod & 0xFFFFFFFF))
+    ws.sendmsg([add_pkt], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", dfd))])
+    ws.sendall(
+        wl_msg(pid, 3, struct.pack("<IIIII", bid, hd["panel_w"], hd["panel_h"], DRM_FORMAT_XRGB8888, 0)) +
+        wl_msg(13, 1, struct.pack("<Iii", bid, 0, 0)) +
+        wl_msg(13, 6) +
+        wl_msg(1, 0, struct.pack("<I", sid))
+    )
+    t0 = time.monotonic()
+    synced = False
+    while not synced and time.monotonic() - t0 < 3.0:
+        buf += ws.recv(4096)
+        off = 0
+        while off + 8 <= len(buf):
+            obj, h = struct.unpack_from("<II", buf, off)
+            op, sz = h & 0xFFFF, (h >> 16) & 0xFFFF
+            if off + sz > len(buf): break
+            if obj == sid and op == 0: synced = True
+            off += sz
+        buf = buf[off:]
+    assert synced, f"dmabuf sync {sid} failed"
+    os.close(dfd)
+    gbm.gbm_bo_destroy(bo)
+    gbm.gbm_device_destroy(gdev)
+    os.close(rfd)
+
+info = dc_rpc({"generation": 2, "type": "info"})
+print("  [5.4] Real virtio-gpu GBM DMABUF zero-copy scanout:", json.dumps({
+    "dmabuf_imports": info["dmabuf_imports"],
+    "dmabuf_presents": info["dmabuf_presents"],
+    "prime_imports": info["prime_imports"],
+    "fb2_imports": info["fb2_imports"],
+    "direct_scanouts": info["direct_scanouts"],
+    "virtio_gpu_imports": info["virtio_gpu_imports"],
+    "drm_pageflips": info["drm_pageflips"],
+    "cpu_readbacks": info["cpu_readbacks"],
+}))
+assert info["prime_imports"] >= info["heads"], info
+assert info["fb2_imports"] >= info["heads"], info
+assert info["direct_scanouts"] >= info["heads"], info
+assert info["virtio_gpu_imports"] >= info["heads"], info
+assert info["cpu_readbacks"] == 0, info
+
+# 5. Real physical VT switch cycle (tty2 -> tty1 -> tty2) with held key -> verify 0 stuck keys & DRM master drop/reacquire!
+wins = dc_rpc({"generation": 2, "type": "list"})
+w0 = wins["windows"][0]
+sess = info["session"]
+ds_hold = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ds_hold.settimeout(3.0)
+ds_hold.connect(desk_sock)
+def ds_send(obj):
+    ds_hold.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+    d = b""
+    while b"\n" not in d:
+        c = ds_hold.recv(4096)
+        if not c: break
+        d += c
+    return json.loads(d.decode().splitlines()[0])
+
+assert ds_send({"generation": 2, "type": "acquire", "session": sess, "handle": w0["handle"], "revision": w0["revision"], "ms": 4500})["type"] == "done"
+assert ds_send({"generation": 2, "type": "key", "session": sess, "handle": w0["handle"], "revision": w0["revision"], "code": 30, "down": True})["type"] == "done"
+pre_vt = dc_rpc({"generation": 2, "type": "info"})
+assert pre_vt["stuck_keys"] == 1, f"expected 1 held key before VT switch, got {pre_vt}"
+
+# Switch away: tty2 -> tty1 (triggers real kernel SIGUSR1 VT_PROCESS release!)
+subprocess.run(["chvt", str(orig_vt)], check=True, timeout=5)
+time.sleep(0.7)
+on_vt1 = dc_rpc({"generation": 2, "type": "info"})
+print("  [5.5a] After chvt to orig VT (SIGUSR1 DRM master drop):", json.dumps({
+    "active_tty": active_tty(),
+    "vt_sigusr1": on_vt1["vt_sigusr1"],
+    "drm_master": on_vt1["drm_master"],
+    "drm_master_drops": on_vt1["drm_master_drops"],
+    "stuck_keys": on_vt1["stuck_keys"],
+}))
+assert active_tty() == f"tty{orig_vt}", active_tty()
+assert on_vt1["vt_sigusr1"] >= 1, on_vt1
+assert on_vt1["drm_master"] is False and on_vt1["drm_master_drops"] >= 1, on_vt1
+assert on_vt1["stuck_keys"] == 0, on_vt1
+
+# Switch back: tty1 -> tty2 (triggers real kernel SIGUSR2 VT_PROCESS acquire!)
+subprocess.run(["chvt", str(test_vt)], check=True, timeout=5)
+time.sleep(0.7)
+on_vt2 = dc_rpc({"generation": 2, "type": "info"})
+print("  [5.5b] After chvt back to test VT (SIGUSR2 DRM master reacquire):", json.dumps({
+    "active_tty": active_tty(),
+    "vt_sigusr2": on_vt2["vt_sigusr2"],
+    "drm_master": on_vt2["drm_master"],
+    "drm_master_reacquires": on_vt2["drm_master_reacquires"],
+    "drm_setcrtcs": on_vt2["drm_setcrtcs"],
+    "stuck_keys": on_vt2["stuck_keys"],
+    "cpu_readbacks": on_vt2["cpu_readbacks"],
+}))
+assert active_tty() == f"tty{test_vt}", active_tty()
+assert on_vt2["vt_sigusr2"] >= 1, on_vt2
+assert on_vt2["drm_master"] is True and on_vt2["drm_master_reacquires"] >= 1, on_vt2
+assert on_vt2["drm_setcrtcs"] >= on_vt1["drm_setcrtcs"] + on_vt2["heads"], on_vt2
+assert on_vt2["stuck_keys"] == 0 and on_vt2["cpu_readbacks"] == 0, on_vt2
+
+ds_hold.close()
+ws.close()
+xs.close()
+if foot_proc is not None:
+    foot_proc.terminate()
+    try:
+        foot_proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        foot_proc.kill()
+print("  PASS [Gate 5]: live multi-card DRM/KMS + foot + rootless Xwayland + virtio-gpu direct DMABUF scanout + real VT_PROCESS master drop/reacquire (0 stuck keys, 0 CPU readbacks)")
+PYEOF
+
+  # Graceful shutdown so oa-compositor cleanly restores CRTCs, drops master, and switches back to orig_vt!
+  cpid="$(cat "$live_tmp/comp.pid" 2>/dev/null || echo "$live_comp_pid")"
+  "${sudo_cmd[@]}" kill -TERM "$cpid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    "${sudo_cmd[@]}" kill -0 "$cpid" 2>/dev/null || break
+    sleep 0.2
+  done
+  live_comp_pid=""
+  rm -f "$live_tmp/comp.pid"
+  "${sudo_cmd[@]}" chvt "$orig_vt_num" 2>/dev/null || true
+  sleep 0.4
+  final_tty="$(cat /sys/class/tty/tty0/active 2>/dev/null || true)"
+  echo "  [5.6] Restored active VT: $final_tty"
+  [[ "$final_tty" == "tty${orig_vt_num}" ]] || { echo "FAIL: did not restore tty${orig_vt_num}, got $final_tty" >&2; exit 1; }
+fi
+
 echo "ALL M5 COMPOSITOR & MEDIA DAEMON GATES PASSED"
