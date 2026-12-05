@@ -533,6 +533,7 @@ typedef struct {
   int fd;
   uint32_t conn_id;
   uint32_t crtc_id;
+  uint32_t crtc_idx;
   int w;
   int h;
   int refresh;
@@ -546,6 +547,12 @@ typedef struct {
   int back;
   int flip_pending;
   uint32_t active_fb;
+  uint32_t overlay_planes[4];
+  int n_overlay_planes;
+  uint32_t overlay_fb[4];
+  OaDrmBuf cursor_buf;
+  int cursor_ready;
+  int cursor_visible;
 } OaDrmHead;
 
 static int g_card_fds[OA_MAX_CARDS];
@@ -783,6 +790,13 @@ static int oa_drm_open_card(int card_num) {
   }
 
   /* Fetch real DRM resources (connectors, CRTCs, encoders). */
+  {
+    struct drm_set_client_cap ucap;
+    memset(&ucap, 0, sizeof(ucap));
+    ucap.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES;
+    ucap.value = 1;
+    (void)oa_drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &ucap);
+  }
   struct drm_mode_card_res res;
   memset(&res, 0, sizeof(res));
   if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
@@ -841,6 +855,7 @@ static int oa_drm_open_card(int card_num) {
 
       /* Pick current CRTC if available, else first free reachable CRTC. */
       uint32_t picked_crtc = 0;
+      uint32_t picked_crtc_idx = 0;
       if (c2.encoder_id != 0) {
         struct drm_mode_get_encoder ge;
         memset(&ge, 0, sizeof(ge));
@@ -849,6 +864,7 @@ static int oa_drm_open_card(int card_num) {
           for (uint32_t j = 0; j < res.count_crtcs && j < 32; j++) {
             if (crtcs[j] == ge.crtc_id && !(used_crtcs & (1u << j))) {
               picked_crtc = ge.crtc_id;
+              picked_crtc_idx = j;
               used_crtcs |= (1u << j);
               break;
             }
@@ -863,6 +879,7 @@ static int oa_drm_open_card(int card_num) {
           for (uint32_t j = 0; j < res.count_crtcs && j < 32; j++) {
             if ((ge.possible_crtcs & (1u << j)) && !(used_crtcs & (1u << j))) {
               picked_crtc = crtcs[j];
+              picked_crtc_idx = j;
               used_crtcs |= (1u << j);
               break;
             }
@@ -882,6 +899,7 @@ static int oa_drm_open_card(int card_num) {
       h->fd = fd;
       h->conn_id = conns[i];
       h->crtc_id = picked_crtc;
+      h->crtc_idx = picked_crtc_idx;
       h->mode = chosen;
       h->w = (int)chosen.hdisplay;
       h->h = (int)chosen.vdisplay;
@@ -911,6 +929,89 @@ static int oa_drm_open_card(int card_num) {
         continue;
       }
       h->back = 1;
+      /* Discover hardware overlay planes for zero-copy DMABUF tile scanout. */
+      {
+        struct drm_mode_get_plane_res pr;
+        memset(&pr, 0, sizeof(pr));
+        if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) == 0 && pr.count_planes > 0) {
+          uint32_t *pids = (uint32_t *)calloc(pr.count_planes, sizeof(uint32_t));
+          if (pids) {
+            pr.plane_id_ptr = (uint64_t)(uintptr_t)pids;
+            if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) == 0) {
+              for (uint32_t pi = 0; pi < pr.count_planes && h->n_overlay_planes < 4; pi++) {
+                struct drm_mode_get_plane gp;
+                memset(&gp, 0, sizeof(gp));
+                gp.plane_id = pids[pi];
+                if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &gp) != 0) continue;
+                if (!(gp.possible_crtcs & (1u << h->crtc_idx))) continue;
+                /* Query plane "type" property: 0 = OVERLAY, 1 = PRIMARY, 2 = CURSOR */
+                struct drm_mode_obj_get_properties op;
+                memset(&op, 0, sizeof(op));
+                op.obj_id = pids[pi];
+                op.obj_type = DRM_MODE_OBJECT_PLANE;
+                if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != 0 || op.count_props == 0) continue;
+                uint32_t *pp = (uint32_t *)calloc(op.count_props, sizeof(uint32_t));
+                uint64_t *pv = (uint64_t *)calloc(op.count_props, sizeof(uint64_t));
+                if (pp && pv) {
+                  op.props_ptr = (uint64_t)(uintptr_t)pp;
+                  op.prop_values_ptr = (uint64_t)(uintptr_t)pv;
+                  if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) == 0) {
+                    int is_overlay = 0;
+                    for (uint32_t k = 0; k < op.count_props; k++) {
+                      struct drm_mode_get_property gprop;
+                      memset(&gprop, 0, sizeof(gprop));
+                      gprop.prop_id = pp[k];
+                      if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gprop) == 0 &&
+                          strcmp(gprop.name, "type") == 0 && pv[k] == 0 /* DRM_PLANE_TYPE_OVERLAY */) {
+                        is_overlay = 1;
+                        break;
+                      }
+                    }
+                    if (is_overlay) {
+                      h->overlay_planes[h->n_overlay_planes++] = pids[pi];
+                    }
+                  }
+                }
+                free(pp); free(pv);
+              }
+            }
+            free(pids);
+          }
+        }
+      }
+      /* Allocate crisp 64x64 ARGB8888 hardware cursor BO so pointer floats above overlay planes. */
+      {
+        struct drm_mode_create_dumb cd;
+        memset(&cd, 0, sizeof(cd));
+        cd.width = 64; cd.height = 64; cd.bpp = 32;
+        if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) == 0) {
+          struct drm_mode_map_dumb md;
+          memset(&md, 0, sizeof(md));
+          md.handle = cd.handle;
+          if (oa_drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) == 0) {
+            void *cm = mmap(NULL, (size_t)cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)md.offset);
+            if (cm != MAP_FAILED) {
+              memset(cm, 0, (size_t)cd.size);
+              for (int dy = 0; dy < 18; dy++) {
+                uint32_t *row = (uint32_t *)((uint8_t *)cm + (size_t)dy * cd.pitch);
+                int maxx = dy < 14 ? dy : (18 - dy);
+                for (int dx = 0; dx <= maxx; dx++) {
+                  row[dx] = (dx == 0 || dx == maxx || dy == 17) ? 0xff000000u : 0xffffffffu;
+                }
+              }
+              h->cursor_buf.handle = cd.handle;
+              h->cursor_buf.pitch = cd.pitch;
+              h->cursor_buf.size = cd.size;
+              h->cursor_buf.map = cm;
+              h->cursor_ready = 1;
+            }
+          }
+          if (!h->cursor_ready) {
+            struct drm_mode_destroy_dumb dd = { .handle = cd.handle };
+            (void)oa_drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+          }
+        }
+      }
       g_ndrm_heads++;
       added++;
     }
@@ -1097,6 +1198,74 @@ int64_t oa_drm_draw_cursor(int64_t i, int64_t lx, int64_t ly, int64_t quarter) {
 #endif
 }
 
+int64_t oa_drm_move_cursor(int64_t i, int64_t lx, int64_t ly, int64_t quarter, int64_t visible) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  OaDrmHead *h = &g_drm_heads[i];
+  if (!h->cursor_ready) return -1;
+  struct drm_mode_cursor cur;
+  memset(&cur, 0, sizeof(cur));
+  cur.crtc_id = h->crtc_id;
+  if (!visible) {
+    if (h->cursor_visible) {
+      cur.flags = DRM_MODE_CURSOR_BO;
+      cur.handle = 0;
+      (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_CURSOR, &cur);
+      h->cursor_visible = 0;
+    }
+    return 0;
+  }
+  int u, v;
+  if (quarter == 1) { u = (int)ly; v = h->h - 1 - (int)lx; }
+  else if (quarter == 2) { u = h->w - 1 - (int)lx; v = h->h - 1 - (int)ly; }
+  else if (quarter == 3) { u = h->w - 1 - (int)ly; v = (int)lx; }
+  else { u = (int)lx; v = (int)ly; }
+  if (u < 0) u = 0;
+  if (v < 0) v = 0;
+  if (u >= h->w) u = h->w - 1;
+  if (v >= h->h) v = h->h - 1;
+  if (!h->cursor_visible) {
+    cur.flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE;
+    cur.handle = h->cursor_buf.handle;
+    cur.width = 64;
+    cur.height = 64;
+    cur.x = u;
+    cur.y = v;
+    if (oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_CURSOR, &cur) == 0) h->cursor_visible = 1;
+  } else {
+    cur.flags = DRM_MODE_CURSOR_MOVE;
+    cur.x = u;
+    cur.y = v;
+    (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_CURSOR, &cur);
+  }
+  return 0;
+#else
+  (void)i; (void)lx; (void)ly; (void)quarter; (void)visible;
+  return 0;
+#endif
+}
+
+int64_t oa_drm_clear_overlay(int64_t i) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return 0;
+  OaDrmHead *h = &g_drm_heads[i];
+  for (int p = 0; p < h->n_overlay_planes; p++) {
+    if (h->overlay_fb[p] != 0) {
+      struct drm_mode_set_plane sp;
+      memset(&sp, 0, sizeof(sp));
+      sp.plane_id = h->overlay_planes[p];
+      sp.crtc_id = 0;
+      sp.fb_id = 0;
+      (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+      h->overlay_fb[p] = 0;
+    }
+  }
+#else
+  (void)i;
+#endif
+  return 0;
+}
+
 int64_t oa_drm_present_head(int64_t i) {
 #if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
   if (i < 0 || i >= g_ndrm_heads) return -2;
@@ -1183,6 +1352,31 @@ int64_t oa_drm_close(void) {
       rc.count_connectors = 1;
       (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_SETCRTC, &rc);
     }
+    for (int p = 0; p < h->n_overlay_planes; p++) {
+      if (g_drm_master_held && h->overlay_fb[p] != 0) {
+        struct drm_mode_set_plane sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.plane_id = h->overlay_planes[p];
+        (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+        h->overlay_fb[p] = 0;
+      }
+    }
+    if (h->cursor_ready) {
+      if (g_drm_master_held && h->cursor_visible) {
+        struct drm_mode_cursor cur;
+        memset(&cur, 0, sizeof(cur));
+        cur.flags = DRM_MODE_CURSOR_BO;
+        cur.crtc_id = h->crtc_id;
+        (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_CURSOR, &cur);
+      }
+      if (h->cursor_buf.map) munmap(h->cursor_buf.map, (size_t)h->cursor_buf.size);
+      if (h->cursor_buf.handle) {
+        struct drm_mode_destroy_dumb dd = { .handle = h->cursor_buf.handle };
+        (void)oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+      }
+      h->cursor_ready = 0;
+      h->cursor_visible = 0;
+    }
     oa_drm_free_dumb_fb(h->fd, &h->buf[0]);
     oa_drm_free_dumb_fb(h->fd, &h->buf[1]);
   }
@@ -1229,13 +1423,11 @@ static int64_t g_gpu_prime_imports = 0;
 static int64_t g_gpu_fb2_imports = 0;
 static int64_t g_gpu_direct_scanouts = 0;
 
-static const struct { uint32_t fmt; uint64_t mod; } g_gpu_fmts[6] = {
-  { 0x34325241u, 0ULL },                  /* AR24 DRM_FORMAT_MOD_LINEAR */
-  { 0x34325258u, 0ULL },                  /* XR24 DRM_FORMAT_MOD_LINEAR */
-  { 0x34324241u, 0ULL },                  /* AB24 DRM_FORMAT_MOD_LINEAR */
-  { 0x34324258u, 0ULL },                  /* XB24 DRM_FORMAT_MOD_LINEAR */
+static const struct { uint32_t fmt; uint64_t mod; } g_gpu_fmts[4] = {
   { 0x34325241u, 0x00ffffffffffffffULL }, /* AR24 DRM_FORMAT_MOD_INVALID (implicit) */
   { 0x34325258u, 0x00ffffffffffffffULL }, /* XR24 DRM_FORMAT_MOD_INVALID (implicit) */
+  { 0x34325241u, 0ULL },                  /* AR24 DRM_FORMAT_MOD_LINEAR */
+  { 0x34325258u, 0ULL },                  /* XR24 DRM_FORMAT_MOD_LINEAR */
 };
 
 int64_t oa_gpu_open(coax_v_u8 node) {
@@ -1268,10 +1460,10 @@ int64_t oa_gpu_open(coax_v_u8 node) {
   return 6;
 }
 
-int64_t oa_gpu_format_count(void) { return 6; }
+int64_t oa_gpu_format_count(void) { return 4; }
 
 int64_t oa_gpu_format(int64_t idx, int64_t field) {
-  if (idx < 0 || idx >= 6) return -1;
+  if (idx < 0 || idx >= 4) return -1;
   if (field == 0) return (int64_t)g_gpu_fmts[idx].fmt;
   if (field == 1) return (int64_t)(g_gpu_fmts[idx].mod >> 32);
   return (int64_t)(g_gpu_fmts[idx].mod & 0xffffffffULL);
@@ -1404,7 +1596,7 @@ int64_t oa_gpu_wait_fence(int64_t slot) {
 }
 
 /* Zero-copy scanout bind: NEVER calls glReadPixels, mmap, or CPU pixel memcpy! */
-int64_t oa_gpu_present_zero_copy(int64_t slot, int64_t head) {
+int64_t oa_gpu_present_tile(int64_t slot, int64_t head, int64_t dst_x, int64_t dst_y, int64_t dst_w, int64_t dst_h) {
   if (slot < 0 || slot >= OA_GPU_SLOTS || !g_gpu_slots[slot].used) return -1;
   if (!g_gpu_slots[slot].fence_synced) return -2;
 
@@ -1429,20 +1621,62 @@ int64_t oa_gpu_present_zero_copy(int64_t slot, int64_t head) {
     }
     if (target < 0) target = 0;
     OaDrmHead *h = &g_drm_heads[target];
-    if (s->fb2_created && s->drm_fb_id != 0 && h->fd == s->import_fd && s->w >= h->w && s->h >= h->h) {
-      /* Direct zero-copy hardware CRTC scanout of the client's imported DMABUF framebuffer! */
-      if (oa_drm_flip_fb(h, target, s->drm_fb_id) == 0) {
-        g_gpu_direct_scanouts++;
+    if (s->fb2_created && s->drm_fb_id != 0 && h->fd == s->import_fd) {
+      if (s->w >= h->w && s->h >= h->h && dst_x <= 0 && dst_y <= 0) {
+        /* Exact full-head direct zero-copy hardware CRTC primary flip! */
+        oa_drm_clear_overlay(target);
+        if (oa_drm_flip_fb(h, target, s->drm_fb_id) == 0) {
+          g_gpu_direct_scanouts++;
+        }
+      } else if (h->n_overlay_planes > 0) {
+        /* Sub-head or tiled zero-copy hardware DRM overlay plane scanout! */
+        int cw = (dst_w > 0 && dst_w <= s->w) ? (int)dst_w : s->w;
+        int ch = (dst_h > 0 && dst_h <= s->h) ? (int)dst_h : s->h;
+        if (cw > h->w) cw = h->w;
+        if (ch > h->h) ch = h->h;
+        int cx = (dst_x >= 0) ? (int)dst_x : ((h->w - cw) / 2);
+        int cy = (dst_y >= 0) ? (int)dst_y : ((h->h - ch) / 2);
+        if (cx < 0) cx = 0;
+        if (cy < 0) cy = 0;
+        if (cx + cw > h->w) cw = h->w - cx;
+        if (cy + ch > h->h) ch = h->h - cy;
+        if (cw > 0 && ch > 0) {
+          struct drm_mode_set_plane sp;
+          memset(&sp, 0, sizeof(sp));
+          sp.plane_id = h->overlay_planes[0];
+          sp.crtc_id = h->crtc_id;
+          sp.fb_id = s->drm_fb_id;
+          sp.crtc_x = cx;
+          sp.crtc_y = cy;
+          sp.crtc_w = (uint32_t)cw;
+          sp.crtc_h = (uint32_t)ch;
+          sp.src_x = 0;
+          sp.src_y = 0;
+          sp.src_w = (uint32_t)cw << 16;
+          sp.src_h = (uint32_t)ch << 16;
+          if (oa_drm_ioctl(h->fd, DRM_IOCTL_MODE_SETPLANE, &sp) == 0) {
+            h->overlay_fb[0] = s->drm_fb_id;
+            g_gpu_direct_scanouts++;
+          } else {
+            (void)oa_drm_present_head(target);
+          }
+        }
+      } else {
+        (void)oa_drm_present_head(target);
       }
     } else {
       (void)oa_drm_present_head(target);
     }
   }
 #else
-  (void)head;
+  (void)head; (void)dst_x; (void)dst_y; (void)dst_w; (void)dst_h;
 #endif
   g_gpu_slots[slot].presents++;
   return 0;
+}
+
+int64_t oa_gpu_present_zero_copy(int64_t slot, int64_t head) {
+  return oa_gpu_present_tile(slot, head, -1, -1, 0, 0);
 }
 
 int64_t oa_gpu_drop(int64_t slot) {
@@ -1450,10 +1684,19 @@ int64_t oa_gpu_drop(int64_t slot) {
 #if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
   OaGpuSlot *s = &g_gpu_slots[slot];
   if (s->drm_fb_id != 0 && s->import_fd >= 0) {
-    /* Ensure no live CRTC still scans out this FB before removing it. */
+    /* Ensure no live CRTC or overlay plane still scans out this FB before removing it. */
     for (int hi = 0; hi < g_ndrm_heads; hi++) {
       if (g_drm_heads[hi].fd == s->import_fd && g_drm_heads[hi].active_fb == s->drm_fb_id && g_drm_master_held) {
         (void)oa_drm_set_crtc_fb(&g_drm_heads[hi], g_drm_heads[hi].buf[g_drm_heads[hi].back].fb_id);
+      }
+      for (int p = 0; p < g_drm_heads[hi].n_overlay_planes; p++) {
+        if (g_drm_heads[hi].fd == s->import_fd && g_drm_heads[hi].overlay_fb[p] == s->drm_fb_id && g_drm_master_held) {
+          struct drm_mode_set_plane sp;
+          memset(&sp, 0, sizeof(sp));
+          sp.plane_id = g_drm_heads[hi].overlay_planes[p];
+          (void)oa_drm_ioctl(g_drm_heads[hi].fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+          g_drm_heads[hi].overlay_fb[p] = 0;
+        }
       }
     }
     uint32_t fb = s->drm_fb_id;

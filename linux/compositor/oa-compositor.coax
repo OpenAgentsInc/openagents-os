@@ -59,6 +59,7 @@ oa_gpu_device :: () -> int #foreign #effects(all);
 oa_gpu_import_dmabuf :: (fd: int, w: int, h: int, stride: int, offset: int, fmt: int, mod_hi: int, mod_lo: int) -> int #foreign #effects(all);
 oa_gpu_wait_fence :: (slot: int) -> int #foreign #effects(all);
 oa_gpu_present_zero_copy :: (slot: int, head: int) -> int #foreign #effects(all);
+oa_gpu_present_tile :: (slot: int, head: int, dst_x: int, dst_y: int, dst_w: int, dst_h: int) -> int #foreign #effects(all);
 oa_gpu_drop :: (slot: int) -> int #foreign #effects(all);
 oa_gpu_cpu_readbacks :: () -> int #foreign #effects(all);
 oa_gpu_stat :: (field: int) -> int #foreign #effects(all);
@@ -80,6 +81,8 @@ oa_drm_head_name :: (i: int, out: [] u8) -> int #foreign #effects(all);
 oa_drm_begin_frame :: (i: int) -> int #foreign #effects(all);
 oa_drm_blit_shm :: (i: int, pool_fd: int, pool_size: int, offset: int, stride: int, buf_w: int, buf_h: int, dst_x: int, dst_y: int, dst_w: int, dst_h: int, quarter: int, focused: int) -> int #foreign #effects(all);
 oa_drm_draw_cursor :: (i: int, lx: int, ly: int, quarter: int) -> int #foreign #effects(all);
+oa_drm_move_cursor :: (i: int, lx: int, ly: int, quarter: int, visible: int) -> int #foreign #effects(all);
+oa_drm_clear_overlay :: (i: int) -> int #foreign #effects(all);
 oa_drm_present_head :: (i: int) -> int #foreign #effects(all);
 oa_drm_drop_master :: () -> int #foreign #effects(all);
 oa_drm_set_master :: () -> int #foreign #effects(all);
@@ -229,6 +232,7 @@ CompSurf :: struct {
   dma_slot: int;
   dma_gen: int;
   is_xwayland: bool;
+  xw_win: int;
   is_virtio_gpu: bool;
   w: int;
   h: int;
@@ -287,6 +291,8 @@ Comp :: struct {
   n_term_cmd: int;
   browser_cmd: [256] u8;
   n_browser_cmd: int;
+  desktop_cmd: [256] u8;
+  n_desktop_cmd: int;
 
   // Pointer position (clamped to exact monitor union)
   px: int;
@@ -797,6 +803,7 @@ comp_init :: (c: [] Comp) {
   comp_load_default_keymap(c, "");
   c[0].n_term_cmd = comp_load_env_cmd("OA_TERMINAL", "foot", c[0].term_cmd[..]);
   c[0].n_browser_cmd = comp_load_env_cmd("OA_BROWSER", "google-chrome-stable", c[0].browser_cmd[..]);
+  c[0].n_desktop_cmd = comp_load_env_cmd("OA_DESKTOP_APP", "openagents-desktop", c[0].desktop_cmd[..]);
 }
 
 comp_sync_wm_screens :: (c: [] Comp) {
@@ -831,8 +838,8 @@ comp_total_stuck_keys :: (c: Comp) -> int {
   return comp_phys_keys_count(c) + dc_active_keys(c.ctrl[0]);
 }
 
-// Create a Wayland, Xwayland, or virtio-gpu surface and map it into the dwindle 9-desk WM.
-comp_create_surface :: (
+// Allocate a Wayland surface slot without spawning a WM tile yet (cursors/subsurfaces never pollute tiling!).
+comp_alloc_surface :: (
   c: [] Comp,
   client_idx: int,
   wl_id: int,
@@ -847,32 +854,79 @@ comp_create_surface :: (
     if !c[0].surfs[i].used { s_idx = i; break; }
   }
   if s_idx < 0 { return -1; }
-  win_id := wm_spawn(c[0].wm[..]);
-  if win_id <= 0 || win_id >= 256 { return -1; }
   rev := c[0].next_rev;
   c[0].next_rev += 1;
   c[0].surfs[s_idx] = CompSurf.{
     used = true,
     client = client_idx,
     wl_id = wl_id,
-    win_id = win_id,
+    win_id = 0,
     revision = rev,
     pend_buf = -1,
     cur_buf = -1,
     dma_slot = -1,
     dma_gen = 0,
     is_xwayland = is_xwayland,
+    xw_win = 0,
     is_virtio_gpu = is_virtio,
     w = w,
     h = h,
-    mapped = true
+    mapped = false
   };
   c[0].surfs[s_idx].nt = c_str_buf(title, c[0].surfs[s_idx].title[..]);
+  return s_idx;
+}
+
+// Promote a real top-level Wayland/Xwayland/virtio-gpu surface into the dwindle 9-desk WM.
+comp_map_toplevel :: (c: [] Comp, s_idx: int) -> int {
+  if s_idx < 0 || s_idx >= COMP_SURFS || !c[0].surfs[s_idx].used { return -1; }
+  if c[0].surfs[s_idx].win_id > 0 {
+    c[0].surfs[s_idx].mapped = true;
+    return c[0].surfs[s_idx].win_id;
+  }
+  win_id := wm_spawn(c[0].wm[..]);
+  if win_id <= 0 || win_id >= 256 { return -1; }
+  c[0].surfs[s_idx].win_id = win_id;
+  c[0].surfs[s_idx].mapped = true;
   c[0].win_surf[win_id] = s_idx;
   c[0].focused_surf = s_idx;
   _ = dc_on_focus_change(c[0].ctrl[..], s_idx);
   sc_damage_rect(c[0].top[..], 0, 0, c[0].top[0].bbox_w, c[0].top[0].bbox_h);
+  return win_id;
+}
+
+// Create a Wayland, Xwayland, or virtio-gpu surface and map it immediately into the dwindle 9-desk WM.
+comp_create_surface :: (
+  c: [] Comp,
+  client_idx: int,
+  wl_id: int,
+  w: int,
+  h: int,
+  is_xwayland: bool,
+  is_virtio: bool,
+  title: string
+) -> int {
+  s_idx := comp_alloc_surface(c, client_idx, wl_id, w, h, is_xwayland, is_virtio, title);
+  if s_idx < 0 { return -1; }
+  if comp_map_toplevel(c, s_idx) <= 0 {
+    c[0].surfs[s_idx].used = false;
+    return -1;
+  }
   return s_idx;
+}
+
+comp_update_hw_cursor :: (c: [] Comp) {
+  if !c[0].use_screen || !c[0].drm_master { return; }
+  nh := oa_drm_head_count();
+  for hi: 0..<nh {
+    if hi >= c[0].top[0].nheads { continue; }
+    hd := c[0].top[0].heads[hi];
+    if c[0].phead == hi {
+      _ = oa_drm_move_cursor(hi, c[0].px - hd.x, c[0].py - hd.y, hd.quarter, 1);
+    } else {
+      _ = oa_drm_move_cursor(hi, 0, 0, hd.quarter, 0);
+    }
+  }
 }
 
 comp_move_pointer :: (c: [] Comp, nx: int, ny: int, is_physical: bool) -> ScClampResult {
@@ -881,6 +935,7 @@ comp_move_pointer :: (c: [] Comp, nx: int, ny: int, is_physical: bool) -> ScClam
   c[0].px = res.x;
   c[0].py = res.y;
   c[0].phead = res.head;
+  comp_update_hw_cursor(c);
   c[0].dirty_scanout = true;
   return res;
 }
@@ -904,6 +959,7 @@ ChordAction :: enum u8 {
   toggle_record = 13;
   toggle_hands = 14;
   toggle_dictate = 15;
+  launch_desktop = 16;
 }
 
 // Pure daily-driver Super+* chord matcher (evdev keycodes).
@@ -911,6 +967,7 @@ comp_match_chord :: (super_down: bool, shift_down: bool, keycode: int) -> ChordA
   if !super_down { return ChordAction.none; }
   if keycode == 28 { return ChordAction.launch_terminal; } // KEY_ENTER
   if keycode == 48 { return ChordAction.launch_browser; }  // KEY_B
+  if keycode == 24 { return ChordAction.launch_desktop; }  // KEY_O
   if keycode == 16 { return ChordAction.close_focused; }   // KEY_Q
   if keycode >= 2 && keycode <= 10 {                       // KEY_1..KEY_9
     return ifx shift_down then ChordAction.move_to_desk else ChordAction.switch_desk;
@@ -964,6 +1021,10 @@ comp_sync_kbd_focus :: (c: [] Comp) {
     wl_send_kbd_enter(c, want_ci, want_wl);
     wl_send_kbd_modifiers(c, want_ci, c[0].mods_depressed);
   }
+  if s_idx >= 0 && c[0].surfs[s_idx].xw_win > 0 && c[0].xw_on {
+    xw_focus(c[0].xw_out[..], c[0].surfs[s_idx].xw_win);
+    comp_xw_flush(c);
+  }
 }
 
 comp_sync_layout_and_focus :: (c: [] Comp) {
@@ -978,6 +1039,8 @@ comp_sync_layout_and_focus :: (c: [] Comp) {
       if wid <= 0 || wid >= 256 { continue; }
       s_idx := c[0].win_surf[wid];
       if s_idx < 0 || !c[0].surfs[s_idx].used { continue; }
+      px := cast(int) (tiles[ti].rect.x * cast(f32) sw + 0.5);
+      py := cast(int) (tiles[ti].rect.y * cast(f32) sh + 0.5);
       pw := cast(int) (tiles[ti].rect.w * cast(f32) sw + 0.5);
       ph := cast(int) (tiles[ti].rect.h * cast(f32) sh + 0.5);
       if pw < 64 { pw = 64; }
@@ -989,6 +1052,14 @@ comp_sync_layout_and_focus :: (c: [] Comp) {
           c[0].surfs[s_idx].cfg_w = pw;
           c[0].surfs[s_idx].cfg_h = ph;
           wl_send_xdg_configure(c, c[0].clients[ci].h, c[0].surfs[s_idx].xdg_id, c[0].surfs[s_idx].top_id, pw, ph);
+        }
+      } else if c[0].surfs[s_idx].xw_win > 0 && c[0].xw_on {
+        if !c[0].surfs[s_idx].configured || c[0].surfs[s_idx].cfg_w != pw || c[0].surfs[s_idx].cfg_h != ph {
+          c[0].surfs[s_idx].configured = true;
+          c[0].surfs[s_idx].cfg_w = pw;
+          c[0].surfs[s_idx].cfg_h = ph;
+          xw_configure(c[0].xw_out[..], c[0].surfs[s_idx].xw_win, sc.x + px, sc.y + py, pw, ph);
+          comp_xw_flush(c);
         }
       }
     }
@@ -1034,17 +1105,32 @@ comp_composite_heads :: (c: [] Comp) {
     if hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { continue; }
     hd := c[0].top[0].heads[hi];
     nt := wm_tiles_on(c[0].wm[..], hi, tiles[..]);
-    has_direct_dma := false;
+    dma_presented := false;
+    full_dma := false;
     for ti: 0..<nt {
       wid := tiles[ti].id;
       if wid <= 0 || wid >= 256 { continue; }
       si := c[0].win_surf[wid];
-      if si >= 0 && c[0].surfs[si].used && c[0].surfs[si].cur_buf >= 0 {
-        bi := c[0].surfs[si].cur_buf;
-        if bi < COMP_BUFS && c[0].bufs[bi].used && c[0].bufs[bi].is_dmabuf { has_direct_dma = true; }
+      if si < 0 || !c[0].surfs[si].used { continue; }
+      bi := c[0].surfs[si].cur_buf;
+      if bi >= 0 && bi < COMP_BUFS && c[0].bufs[bi].used && c[0].bufs[bi].is_dmabuf && c[0].bufs[bi].gpu_slot >= 0 {
+        dx := cast(int) (tiles[ti].rect.x * cast(f32) hd.stood_w + 0.5);
+        dy := cast(int) (tiles[ti].rect.y * cast(f32) hd.stood_h + 0.5);
+        dw := cast(int) (tiles[ti].rect.w * cast(f32) hd.stood_w + 0.5);
+        dh := cast(int) (tiles[ti].rect.h * cast(f32) hd.stood_h + 0.5);
+        if nt == 1 && c[0].bufs[bi].w >= hd.panel_w && c[0].bufs[bi].h >= hd.panel_h && hd.quarter == 0 {
+          full_dma = true;
+        }
+        _ = oa_gpu_present_tile(c[0].bufs[bi].gpu_slot, hi, dx, dy, dw, dh);
+        dma_presented = true;
       }
     }
-    if has_direct_dma { continue; }
+    if !dma_presented {
+      _ = oa_drm_clear_overlay(hi);
+    }
+    if full_dma {
+      continue;
+    }
     if oa_drm_begin_frame(hi) != 0 { continue; }
     for ti: 0..<nt {
       wid := tiles[ti].id;
@@ -1072,6 +1158,35 @@ comp_composite_heads :: (c: [] Comp) {
     }
     _ = oa_drm_present_head(hi);
   }
+  comp_update_hw_cursor(c);
+}
+
+comp_present_surf_dmabuf :: (c: [] Comp, s_idx: int, gpu_slot: int) {
+  if !c[0].use_screen || !c[0].drm_master || gpu_slot < 0 {
+    _ = oa_gpu_present_zero_copy(gpu_slot, -1);
+    return;
+  }
+  wid := ifx s_idx >= 0 && s_idx < COMP_SURFS then c[0].surfs[s_idx].win_id else 0;
+  if wid > 0 && wid < 256 {
+    tiles: [WM_WINS] WmTile;
+    nh := oa_drm_head_count();
+    for hi: 0..<nh {
+      if hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { continue; }
+      hd := c[0].top[0].heads[hi];
+      nt := wm_tiles_on(c[0].wm[..], hi, tiles[..]);
+      for ti: 0..<nt {
+        if tiles[ti].id == wid {
+          dx := cast(int) (tiles[ti].rect.x * cast(f32) hd.stood_w + 0.5);
+          dy := cast(int) (tiles[ti].rect.y * cast(f32) hd.stood_h + 0.5);
+          dw := cast(int) (tiles[ti].rect.w * cast(f32) hd.stood_w + 0.5);
+          dh := cast(int) (tiles[ti].rect.h * cast(f32) hd.stood_h + 0.5);
+          _ = oa_gpu_present_tile(gpu_slot, hi, dx, dy, dw, dh);
+          return;
+        }
+      }
+    }
+  }
+  _ = oa_gpu_present_zero_copy(gpu_slot, -1);
 }
 
 comp_dispatch_chord :: (c: [] Comp, act: ChordAction, keycode: int) {
@@ -1080,6 +1195,8 @@ comp_dispatch_chord :: (c: [] Comp, act: ChordAction, keycode: int) {
     comp_spawn_str(c, cast(string) c[0].term_cmd[0..<c[0].n_term_cmd]);
   } else if act == ChordAction.launch_browser {
     comp_spawn_str(c, cast(string) c[0].browser_cmd[0..<c[0].n_browser_cmd]);
+  } else if act == ChordAction.launch_desktop {
+    comp_spawn_str(c, cast(string) c[0].desktop_cmd[0..<c[0].n_desktop_cmd]);
   } else if act == ChordAction.close_focused {
     if c[0].focused_surf >= 0 { comp_close_surface(c, c[0].focused_surf, true); }
   } else if act == ChordAction.switch_desk {
@@ -1553,7 +1670,7 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
       sid := wl_rd32(payload, 0);
       if sid > 0 && sid < COMP_OBJS {
         is_xw := c[0].xw_client == ci;
-        s_idx := comp_create_surface(c, ci, sid, 1280, 720, is_xw, c[0].clients[ci].is_virtio_guest, ifx is_xw then "xwayland" else "wl-client");
+        s_idx := comp_alloc_surface(c, ci, sid, 1280, 720, is_xw, c[0].clients[ci].is_virtio_guest, ifx is_xw then "xwayland" else "wl-client");
         if s_idx >= 0 {
           c[0].clients[ci].objs[sid] = WlObj.{ kind = WK_SURFACE, ref = s_idx, ver = obj.ver };
         }
@@ -1718,6 +1835,7 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
         if s_idx >= 0 && s_idx < COMP_SURFS {
           c[0].surfs[s_idx].top_id = tid;
           c[0].surfs[s_idx].configured = false;
+          _ = comp_map_toplevel(c, s_idx);
         }
         comp_sync_layout_and_focus(c);
         if s_idx >= 0 && s_idx < COMP_SURFS && !c[0].surfs[s_idx].configured {
@@ -1835,14 +1953,20 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
           b := c[0].bufs[cur];
           c[0].surfs[s_idx].w = b.w;
           c[0].surfs[s_idx].h = b.h;
-          c[0].surfs[s_idx].mapped = true;
+          if c[0].surfs[s_idx].win_id == 0 && (c[0].surfs[s_idx].is_virtio_gpu || (c[0].surfs[s_idx].is_xwayland && b.w >= 128 && b.h >= 128)) {
+            _ = comp_map_toplevel(c, s_idx);
+            comp_sync_layout_and_focus(c);
+          }
+          if c[0].surfs[s_idx].win_id > 0 {
+            c[0].surfs[s_idx].mapped = true;
+          }
           c[0].wl_commits += 1;
           if b.is_dmabuf {
             c[0].dmabuf_commits += 1;
             c[0].surfs[s_idx].dma_slot = b.dma_slot;
             c[0].surfs[s_idx].dma_gen = b.dma_gen;
             _ = dma_present_zero_copy(c[0].dma[..], b.dma_slot, b.dma_gen);
-            _ = oa_gpu_present_zero_copy(b.gpu_slot, -1);
+            comp_present_surf_dmabuf(c, s_idx, b.gpu_slot);
           } else {
             c[0].shm_commits += 1;
             c[0].dirty_scanout = true;
@@ -2128,6 +2252,17 @@ comp_xw_handle_msg :: (c: [] Comp, b: [] u8) {
       w := ifx c[0].xw_wins[idx].w > 0 then c[0].xw_wins[idx].w else 640;
       h := ifx c[0].xw_wins[idx].h > 0 then c[0].xw_wins[idx].h else 480;
       _ = xwm_register(c[0].xwm[..], win, sid, c[0].xw_wins[idx].x, c[0].xw_wins[idx].y, w, h, c[0].xw_wins[idx].ovr);
+      // Link Xwayland wl_surface -> X11 window, map into WM if top-level (!ovr), size to tile, and focus!
+      if !c[0].xw_wins[idx].ovr && c[0].xw_client >= 0 {
+        for si: 0..<COMP_SURFS {
+          if c[0].surfs[si].used && c[0].surfs[si].client == c[0].xw_client && c[0].surfs[si].wl_id == sid {
+            c[0].surfs[si].xw_win = win;
+            _ = comp_map_toplevel(c, si);
+            comp_sync_layout_and_focus(c);
+            break;
+          }
+        }
+      }
     }
   }
 }
@@ -2906,6 +3041,7 @@ tool_main :: () -> int #export_c #effects(all) {
   #assert comp_match_chord(false, false, 28) == ChordAction.none;
   #assert comp_match_chord(true, false, 28) == ChordAction.launch_terminal;
   #assert comp_match_chord(true, false, 48) == ChordAction.launch_browser;
+  #assert comp_match_chord(true, false, 24) == ChordAction.launch_desktop;
   #assert comp_match_chord(true, false, 16) == ChordAction.close_focused;
   #assert comp_match_chord(true, false, 2) == ChordAction.switch_desk;
   #assert comp_match_chord(true, false, 10) == ChordAction.switch_desk;
