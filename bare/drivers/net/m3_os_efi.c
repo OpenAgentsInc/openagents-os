@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "m3_os_silicon_root.h"
 #include "nic_boundary.h"
+#include "../xhci/xhci_driver.h"
+#include "../nvme/nvme_driver.h"
 #include "../../llm/qwen4_silicon_rt.h"
 
 int _fltused = 0;
@@ -185,6 +187,116 @@ uint32_t oa_nic_rx_poll(coax_v_u8 dst) {
 uint32_t oa_nic_tx_send(coax_rv_u8 frame, uint32_t flen) {
   if (!frame.data || flen == 0 || (int64_t)flen > frame.count) return 0;
   return nic_hw_tx_send(frame.data, flen);
+}
+
+/* ---- Coax View Wrappers Around xhci_driver.c & nvme_driver.c ---- */
+
+uint32_t oa_xhci_init(uint64_t ecam_base, coax_v_u32 out6) {
+  XhciInfo info;
+  if (!xhci_hw_init(ecam_base, &info)) return 0;
+  if (out6.data && out6.count >= 6) {
+    out6.data[0] = info.pci_bdf;
+    out6.data[1] = info.vendor_device;
+    out6.data[2] = info.max_ports;
+    out6.data[3] = info.kbd_slot;
+    out6.data[4] = info.mouse_slot;
+    out6.data[5] = info.hid_devices;
+  }
+  return 1;
+}
+
+uint32_t oa_xhci_poll(coax_v_u32 out_meta2, coax_v_u8 out_rep8) {
+  XhciRawEvent ev;
+  uint32_t kind = xhci_hw_poll_event(&ev);
+  if (kind == 0) return 0;
+  if (out_meta2.data && out_meta2.count >= 2) {
+    out_meta2.data[0] = ev.kind;
+    out_meta2.data[1] = ev.slot_id;
+  }
+  if (out_rep8.data && out_rep8.count >= 8) {
+    for (uint32_t i = 0; i < 8U; i++) out_rep8.data[i] = ev.report[i];
+  }
+  return kind;
+}
+
+uint32_t oa_nvme_init(uint64_t ecam_base, coax_v_u64 out4, coax_v_u8 out_serial24) {
+  NvmeInfo info;
+  if (!nvme_hw_init(ecam_base, &info)) return 0;
+  if (out4.data && out4.count >= 4) {
+    out4.data[0] = (uint64_t)info.pci_bdf;
+    out4.data[1] = (uint64_t)info.block_size;
+    out4.data[2] = info.nsze_lbas;
+    out4.data[3] = (uint64_t)info.version;
+  }
+  uint32_t slen = 0;
+  while (slen < 23U && info.serial[slen] != '\0') {
+    if (out_serial24.data && (int64_t)slen < out_serial24.count) {
+      out_serial24.data[slen] = (uint8_t)info.serial[slen];
+    }
+    slen++;
+  }
+  return (slen > 0U) ? slen : 1U;
+}
+
+uint32_t oa_nvme_state_load(coax_v_u64 out_meta5, coax_v_u8 out_theme24,
+                            coax_v_u8 out_rpath64, coax_v_u8 out_rbody256) {
+  NvmePersistMeta meta;
+  if (!nvme_state_load(&meta)) return 0;
+  uint32_t tlen = (meta.payload.theme_len <= 24U) ? meta.payload.theme_len : 24U;
+  uint32_t rplen = (meta.payload.route_path_len <= 64U) ? meta.payload.route_path_len : 64U;
+  uint32_t rblen = (meta.payload.route_body_len <= 256U) ? meta.payload.route_body_len : 256U;
+  if (out_meta5.data && out_meta5.count >= 5) {
+    out_meta5.data[0] = (uint64_t)meta.active_slot;
+    out_meta5.data[1] = meta.generation;
+    out_meta5.data[2] = (uint64_t)meta.crc32;
+    out_meta5.data[3] = (uint64_t)(uint32_t)meta.payload.app_counter;
+    out_meta5.data[4] = ((uint64_t)tlen << 32) | ((uint64_t)rplen << 16) | (uint64_t)rblen;
+  }
+  if (out_theme24.data && out_theme24.count >= 24) {
+    for (uint32_t i = 0; i < tlen; i++) out_theme24.data[i] = meta.payload.theme[i];
+  }
+  if (out_rpath64.data && out_rpath64.count >= 64) {
+    for (uint32_t i = 0; i < rplen; i++) out_rpath64.data[i] = meta.payload.route_path[i];
+  }
+  if (out_rbody256.data && out_rbody256.count >= 256) {
+    for (uint32_t i = 0; i < rblen; i++) out_rbody256.data[i] = meta.payload.route_body[i];
+  }
+  return 1;
+}
+
+uint32_t oa_nvme_state_save(coax_rv_u8 theme, uint32_t theme_len, int32_t app_counter,
+                            uint32_t boot_count, uint32_t web_ui_patched,
+                            coax_rv_u8 rpath, uint32_t rpath_len,
+                            coax_rv_u8 rbody, uint32_t rbody_len,
+                            coax_v_u64 out_meta3) {
+  NvmePersistPayload pay;
+  zero_bytes_fast(&pay, sizeof(pay));
+  uint32_t tlen = (theme_len <= 24U) ? theme_len : 24U;
+  if (theme.data && (int64_t)tlen <= theme.count) {
+    pay.theme_len = tlen;
+    for (uint32_t i = 0; i < tlen; i++) pay.theme[i] = theme.data[i];
+  }
+  pay.app_counter = app_counter;
+  pay.boot_count = boot_count;
+  pay.web_ui_patched = web_ui_patched;
+  uint32_t rplen = (rpath_len <= 64U) ? rpath_len : 64U;
+  if (rpath.data && (int64_t)rplen <= rpath.count) {
+    pay.route_path_len = rplen;
+    for (uint32_t i = 0; i < rplen; i++) pay.route_path[i] = rpath.data[i];
+  }
+  uint32_t rblen = (rbody_len <= 256U) ? rbody_len : 256U;
+  if (rbody.data && (int64_t)rblen <= rbody.count) {
+    pay.route_body_len = rblen;
+    for (uint32_t i = 0; i < rblen; i++) pay.route_body[i] = rbody.data[i];
+  }
+  NvmePersistMeta meta;
+  if (!nvme_state_save(&pay, &meta)) return 0;
+  if (out_meta3.data && out_meta3.count >= 3) {
+    out_meta3.data[0] = (uint64_t)meta.active_slot;
+    out_meta3.data[1] = meta.generation;
+    out_meta3.data[2] = (uint64_t)meta.crc32;
+  }
+  return 1;
 }
 
 /* ---- Live Physical GPU + Qwen4-35B-A3B Silicon Hooks (return 0 in non-VFIO mode) ---- */
@@ -547,6 +659,7 @@ static void discover_pcie_and_devices(const EFI_SYSTEM_TABLE *st, PciGpuInfo *gp
           if ((uint16_t)(id & 0xFFFFU) == 0xFFFFU) continue;
           gpu->pcie_funcs++;
           uint16_t vid = (uint16_t)(id & 0xFFFFU);
+          uint32_t cc = (*(volatile uint32_t *)(uintptr_t)(addr + 0x08U) >> 8) & 0xFFFFFFU;
           if (!gpu->found && is_supported_nvidia_gpu(id)) {
             gpu->found = true; gpu->domain = ent->SegmentGroup;
             gpu->bus = bus; gpu->dev = dev; gpu->fn = fn;
@@ -561,8 +674,8 @@ static void discover_pcie_and_devices(const EFI_SYSTEM_TABLE *st, PciGpuInfo *gp
                 else if (cur == 3U) gpu->bar3 = b;
               }
             }
-          } else if (vid == 0x8086U || vid == 0x1AF4U) {
-            /* Record NIC (e1000 / virtio-net) MMIO BARs so Ring-0 page tables map them UC! */
+          } else if (vid == 0x8086U || vid == 0x1AF4U || vid == 0x10ECU || cc == 0x0C0330U || cc == 0x010802U) {
+            /* Record NIC (e1000 / virtio-net / RTL8125), xHCI, and NVMe MMIO BARs so Ring-0 page tables map them UC! */
             uint32_t idx = 0;
             while (idx < 6U && g_extra_mmio_cnt < 32U) {
               bool is_io = false;

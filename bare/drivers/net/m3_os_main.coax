@@ -9,8 +9,9 @@
 //   - Ring-0 PCI `e1000` / `virtio-net` Ethernet/ARP/IPv4/ICMP/UDP/DHCPv4/TCPv4/HTTP/1.1 + SSE `:8080`
 #load "net_stack.coax";
 #load "../../boot/com1_foreign.coax";
+#load "../../../core/policy/bare-io-policy.coax";
 
-// ---- Narrow `#foreign` Hardware Boundary Hooks (provided by m3_os_efi.c + nic_boundary.c) ----
+// ---- Narrow `#foreign` Hardware Boundary Hooks (provided by m3_os_efi.c + drivers) ----
 
 gop_present_fb :: (fb: [] const u32, w: u32, h: u32, stride: u32) #foreign #effects(foreign, reads);
 gop_get_pixel  :: (x: u32, y: u32) -> u32 #foreign #effects(foreign);
@@ -19,6 +20,16 @@ oa_nic_rx_poll :: (dst: [] u8) -> u32 #foreign #effects(foreign, writes);
 oa_nic_tx_send :: (frame: [] const u8, flen: u32) -> u32 #foreign #effects(foreign, reads);
 oa_now_ms      :: () -> u32 #foreign #effects(foreign);
 oa_cpu_relax   :: () #foreign #effects(foreign);
+
+// Bare-Metal Profile A I/O Hooks (xHCI HID & NVMe Dual-Slot A/B Persistent State)
+oa_xhci_init       :: (ecam_base: u64, out6: [] u32) -> u32 #foreign #effects(foreign, writes);
+oa_xhci_poll       :: (out_meta2: [] u32, out_rep8: [] u8) -> u32 #foreign #effects(foreign, writes);
+oa_nvme_init       :: (ecam_base: u64, out4: [] u64, out_serial24: [] u8) -> u32 #foreign #effects(foreign, writes);
+oa_nvme_state_load :: (out_meta5: [] u64, out_theme24: [] u8, out_rpath64: [] u8, out_rbody256: [] u8) -> u32 #foreign #effects(foreign, writes);
+oa_nvme_state_save :: (
+  theme: [] const u8, theme_len: u32, app_counter: s32, boot_count: u32, web_ui_patched: u32,
+  rpath: [] const u8, rpath_len: u32, rbody: [] const u8, rbody_len: u32, out_meta3: [] u64
+) -> u32 #foreign #effects(foreign, reads, writes);
 
 // Live physical GPU / Qwen4 silicon hooks (return 0 in non-VFIO rehearsal mode).
 oa_live_gpu_tel        :: (out5: [] u64) -> u32 #foreign #effects(foreign, writes);
@@ -56,6 +67,15 @@ os_put_hex64 :: (v: u64) #effects(foreign, reads, traps) {
   os_puts("0x");
   for i: 0..<16 {
     sh := cast(u64)((15 - i) * 4);
+    d := cast(u8)((v >> sh) & 0xF);
+    com1_putc(cast(u8)(ifx d < 10 then 48 + d else 97 + d - 10));
+  }
+}
+
+os_put_hex32 :: (v: u32) #effects(foreign, reads, traps) {
+  os_puts("0x");
+  for i: 0..<8 {
+    sh := cast(u32)((7 - i) * 4);
     d := cast(u8)((v >> sh) & 0xF);
     com1_putc(cast(u8)(ifx d < 10 then 48 + d else 97 + d - 10));
   }
@@ -304,51 +324,134 @@ oa_m3_os_main :: (
     os_puts("GOP_SPLIT_PANE: SKIP\r\n");
   }
 
-  // ---- Stage B: Ring-0 PCI NIC + DHCPv4 + Live HTTP/1.1 SSE Server on :8080 ----
+  // ---- Stage B: Ring-0 PCI NIC + Profile A Bare I/O (xHCI HID & NVMe A/B State) ----
   mac: [6] u8;
   nic_kind := oa_nic_init(ecam_base, mac[..]);
-  if nic_kind == 0 {
+  net_init(ns, mac[..]);
+  ns[0].live_gpu_enabled = live_gpu;
+  ns[0].xhci_mouse_x = ren_w / 2;
+  ns[0].xhci_mouse_y = ren_h / 2;
+
+  // Probe USB xHCI HID controller (0x0C/0x03/0x30) post-ExitBootServices
+  xhci_info: [6] u32;
+  if oa_xhci_init(ecam_base, xhci_info[..]) != 0 {
+    ns[0].xhci_ready = true;
+    ns[0].xhci_kbd_slot = xhci_info[3];
+    ns[0].xhci_mouse_slot = xhci_info[4];
+    os_puts("XHCI_INIT: PASS bdf="); os_put_hex32(xhci_info[0]);
+    os_puts(" ports="); os_put_dec(cast(u64)xhci_info[2]);
+    os_puts(" kbd_slot="); os_put_dec(cast(u64)xhci_info[3]);
+    os_puts(" mouse_slot="); os_put_dec(cast(u64)xhci_info[4]);
+    os_puts(" hid_devs="); os_put_dec(cast(u64)xhci_info[5]);
+    os_puts("\r\n");
+  } else {
+    os_puts("XHCI_INIT: NONE\r\n");
+  }
+
+  // Probe Native PCIe NVMe (0x01/0x08/0x02) & attempt cold-boot persistent state restore BEFORE any write!
+  nvme_info: [4] u64;
+  nvme_serial: [24] u8;
+  nvme_slen := oa_nvme_init(ecam_base, nvme_info[..], nvme_serial[..]);
+  if nvme_slen != 0 {
+    ns[0].nvme_ready = true;
+    os_puts("NVME_INIT: PASS serial=");
+    ser_n := ifx nvme_slen > 24 then 24 else cast(int)nvme_slen;
+    for si: 0..<ser_n {
+      if nvme_serial[si] >= 32 && nvme_serial[si] < 127 { com1_putc(nvme_serial[si]); }
+    }
+    os_puts(" block_size="); os_put_dec(nvme_info[1]);
+    os_puts(" nsze="); os_put_dec(nvme_info[2]);
+    os_puts("\r\n");
+
+    lmeta: [5] u64;
+    ltheme: [24] u8;
+    lrpath: [64] u8;
+    lrbody: [256] u8;
+    if oa_nvme_state_load(lmeta[..], ltheme[..], lrpath[..], lrbody[..]) != 0 {
+      ns[0].nvme_persisted_hit = true;
+      ns[0].nvme_slot = cast(u8)(lmeta[0] & 1);
+      ns[0].nvme_gen = lmeta[1];
+      ns[0].nvme_crc32 = cast(u32)(lmeta[2] & 0xFFFFFFFF);
+      ns[0].nvme_app_counter = cast(s32)cast(u32)(lmeta[3] & 0xFFFFFFFF);
+      th_len := cast(int)((lmeta[4] >> 32) & 0xFF);
+      rp_len := cast(int)((lmeta[4] >> 16) & 0xFF);
+      rb_len := cast(int)(lmeta[4] & 0xFFFF);
+      if th_len > 24 { th_len = 24; }
+      if rp_len > 64 { rp_len = 64; }
+      if rb_len > 256 { rb_len = 256; }
+      if th_len > 0 {
+        _ = wm_apply_theme(wm, cast(string)ltheme[0..<th_len]);
+      }
+      if reg[0].slot_count > 1 && reg[0].slots[1].occupied {
+        reg[0].slots[1].state_mem[4] = ns[0].nvme_app_counter;
+      }
+      for i: 0..<rp_len { ns[0].custom_route_path[i] = lrpath[i]; }
+      ns[0].custom_route_path_len = rp_len;
+      for i: 0..<rb_len { ns[0].custom_route_body[i] = lrbody[i]; }
+      ns[0].custom_route_body_len = rb_len;
+
+      os_puts("NVME_PERSIST_LOAD: HIT slot=");
+      os_puts(ifx ns[0].nvme_slot == 1 then "B" else "A");
+      os_puts(" gen="); os_put_dec(ns[0].nvme_gen);
+      os_puts(" theme="); os_puts(cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
+      os_puts(" counter="); os_put_dec(cast(u64)cast(u32)ns[0].nvme_app_counter);
+      os_puts(" route=");
+      if rp_len > 0 { os_puts(cast(string)ns[0].custom_route_path[0..<rp_len]); }
+      else { os_puts("none"); }
+      os_puts(" crc32="); os_put_hex32(ns[0].nvme_crc32);
+      os_puts("\r\n");
+    } else {
+      os_puts("NVME_PERSIST_LOAD: EMPTY\r\n");
+    }
+  } else {
+    os_puts("NVME_INIT: NONE\r\n");
+  }
+
+  if nic_kind == 0 && !ns[0].xhci_ready && !ns[0].nvme_ready {
     os_puts("RING0_NET: FAIL no_pci_nic\r\n");
     return 3;
   }
-  net_init(ns, mac[..]);
-  ns[0].live_gpu_enabled = live_gpu;
 
-  // Send initial DHCP Discover and poll up to 1500 ms for DHCP Offer -> Request -> ACK!
   rx_buf: [1536] u8;
-  dlen := net_build_dhcp(ns, 1, 0, 0);
-  _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
-  dhcp_start := oa_now_ms();
-  dhcp_last_tx := dhcp_start;
-  while !ns[0].dhcp_bound {
-    now := oa_now_ms();
-    if now - dhcp_start >= 1500 { break; }
-    if now - dhcp_last_tx >= 450 {
-      dlen = net_build_dhcp(ns, 1, 0, 0);
-      _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
-      dhcp_last_tx = now;
-    }
-    rlen := oa_nic_rx_poll(rx_buf[..]);
-    if rlen > 0 {
-      txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
-      if txl > 0 {
-        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+  if nic_kind != 0 {
+    // Send initial DHCP Discover and poll up to 1500 ms for DHCP Offer -> Request -> ACK!
+    dlen := net_build_dhcp(ns, 1, 0, 0);
+    _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
+    dhcp_start := oa_now_ms();
+    dhcp_last_tx := dhcp_start;
+    while !ns[0].dhcp_bound {
+      now := oa_now_ms();
+      if now - dhcp_start >= 1500 { break; }
+      if now - dhcp_last_tx >= 450 {
+        dlen = net_build_dhcp(ns, 1, 0, 0);
+        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)dlen);
+        dhcp_last_tx = now;
       }
-    } else {
-      oa_cpu_relax();
+      rlen := oa_nic_rx_poll(rx_buf[..]);
+      if rlen > 0 {
+        txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
+        if txl > 0 {
+          _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+        }
+      } else {
+        oa_cpu_relax();
+      }
     }
+
+    os_puts("RING0_NET: PASS nic=");
+    if nic_kind == 1 { os_puts("e1000"); }
+    else if nic_kind == 2 { os_puts("virtio-net-legacy"); }
+    else if nic_kind == 4 { os_puts("rtl8125"); }
+    else { os_puts("virtio-net-modern"); }
+    os_puts(" mac="); os_put_mac(ns[0].my_mac[..]);
+    os_puts(" ip="); os_put_ip(ns[0].my_ip);
+    os_puts(" dhcp="); os_puts(ifx ns[0].dhcp_bound then "BOUND" else "STATIC_FALLBACK");
+    os_puts("\r\n");
+
+    os_puts("RING0_HTTP_READY ip="); os_put_ip(ns[0].my_ip); os_puts(" port=8080\r\n");
+  } else {
+    os_puts("RING0_NET: NONE local_bare_io=1\r\n");
   }
-
-  os_puts("RING0_NET: PASS nic=");
-  if nic_kind == 1 { os_puts("e1000"); }
-  else if nic_kind == 2 { os_puts("virtio-net-legacy"); }
-  else { os_puts("virtio-net-modern"); }
-  os_puts(" mac="); os_put_mac(ns[0].my_mac[..]);
-  os_puts(" ip="); os_put_ip(ns[0].my_ip);
-  os_puts(" dhcp="); os_puts(ifx ns[0].dhcp_bound then "BOUND" else "STATIC_FALLBACK");
-  os_puts("\r\n");
-
-  os_puts("RING0_HTTP_READY ip="); os_put_ip(ns[0].my_ip); os_puts(" port=8080\r\n");
 
   // Cooperative Ring-0 service loop: poll NIC RX/TX, drive SSE + 60 Hz `#script` ticks, serve live curl!
   loop_start := oa_now_ms();
@@ -374,14 +477,91 @@ oa_m3_os_main :: (
       if now - shutdown_at >= 250 { break; }
     }
 
-    // Drain up to 8 RX frames per cycle
-    for rx_i: 0..<8 {
-      rlen := oa_nic_rx_poll(rx_buf[..]);
-      if rlen == 0 { break; }
-      txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
-      if txl > 0 {
-        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+    // Poll USB xHCI HID keyboard & mouse post-ExitBootServices via #authority decode rules
+    if ns[0].xhci_ready {
+      xmeta: [2] u32;
+      xrep: [8] u8;
+      for xi: 0..<4 {
+        ekind := oa_xhci_poll(xmeta[..], xrep[..]);
+        if ekind == 0 { break; }
+        if ekind == 1 {
+          kev := xhci_hid_kbd_decode(xrep[..]);
+          if kev.valid {
+            ns[0].xhci_keys_rx += 1;
+            ns[0].xhci_last_key = kev.ascii;
+            os_puts("XHCI_HID_KEY: slot="); os_put_dec(cast(u64)xmeta[1]);
+            os_puts(" usage=0x"); os_put_hex_byte(kev.keycode);
+            os_puts(" mod=0x"); os_put_hex_byte(kev.modifiers);
+            os_puts(" ascii=");
+            if kev.ascii >= 32 && kev.ascii < 127 {
+              com1_putc(kev.ascii);
+            } else {
+              os_put_dec(cast(u64)kev.ascii);
+            }
+            os_puts("\r\n");
+            if kev.ascii == cast(u8)HID_KEY_F1 { wm[0].tab = WmRightTab.hud; }
+            else if kev.ascii == cast(u8)HID_KEY_F2 { wm[0].tab = WmRightTab.apps; }
+            else if kev.ascii == cast(u8)HID_KEY_F3 { wm[0].tab = WmRightTab.app; }
+          }
+        } else if ekind == 2 {
+          mev := xhci_hid_mouse_apply(ns[0].xhci_mouse_x, ns[0].xhci_mouse_y, ren_w, ren_h, xrep[..]);
+          if mev.valid {
+            ns[0].xhci_mouse_x = mev.x;
+            ns[0].xhci_mouse_y = mev.y;
+            os_puts("XHCI_HID_MOUSE: slot="); os_put_dec(cast(u64)xmeta[1]);
+            os_puts(" btn="); os_put_dec(cast(u64)mev.buttons);
+            os_puts(" x="); os_put_dec(cast(u64)mev.x);
+            os_puts(" y="); os_put_dec(cast(u64)mev.y);
+            os_puts("\r\n");
+          }
+        }
       }
+    }
+
+    // Drain up to 8 RX frames per cycle
+    if nic_kind != 0 {
+      for rx_i: 0..<8 {
+        rlen := oa_nic_rx_poll(rx_buf[..]);
+        if rlen == 0 { break; }
+        txl := net_rx_frame(ns, rx_buf[..], cast(int)rlen, now, wm, reg, comp, scratch, wres, tc);
+        if txl > 0 {
+          _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+        }
+      }
+    }
+
+    // Synchronously commit pending NVMe dual-slot A/B persistent state before transmitting HTTP 200!
+    if ns[0].nvme_save_requested {
+      ns[0].nvme_save_requested = false;
+      smeta: [3] u64;
+      ns[0].nvme_boot_count += 1;
+      sok := oa_nvme_state_save(
+        wm[0].theme.name[..], cast(u32)wm[0].theme.name_len,
+        ns[0].nvme_app_counter, ns[0].nvme_boot_count, wm[0].web_ui_patches,
+        ns[0].custom_route_path[..], cast(u32)ns[0].custom_route_path_len,
+        ns[0].custom_route_body[..], cast(u32)ns[0].custom_route_body_len,
+        smeta[..]
+      ) != 0;
+      if sok {
+        ns[0].nvme_persisted_hit = true;
+        ns[0].nvme_slot = cast(u8)(smeta[0] & 1);
+        ns[0].nvme_gen = smeta[1];
+        ns[0].nvme_crc32 = cast(u32)(smeta[2] & 0xFFFFFFFF);
+        os_puts("NVME_PERSIST_SAVE: PASS slot=");
+        os_puts(ifx ns[0].nvme_slot == 1 then "B" else "A");
+        os_puts(" gen="); os_put_dec(ns[0].nvme_gen);
+        os_puts(" theme="); os_puts(cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
+        os_puts(" counter="); os_put_dec(cast(u64)cast(u32)ns[0].nvme_app_counter);
+        os_puts(" route=");
+        if ns[0].custom_route_path_len > 0 {
+          os_puts(cast(string)ns[0].custom_route_path[0..<ns[0].custom_route_path_len]);
+        }
+        os_puts(" crc32="); os_put_hex32(ns[0].nvme_crc32);
+        os_puts("\r\n");
+      } else {
+        os_puts("NVME_PERSIST_SAVE: FAIL\r\n");
+      }
+      net_finish_persist_resp(ns, ns[0].nvme_save_conn, wm, sok);
     }
 
     // Pump ONE live RTX 4080 Qwen4 prefill or decode token per cycle for active live SSE streams!
@@ -415,10 +595,12 @@ oa_m3_os_main :: (
     }
 
     // Pump up to 8 TX / SSE segments per cycle
-    for tx_i: 0..<8 {
-      txl := net_poll_tx(ns, wm, reg, fb, now, eres);
-      if txl <= 0 { break; }
-      _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+    if nic_kind != 0 {
+      for tx_i: 0..<8 {
+        txl := net_poll_tx(ns, wm, reg, fb, now, eres);
+        if txl <= 0 { break; }
+        _ = oa_nic_tx_send(ns[0].tx_frame[..], cast(u32)txl);
+      }
     }
 
     // Log live HTTP/SSE milestones on COM1 as they happen!

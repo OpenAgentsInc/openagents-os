@@ -117,6 +117,30 @@ NetStack :: struct {
   sse_streams_done: u64;
   web_ui_patched_via_http: bool;
   shutdown_requested: bool;
+
+  // Profile A Bare-Metal I/O (xHCI HID + NVMe A/B Persistent State + Hot-Patched Route)
+  xhci_ready: bool;
+  xhci_kbd_slot: u32;
+  xhci_mouse_slot: u32;
+  xhci_keys_rx: u32;
+  xhci_last_key: u8;
+  xhci_mouse_x: s32;
+  xhci_mouse_y: s32;
+
+  nvme_ready: bool;
+  nvme_persisted_hit: bool;
+  nvme_slot: u8;
+  nvme_gen: u64;
+  nvme_crc32: u32;
+  nvme_app_counter: s32;
+  nvme_boot_count: u32;
+  nvme_save_requested: bool;
+  nvme_save_conn: int;
+
+  custom_route_path_len: int;
+  custom_route_path: [64] u8;
+  custom_route_body_len: int;
+  custom_route_body: [256] u8;
 }
 
 // ---- Big-Endian & Wrapping 32-Bit Helpers ----
@@ -447,6 +471,29 @@ net_tx_append_json_escaped :: (ns: [] NetStack, slot: int, s: string) #effects(r
   }
 }
 
+net_append_u64 :: (dst: [] u8, pos: int, v: u64) -> int #effects(reads, writes, traps) {
+  p := pos;
+  if v == 0 {
+    if p < dst.count { dst[p] = '0'; p += 1; }
+    return p;
+  }
+  tmp: [20] u8;
+  n := 0;
+  cur := v;
+  while cur > 0 && n < 20 {
+    tmp[n] = cast(u8)(48 + (cur % 10));
+    n += 1;
+    cur = cur / 10;
+  }
+  for i: 0..<n {
+    if p < dst.count {
+      dst[p] = tmp[n - 1 - i];
+      p += 1;
+    }
+  }
+  return p;
+}
+
 net_queue_http_resp :: (ns: [] NetStack, slot: int, status: string, ctype: string, body: [] const u8, body_len: int) #effects(reads, writes, traps) {
   net_tx_append_str(ns, slot, "HTTP/1.1 ");
   net_tx_append_str(ns, slot, status);
@@ -456,6 +503,30 @@ net_queue_http_resp :: (ns: [] NetStack, slot: int, status: string, ctype: strin
   net_tx_append_dec(ns, slot, body_len);
   net_tx_append_str(ns, slot, "\r\nConnection: close\r\n\r\n");
   net_tx_append_bytes(ns, slot, body, body_len);
+}
+
+net_finish_persist_resp :: (ns: [] NetStack, slot: int, wm: [] WmState, ok: bool) #effects(reads, writes, traps) {
+  if slot < 0 || slot >= NET_MAX_TCP_CONNS { return; }
+  pb: [384] u8;
+  p := 0;
+  p = svm_append_str(pb[..], p, "{\"saved\":");
+  p = svm_append_str(pb[..], p, ifx ok then "true" else "false");
+  p = svm_append_str(pb[..], p, ",\"slot\":\"");
+  p = svm_append_str(pb[..], p, ifx ns[0].nvme_slot == 1 then "B" else "A");
+  p = svm_append_str(pb[..], p, "\",\"generation\":");
+  p = net_append_u64(pb[..], p, ns[0].nvme_gen);
+  p = svm_append_str(pb[..], p, ",\"crc32\":");
+  p = net_append_u64(pb[..], p, cast(u64)ns[0].nvme_crc32);
+  p = svm_append_str(pb[..], p, ",\"theme\":\"");
+  p = svm_append_str(pb[..], p, cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
+  p = svm_append_str(pb[..], p, "\",\"counter\":");
+  p = svm_append_dec(pb[..], p, cast(int)ns[0].nvme_app_counter);
+  p = svm_append_str(pb[..], p, ",\"route_path\":\"");
+  if ns[0].custom_route_path_len > 0 {
+    p = svm_append_str(pb[..], p, cast(string)ns[0].custom_route_path[0..<ns[0].custom_route_path_len]);
+  }
+  p = svm_append_str(pb[..], p, "\"}\n");
+  net_queue_http_resp(ns, slot, ifx ok then "200 OK" else "500 Internal Server Error", "application/json", pb[..], p);
 }
 
 net_queue_sse_delta :: (ns: [] NetStack, slot: int, chunk: string) #effects(reads, writes, traps) {
@@ -604,9 +675,91 @@ net_try_handle_http :: (
     p = svm_append_dec(hb[..], p, cast(int)wm[0].web_ui_patches);
     p = svm_append_str(hb[..], p, ",\"frames\":");
     p = svm_append_dec(hb[..], p, cast(int)wm[0].frames_rendered);
+    p = svm_append_str(hb[..], p, ",\"xhci_ready\":");
+    p = svm_append_str(hb[..], p, ifx ns[0].xhci_ready then "true" else "false");
+    p = svm_append_str(hb[..], p, ",\"xhci_keys\":");
+    p = svm_append_dec(hb[..], p, cast(int)ns[0].xhci_keys_rx);
+    p = svm_append_str(hb[..], p, ",\"nvme_ready\":");
+    p = svm_append_str(hb[..], p, ifx ns[0].nvme_ready then "true" else "false");
+    p = svm_append_str(hb[..], p, ",\"nvme_gen\":");
+    p = svm_append_dec(hb[..], p, cast(int)ns[0].nvme_gen);
+    p = svm_append_str(hb[..], p, ",\"persisted_counter\":");
+    p = svm_append_dec(hb[..], p, cast(int)ns[0].nvme_app_counter);
     p = svm_append_str(hb[..], p, "}\n");
     net_queue_http_resp(ns, slot, "200 OK", "application/json", hb[..], p);
     return true;
+  }
+
+  // 2b. GET /persisted -> NVMe A/B persistent state snapshot
+  if method == "GET" && path == "/persisted" {
+    pb: [512] u8;
+    p := 0;
+    p = svm_append_str(pb[..], p, "{\"nvme_ready\":");
+    p = svm_append_str(pb[..], p, ifx ns[0].nvme_ready then "true" else "false");
+    p = svm_append_str(pb[..], p, ",\"hit\":");
+    p = svm_append_str(pb[..], p, ifx ns[0].nvme_persisted_hit then "true" else "false");
+    p = svm_append_str(pb[..], p, ",\"slot\":\"");
+    p = svm_append_str(pb[..], p, ifx ns[0].nvme_slot == 1 then "B" else "A");
+    p = svm_append_str(pb[..], p, "\",\"generation\":");
+    p = svm_append_dec(pb[..], p, cast(int)ns[0].nvme_gen);
+    p = svm_append_str(pb[..], p, ",\"crc32\":");
+    p = net_append_u64(pb[..], p, cast(u64)ns[0].nvme_crc32);
+    p = svm_append_str(pb[..], p, ",\"theme\":\"");
+    p = svm_append_str(pb[..], p, cast(string)wm[0].theme.name[0..<wm[0].theme.name_len]);
+    p = svm_append_str(pb[..], p, "\",\"counter\":");
+    p = svm_append_dec(pb[..], p, cast(int)ns[0].nvme_app_counter);
+    p = svm_append_str(pb[..], p, ",\"route_path\":\"");
+    if ns[0].custom_route_path_len > 0 {
+      p = svm_append_str(pb[..], p, cast(string)ns[0].custom_route_path[0..<ns[0].custom_route_path_len]);
+    }
+    p = svm_append_str(pb[..], p, "\",\"xhci_keys\":");
+    p = svm_append_dec(pb[..], p, cast(int)ns[0].xhci_keys_rx);
+    p = svm_append_str(pb[..], p, "}\n");
+    net_queue_http_resp(ns, slot, "200 OK", "application/json", pb[..], p);
+    return true;
+  }
+
+  // 2c. POST /persist/save -> switch theme (default amber), install hot-patched /custom route, commit to NVMe A/B journal
+  if method == "POST" && path == "/persist/save" {
+    want_theme := "amber";
+    if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "emerald") >= 0 {
+      want_theme = "emerald";
+    } else if wm_find_sub(ns[0].conns[slot].rx_buf[hdr_end..<(hdr_end + clen)], clen, "midnight") >= 0 {
+      want_theme = "midnight";
+    }
+    _ = wm_apply_theme(wm, want_theme);
+    if reg[0].slot_count > 1 && reg[0].slots[1].occupied {
+      ns[0].nvme_app_counter = reg[0].slots[1].state_mem[4];
+    } else {
+      ns[0].nvme_app_counter += 1;
+    }
+    ns[0].custom_route_path_len = svm_append_str(ns[0].custom_route_path[..], 0, "/custom");
+    rb := 0;
+    rb = svm_append_str(ns[0].custom_route_body[..], rb, "{\"route\":\"/custom\",\"persisted\":true,\"theme\":\"");
+    rb = svm_append_str(ns[0].custom_route_body[..], rb, want_theme);
+    rb = svm_append_str(ns[0].custom_route_body[..], rb, "\",\"counter\":");
+    rb = svm_append_dec(ns[0].custom_route_body[..], rb, cast(int)ns[0].nvme_app_counter);
+    rb = svm_append_str(ns[0].custom_route_body[..], rb, "}\n");
+    ns[0].custom_route_body_len = rb;
+
+    if ns[0].nvme_ready {
+      ns[0].nvme_save_requested = true;
+      ns[0].nvme_save_conn = slot;
+    } else {
+      eb: [64] u8;
+      en := svm_append_str(eb[..], 0, "{\"saved\":false,\"error\":\"nvme_unavailable\"}\n");
+      net_queue_http_resp(ns, slot, "503 Service Unavailable", "application/json", eb[..], en);
+    }
+    return true;
+  }
+
+  // 2d. Hot-patched persistent custom HTTP route (restored across cold reboots from NVMe!)
+  if method == "GET" && ns[0].custom_route_path_len > 0 {
+    cpath := cast(string)ns[0].custom_route_path[0..<ns[0].custom_route_path_len];
+    if path == cpath {
+      net_queue_http_resp(ns, slot, "200 OK", "application/json", ns[0].custom_route_body[..], ns[0].custom_route_body_len);
+      return true;
+    }
   }
 
   // 3. GET /v1/models -> OpenAI-compatible model list
@@ -922,6 +1075,7 @@ net_poll_tx :: (
 
     // Once all response bytes are ACKed and SSE is finished, send FIN|ACK cleanly!
     if st == TCP_ESTABLISHED && ns[0].conns[i].http_handled && !ns[0].conns[i].sse_active
+    && !(ns[0].nvme_save_requested && ns[0].nvme_save_conn == i)
     && ns[0].conns[i].tx_acked >= ns[0].conns[i].tx_len && !ns[0].conns[i].fin_sent {
       fin_seq := net_u32_add(ns[0].conns[i].tx_base_seq, cast(u32)ns[0].conns[i].tx_len);
       flen := net_build_tcp_seg(

@@ -1,0 +1,664 @@
+// OpenAgents OS: Bare-Metal Profile A Motherboard I/O Policy (#authority).
+//
+// Pure, fail-closed, `--freestanding --no-float` driver invariants verified with
+// `#test`/`#forall` and 0 surviving mutants:
+//   1. USB xHCI (0x0C/0x03/0x30): TRB ring wrap & cycle-bit toggle, slot/endpoint
+//      ID bounds (1..255 / 1..31), USB HID boot keyboard report -> ASCII/special-key
+//      translation, and HID boot mouse delta clamping.
+//   2. Realtek RTL8125 2.5GbE (10ec:8125 / 10ec:8126): PCIe ID classification,
+//      PHYStatus link-speed decode (10/100/1000/2500 Mbps), TX/RX descriptor ring
+//      wrap with OWN/EOR flags, and Ethernet MTU bounds (60..1514 bytes).
+//   3. Native PCIe NVMe (0x01/0x08/0x02) & Crash-Safe Dual-Slot A/B Persistent State:
+//      Admin/IO SQ/CQ tail/head wrap & phase toggle (1..64 entries), overflow-safe
+//      LBA & block-count bounds, IEEE 802.3 CRC32, `OAOSNVME` header validation,
+//      and monotonic generation A/B slot selection.
+#authority;
+
+// ---- 1. USB xHCI Constants & Types ----
+
+XHCI_PCI_CLASS      :: 0x0C;
+XHCI_PCI_SUBCLASS   :: 0x03;
+XHCI_PCI_PROGIF     :: 0x30;
+XHCI_MIN_SLOT       :: 1;
+XHCI_MAX_SLOT       :: 255;
+XHCI_MIN_EP         :: 1;
+XHCI_MAX_EP         :: 31;
+XHCI_MAX_RING_TRBS  :: 255;
+
+HID_MOD_LSHIFT      :: 0x02;
+HID_MOD_RSHIFT      :: 0x20;
+HID_MOD_SHIFT_MASK  :: 0x22;
+
+HID_KEY_BACKSPACE   :: 8;
+HID_KEY_TAB         :: 9;
+HID_KEY_ENTER       :: 10;
+HID_KEY_ESC         :: 27;
+HID_KEY_F1          :: 0x81;
+HID_KEY_F2          :: 0x82;
+HID_KEY_F3          :: 0x83;
+HID_KEY_F4          :: 0x84;
+
+XhciRingPos :: struct {
+  ok: bool;
+  index: u32;
+  cycle: u32;
+  wrapped: bool;
+}
+
+XhciKbdEvent :: struct {
+  valid: bool;
+  keycode: u8;
+  ascii: u8;
+  modifiers: u8;
+}
+
+XhciMouseEvent :: struct {
+  valid: bool;
+  buttons: u8;
+  x: s32;
+  y: s32;
+}
+
+// ---- 2. Realtek RTL8125 2.5GbE Constants & Types ----
+
+RTL8125_PCI_VENDOR     :: 0x10EC;
+RTL8125_PCI_DEV_8125   :: 0x8125;
+RTL8125_PCI_DEV_8126   :: 0x8126;
+
+RTL8125_PHY_LINK_UP    :: 0x02;
+RTL8125_PHY_10M        :: 0x04;
+RTL8125_PHY_100M       :: 0x08;
+RTL8125_PHY_1000M      :: 0x10;
+RTL8125_PHY_2500M      :: 0x40;
+
+RTL8125_DESC_OWN       :: 0x80000000;
+RTL8125_DESC_EOR       :: 0x40000000;
+RTL8125_DESC_USER_MASK :: 0x3FFFFFFF;
+RTL8125_RING_MIN       :: 2;
+RTL8125_RING_MAX       :: 256;
+
+ETH_MIN_FRAME_BYTES    :: 60;
+ETH_MAX_FRAME_BYTES    :: 1514;
+
+RtlRingNext :: struct {
+  ok: bool;
+  next_idx: u32;
+  desc_flags: u32;
+}
+
+// ---- 3. Native PCIe NVMe & Persistent State Constants & Types ----
+
+NVME_PCI_CLASS         :: 0x01;
+NVME_PCI_SUBCLASS      :: 0x08;
+NVME_PCI_PROGIF        :: 0x02;
+NVME_QUEUE_MIN         :: 1;
+NVME_QUEUE_MAX         :: 64;
+NVME_MAX_IO_BLOCKS     :: 64;
+
+// 8-byte ASCII magic "OAOSNVME" in little-endian u32 words.
+NVME_STATE_MAGIC_LO    :: 0x534F414F;
+NVME_STATE_MAGIC_HI    :: 0x454D564E;
+NVME_STATE_VERSION     :: 1;
+NVME_STATE_SLOT_A_LBA  :: 64;
+NVME_STATE_SLOT_B_LBA  :: 80;
+
+NvmeQueueStep :: struct {
+  ok: bool;
+  next_idx: u32;
+  phase: u32;
+  wrapped: bool;
+}
+
+NvmeStateHeader :: struct {
+  magic_lo: u32;
+  magic_hi: u32;
+  version: u32;
+  generation: u64;
+  payload_len: u32;
+  crc32: u32;
+}
+
+NvmeSlotChoice :: struct {
+  valid: bool;
+  active_slot: u8;
+  next_write_slot: u8;
+  generation: u64;
+}
+
+// ---- Authoritative xHCI Rules ----
+
+xhci_is_controller :: (class_code: u8, subclass: u8, progif: u8) -> bool #effects(computes) {
+  return class_code == XHCI_PCI_CLASS && subclass == XHCI_PCI_SUBCLASS && progif == XHCI_PCI_PROGIF;
+}
+
+xhci_slot_ep_valid :: (slot_id: u32, max_slots: u32, ep_id: u32) -> bool #effects(computes) {
+  if max_slots < XHCI_MIN_SLOT || max_slots > XHCI_MAX_SLOT {
+    return false;
+  }
+  if slot_id < XHCI_MIN_SLOT || slot_id > max_slots {
+    return false;
+  }
+  return ep_id >= XHCI_MIN_EP && ep_id <= XHCI_MAX_EP;
+}
+
+xhci_trb_advance :: (index: u32, cycle: u32, usable_trbs: u32) -> XhciRingPos #effects(traps) {
+  fail: XhciRingPos;
+  if usable_trbs < 1 || usable_trbs > XHCI_MAX_RING_TRBS {
+    return fail;
+  }
+  if index >= usable_trbs || cycle > 1 {
+    return fail;
+  }
+  next := index + 1;
+  if next == usable_trbs {
+    return XhciRingPos.{ ok = true, index = 0, cycle = cycle ^ 1, wrapped = true };
+  }
+  return XhciRingPos.{ ok = true, index = next, cycle = cycle, wrapped = false };
+}
+
+xhci_hid_keycode_to_ascii :: (modifier: u8, usage: u8) -> u8 #effects(reads, traps) {
+  shift := (modifier & HID_MOD_SHIFT_MASK) != 0;
+  if usage >= 0x04 && usage <= 0x1D {
+    base := cast(u8)(ifx shift then 65 else 97);
+    return base + (usage - 0x04);
+  }
+  if usage >= 0x1E && usage <= 0x26 {
+    if !shift {
+      return cast(u8)49 + (usage - 0x1E);
+    }
+    syms := [9] u8.['!', '@', '#', '$', '%', '^', '&', '*', '('];
+    return syms[cast(int)(usage - 0x1E)];
+  }
+  if usage == 0x27 { return cast(u8)(ifx shift then ')' else '0'); }
+  if usage == 0x28 { return cast(u8)HID_KEY_ENTER; }
+  if usage == 0x29 { return cast(u8)HID_KEY_ESC; }
+  if usage == 0x2A { return cast(u8)HID_KEY_BACKSPACE; }
+  if usage == 0x2B { return cast(u8)HID_KEY_TAB; }
+  if usage == 0x2C { return cast(u8)' '; }
+  if usage == 0x2D { return cast(u8)(ifx shift then '_' else '-'); }
+  if usage == 0x2E { return cast(u8)(ifx shift then '+' else '='); }
+  if usage == 0x36 { return cast(u8)(ifx shift then '<' else ','); }
+  if usage == 0x37 { return cast(u8)(ifx shift then '>' else '.'); }
+  if usage == 0x38 { return cast(u8)(ifx shift then '?' else '/'); }
+  if usage >= 0x3A && usage <= 0x3D {
+    return cast(u8)HID_KEY_F1 + (usage - 0x3A);
+  }
+  return 0;
+}
+
+xhci_hid_kbd_decode :: (report: [] const u8) -> XhciKbdEvent #effects(reads, traps) {
+  empty: XhciKbdEvent;
+  if report.count < 8 {
+    return empty;
+  }
+  for i: 2..<8 {
+    if report[i] == 1 {
+      return empty;
+    }
+  }
+  for i: 2..<8 {
+    k := report[i];
+    if k >= 0x04 {
+      return XhciKbdEvent.{
+        valid = true,
+        keycode = k,
+        ascii = xhci_hid_keycode_to_ascii(report[0], k),
+        modifiers = report[0],
+      };
+    }
+  }
+  return empty;
+}
+
+xhci_hid_mouse_apply :: (
+  cur_x: s32,
+  cur_y: s32,
+  max_w: s32,
+  max_h: s32,
+  report: [] const u8
+) -> XhciMouseEvent #effects(reads, traps) {
+  empty: XhciMouseEvent;
+  if max_w < 1 || max_h < 1 || report.count < 3 {
+    return empty;
+  }
+  dx := ifx report[1] >= 128 then cast(s32)report[1] - 256 else cast(s32)report[1];
+  dy := ifx report[2] >= 128 then cast(s32)report[2] - 256 else cast(s32)report[2];
+  nx := cur_x + dx;
+  if nx < 0 { nx = 0; } // mutant: equivalent — assigning 0 when nx == 0 is a no-op
+  if nx >= max_w { nx = max_w - 1; }
+  ny := cur_y + dy;
+  if ny < 0 { ny = 0; } // mutant: equivalent — assigning 0 when ny == 0 is a no-op
+  if ny >= max_h { ny = max_h - 1; }
+  return XhciMouseEvent.{
+    valid = true,
+    buttons = report[0] & 0x07,
+    x = nx,
+    y = ny,
+  };
+}
+
+// ---- Authoritative Realtek RTL8125 2.5GbE Rules ----
+
+rtl8125_is_device :: (vendor_id: u16, device_id: u16) -> bool #effects(computes) {
+  return vendor_id == RTL8125_PCI_VENDOR
+    && (device_id == RTL8125_PCI_DEV_8125 || device_id == RTL8125_PCI_DEV_8126);
+}
+
+rtl8125_decode_link_mbps :: (phy_status: u8) -> u32 #effects(computes) {
+  if (phy_status & RTL8125_PHY_LINK_UP) == 0 {
+    return 0;
+  }
+  if (phy_status & RTL8125_PHY_2500M) != 0 { return 2500; }
+  if (phy_status & RTL8125_PHY_1000M) != 0 { return 1000; }
+  if (phy_status & RTL8125_PHY_100M) != 0 { return 100; }
+  if (phy_status & RTL8125_PHY_10M) != 0 { return 10; }
+  return 0;
+}
+
+rtl8125_desc_ring_step :: (idx: u32, ring_size: u32, extra_flags: u32) -> RtlRingNext #effects(traps) {
+  fail: RtlRingNext;
+  if ring_size < RTL8125_RING_MIN || ring_size > RTL8125_RING_MAX || idx >= ring_size {
+    return fail;
+  }
+  flags := (extra_flags & cast(u32)RTL8125_DESC_USER_MASK) | cast(u32)RTL8125_DESC_OWN;
+  if idx + 1 == ring_size {
+    return RtlRingNext.{ ok = true, next_idx = 0, desc_flags = flags | cast(u32)RTL8125_DESC_EOR };
+  }
+  return RtlRingNext.{ ok = true, next_idx = idx + 1, desc_flags = flags };
+}
+
+rtl8125_frame_len_valid :: (frame_len: u32) -> bool #effects(computes) {
+  return frame_len >= ETH_MIN_FRAME_BYTES && frame_len <= ETH_MAX_FRAME_BYTES;
+}
+
+rtl8125_tx_pad_len :: (frame_len: u32) -> u32 #effects(computes) {
+  if frame_len == 0 || frame_len > ETH_MAX_FRAME_BYTES {
+    return 0;
+  }
+  if frame_len < ETH_MIN_FRAME_BYTES { // mutant: equivalent — both branches return 60 when frame_len == 60
+    return ETH_MIN_FRAME_BYTES;
+  }
+  return frame_len;
+}
+
+// ---- Authoritative NVMe & Persistent State Journal Rules ----
+
+nvme_is_controller :: (class_code: u8, subclass: u8, progif: u8) -> bool #effects(computes) {
+  return class_code == NVME_PCI_CLASS && subclass == NVME_PCI_SUBCLASS && progif == NVME_PCI_PROGIF;
+}
+
+nvme_queue_step :: (idx: u32, phase: u32, q_depth: u32) -> NvmeQueueStep #effects(traps) {
+  fail: NvmeQueueStep;
+  if q_depth < NVME_QUEUE_MIN || q_depth > NVME_QUEUE_MAX || idx >= q_depth || phase > 1 {
+    return fail;
+  }
+  next := idx + 1;
+  if next == q_depth {
+    return NvmeQueueStep.{ ok = true, next_idx = 0, phase = phase ^ 1, wrapped = true };
+  }
+  return NvmeQueueStep.{ ok = true, next_idx = next, phase = phase, wrapped = false };
+}
+
+nvme_io_lba_valid :: (lba: u64, block_count: u32, total_lbas: u64) -> bool #effects(traps) {
+  if block_count < 1 || block_count > NVME_MAX_IO_BLOCKS {
+    return false;
+  }
+  if lba >= total_lbas { // mutant: equivalent — lba == total_lbas makes total_lbas - lba == 0 < block_count (>= 1)
+    return false;
+  }
+  return cast(u64)block_count <= total_lbas - lba;
+}
+
+oa_crc32_ieee :: (data: [] const u8, nlen: int) -> u32 #effects(reads, traps) {
+  if nlen < 0 || nlen > data.count { // mutant: equivalent — nlen == 0 runs zero loop iterations and returns 0xFFFFFFFF ^ 0xFFFFFFFF == 0
+    return 0;
+  }
+  crc: u32 = 0xFFFFFFFF;
+  for i: 0..<nlen {
+    crc = crc ^ cast(u32)data[i];
+    for b: 0..<8 {
+      if (crc & 1) != 0 {
+        crc = (crc >> 1) ^ 0xEDB88320;
+      } else {
+        crc = crc >> 1;
+      }
+    }
+  }
+  return crc ^ 0xFFFFFFFF;
+}
+
+nvme_state_header_valid :: (hdr: NvmeStateHeader, max_payload: u32, computed_crc: u32) -> bool #effects(computes) {
+  if hdr.magic_lo != NVME_STATE_MAGIC_LO || hdr.magic_hi != NVME_STATE_MAGIC_HI {
+    return false;
+  }
+  if hdr.version != NVME_STATE_VERSION || hdr.generation < 1 {
+    return false;
+  }
+  if hdr.payload_len < 1 || hdr.payload_len > max_payload {
+    return false;
+  }
+  return hdr.crc32 == computed_crc;
+}
+
+nvme_select_ab_slot :: (a_valid: bool, a_gen: u64, b_valid: bool, b_gen: u64) -> NvmeSlotChoice #effects(computes) {
+  a_ok := a_valid && a_gen >= 1;
+  b_ok := b_valid && b_gen >= 1;
+  if !a_ok && !b_ok {
+    return NvmeSlotChoice.{ valid = false, active_slot = 0, next_write_slot = 0, generation = 0 };
+  }
+  if a_ok && !b_ok {
+    return NvmeSlotChoice.{ valid = true, active_slot = 0, next_write_slot = 1, generation = a_gen };
+  }
+  if !a_ok && b_ok {
+    return NvmeSlotChoice.{ valid = true, active_slot = 1, next_write_slot = 0, generation = b_gen };
+  }
+  if b_gen > a_gen {
+    return NvmeSlotChoice.{ valid = true, active_slot = 1, next_write_slot = 0, generation = b_gen };
+  }
+  return NvmeSlotChoice.{ valid = true, active_slot = 0, next_write_slot = 1, generation = a_gen };
+}
+
+// ---- Exhaustive #test & #forall Suite (Target: 0 Surviving Mutants) ----
+
+#test "xHCI PCI class, slot/endpoint bounds, and TRB ring wrap/cycle toggle" {
+  // PCI class 0x0C/0x03/0x30
+  #assert xhci_is_controller(0x0C, 0x03, 0x30);
+  #assert !xhci_is_controller(0x0B, 0x03, 0x30);
+  #assert !xhci_is_controller(0x0C, 0x02, 0x30);
+  #assert !xhci_is_controller(0x0C, 0x03, 0x20); // EHCI, not xHCI
+
+  // Slot & endpoint bounds
+  #assert xhci_slot_ep_valid(1, 1, 1);
+  #assert xhci_slot_ep_valid(255, 255, 31);
+  #assert xhci_slot_ep_valid(4, 32, 3);
+  #assert !xhci_slot_ep_valid(0, 32, 1);
+  #assert !xhci_slot_ep_valid(33, 32, 1);
+  #assert !xhci_slot_ep_valid(1, 0, 1);
+  #assert !xhci_slot_ep_valid(1, 256, 1);
+  #assert !xhci_slot_ep_valid(1, 32, 0);
+  #assert !xhci_slot_ep_valid(1, 32, 32);
+
+  // TRB ring advance & wrap
+  p0 := xhci_trb_advance(0, 1, 63);
+  #assert p0.ok && p0.index == 1 && p0.cycle == 1 && !p0.wrapped;
+
+  p_wrap1 := xhci_trb_advance(62, 1, 63);
+  #assert p_wrap1.ok && p_wrap1.index == 0 && p_wrap1.cycle == 0 && p_wrap1.wrapped;
+
+  p_wrap0 := xhci_trb_advance(0, 0, 1);
+  #assert p_wrap0.ok && p_wrap0.index == 0 && p_wrap0.cycle == 1 && p_wrap0.wrapped;
+
+  p_max := xhci_trb_advance(254, 1, 255);
+  #assert p_max.ok && p_max.index == 0 && p_max.cycle == 0 && p_max.wrapped;
+
+  // Reject invalid ring parameters
+  #assert !xhci_trb_advance(0, 1, 0).ok;
+  #assert !xhci_trb_advance(0, 1, 256).ok;
+  #assert !xhci_trb_advance(63, 1, 63).ok;
+  #assert !xhci_trb_advance(0, 2, 63).ok;
+}
+
+#test "xHCI HID boot keyboard and mouse decoding cover every key range and clamp edge" {
+  // Letters a..z / A..Z + LShift vs RShift + non-shift modifiers
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x04) == cast(u8)'a';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x1D) == cast(u8)'z';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x04) == cast(u8)'A';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_RSHIFT, 0x1D) == cast(u8)'Z';
+  #assert xhci_hid_keycode_to_ascii(0x01, 0x04) == cast(u8)'a'; // LCtrl alone does not shift
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x03) == 0;
+
+  // Digits 1..9 and shifted symbols
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x1E) == cast(u8)'1';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x26) == cast(u8)'9';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x1E) == cast(u8)'!';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x1F) == cast(u8)'@';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x20) == cast(u8)'#';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x21) == cast(u8)'$';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x22) == cast(u8)'%';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x23) == cast(u8)'^';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x24) == cast(u8)'&';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x25) == cast(u8)'*';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x26) == cast(u8)'(';
+
+  // 0, special keys, punctuation, F1..F4, unmapped
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x27) == cast(u8)'0';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_RSHIFT, 0x27) == cast(u8)')';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x28) == cast(u8)HID_KEY_ENTER;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x29) == cast(u8)HID_KEY_ESC;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x2A) == cast(u8)HID_KEY_BACKSPACE;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x2B) == cast(u8)HID_KEY_TAB;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x2C) == cast(u8)' ';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x2D) == cast(u8)'-';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x2D) == cast(u8)'_';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x2E) == cast(u8)'=';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x2E) == cast(u8)'+';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x36) == cast(u8)',';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x36) == cast(u8)'<';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x37) == cast(u8)'.';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x37) == cast(u8)'>';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x38) == cast(u8)'/';
+  #assert xhci_hid_keycode_to_ascii(HID_MOD_LSHIFT, 0x38) == cast(u8)'?';
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x39) == 0;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x3A) == cast(u8)HID_KEY_F1;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x3D) == cast(u8)HID_KEY_F4;
+  #assert xhci_hid_keycode_to_ascii(0x00, 0x3E) == 0;
+
+  // 8-byte boot keyboard report decode
+  short_r := [7] u8.[0, 0, 0x04, 0, 0, 0, 0];
+  #assert !xhci_hid_kbd_decode(short_r[..]).valid;
+
+  empty_r := [8] u8.[0x02, 0, 0, 0, 0, 0, 0, 0];
+  #assert !xhci_hid_kbd_decode(empty_r[..]).valid;
+
+  err_r := [8] u8.[0, 0, 0x04, 0, 0, 0, 0, 0x01]; // rollover error in last slot
+  #assert !xhci_hid_kbd_decode(err_r[..]).valid;
+  err_r0 := [8] u8.[0, 0, 0x01, 0x04, 0, 0, 0, 0]; // rollover error in first key slot (index 2) alongside valid key in slot 3
+  #assert !xhci_hid_kbd_decode(err_r0[..]).valid;
+
+  ok_r0 := [8] u8.[0x00, 0, 0x05, 0, 0, 0, 0, 0]; // valid key in index 2
+  ev0 := xhci_hid_kbd_decode(ok_r0[..]);
+  #assert ev0.valid && ev0.keycode == 0x05 && ev0.ascii == cast(u8)'b' && ev0.modifiers == 0;
+
+  ok_r := [8] u8.[0x02, 0, 0, 0x03, 0, 0, 0, 0x04]; // first valid key >= 0x04 in slot 7
+  ev := xhci_hid_kbd_decode(ok_r[..]);
+  #assert ev.valid && ev.keycode == 0x04 && ev.ascii == cast(u8)'A' && ev.modifiers == 0x02;
+
+  // Boot mouse report apply + clamping
+  short_m := [2] u8.[1, 10];
+  #assert !xhci_hid_mouse_apply(10, 10, 1280, 800, short_m[..]).valid;
+  m_ok := [3] u8.[0xFF, 127, 128]; // buttons masked to 0x07, dx=+127, dy=-128
+  #assert !xhci_hid_mouse_apply(10, 10, 0, 800, m_ok[..]).valid;
+  #assert !xhci_hid_mouse_apply(10, 10, 1280, 0, m_ok[..]).valid;
+
+  me1 := xhci_hid_mouse_apply(100, 200, 1280, 800, m_ok[..]);
+  #assert me1.valid && me1.buttons == 0x07 && me1.x == 227 && me1.y == 72;
+
+  m_negx := [3] u8.[0x04, 128, 1]; // dx=-128 (exact boundary 128), dy=+1
+  me_negx := xhci_hid_mouse_apply(200, 200, 1280, 800, m_negx[..]);
+  #assert me_negx.valid && me_negx.buttons == 0x04 && me_negx.x == 72 && me_negx.y == 201;
+
+  // Clamp high and low boundaries (including exact max_w-1 / 0)
+  m_hi := [3] u8.[0x01, 50, 50];
+  me_hi := xhci_hid_mouse_apply(1250, 780, 1280, 800, m_hi[..]);
+  #assert me_hi.valid && me_hi.buttons == 1 && me_hi.x == 1279 && me_hi.y == 799;
+
+  m_eq := [3] u8.[0x00, 1, 1];
+  me_eq := xhci_hid_mouse_apply(0, 0, 1, 1, m_eq[..]);
+  #assert me_eq.valid && me_eq.x == 0 && me_eq.y == 0;
+
+  m_lo := [3] u8.[0x02, 246, 246]; // dx=-10, dy=-10
+  me_lo := xhci_hid_mouse_apply(5, 5, 100, 100, m_lo[..]);
+  #assert me_lo.valid && me_lo.buttons == 2 && me_lo.x == 0 && me_lo.y == 0;
+}
+
+#test "RTL8125 PCIe ID, link speed decode, descriptor ring wrap, and MTU rules" {
+  // PCIe 10ec:8125 and 10ec:8126
+  #assert rtl8125_is_device(0x10EC, 0x8125);
+  #assert rtl8125_is_device(0x10EC, 0x8126);
+  #assert !rtl8125_is_device(0x10ED, 0x8125);
+  #assert !rtl8125_is_device(0x10EC, 0x8168);
+
+  // PHYStatus link decode (including full-duplex bit 0x01 with link down / unknown speed)
+  #assert rtl8125_decode_link_mbps(0x41) == 0;       // link bit clear even with 2500M+duplex bits
+  #assert rtl8125_decode_link_mbps(0x03) == 0;       // link up + duplex, no speed bit
+  #assert rtl8125_decode_link_mbps(0x42) == 2500;    // 2.5GbE
+  #assert rtl8125_decode_link_mbps(0x12) == 1000;    // 1GbE
+  #assert rtl8125_decode_link_mbps(0x0A) == 100;     // 100Mbps
+  #assert rtl8125_decode_link_mbps(0x06) == 10;      // 10Mbps
+
+  // Descriptor ring step & OWN/EOR flags
+  r0 := rtl8125_desc_ring_step(0, 32, 0xF0000123);
+  #assert r0.ok && r0.next_idx == 1 && r0.desc_flags == (0x30000123 | cast(u32)RTL8125_DESC_OWN);
+
+  r_last := rtl8125_desc_ring_step(31, 32, 0x30000060);
+  #assert r_last.ok && r_last.next_idx == 0
+    && r_last.desc_flags == (0x30000060 | cast(u32)RTL8125_DESC_OWN | cast(u32)RTL8125_DESC_EOR);
+
+  r_min := rtl8125_desc_ring_step(1, 2, 0);
+  #assert r_min.ok && r_min.next_idx == 0 && r_min.desc_flags == (cast(u32)RTL8125_DESC_OWN | cast(u32)RTL8125_DESC_EOR);
+
+  r_max := rtl8125_desc_ring_step(255, 256, 64);
+  #assert r_max.ok && r_max.next_idx == 0 && r_max.desc_flags == (64 | cast(u32)RTL8125_DESC_OWN | cast(u32)RTL8125_DESC_EOR);
+
+  #assert !rtl8125_desc_ring_step(0, 1, 0).ok;
+  #assert !rtl8125_desc_ring_step(0, 257, 0).ok;
+  #assert !rtl8125_desc_ring_step(32, 32, 0).ok;
+
+  // Ethernet MTU bounds (60..1514) and TX runt padding
+  #assert !rtl8125_frame_len_valid(59);
+  #assert rtl8125_frame_len_valid(60);
+  #assert rtl8125_frame_len_valid(1514);
+  #assert !rtl8125_frame_len_valid(1515);
+
+  #assert rtl8125_tx_pad_len(0) == 0;
+  #assert rtl8125_tx_pad_len(14) == 60;
+  #assert rtl8125_tx_pad_len(59) == 60;
+  #assert rtl8125_tx_pad_len(60) == 60;
+  #assert rtl8125_tx_pad_len(1514) == 1514;
+  #assert rtl8125_tx_pad_len(1515) == 0;
+}
+
+#test "NVMe PCI class, queue wrap, LBA bounds, IEEE CRC32, and A/B persistent state" {
+  // PCI class 0x01/0x08/0x02
+  #assert nvme_is_controller(0x01, 0x08, 0x02);
+  #assert !nvme_is_controller(0x02, 0x08, 0x02);
+  #assert !nvme_is_controller(0x01, 0x06, 0x02);
+  #assert !nvme_is_controller(0x01, 0x08, 0x01);
+
+  // Queue step & phase toggle (1..64)
+  q0 := nvme_queue_step(0, 1, 16);
+  #assert q0.ok && q0.next_idx == 1 && q0.phase == 1 && !q0.wrapped;
+
+  qw := nvme_queue_step(15, 1, 16);
+  #assert qw.ok && qw.next_idx == 0 && qw.phase == 0 && qw.wrapped;
+
+  q1 := nvme_queue_step(0, 0, 1);
+  #assert q1.ok && q1.next_idx == 0 && q1.phase == 1 && q1.wrapped;
+
+  q64 := nvme_queue_step(63, 1, 64);
+  #assert q64.ok && q64.next_idx == 0 && q64.phase == 0 && q64.wrapped;
+
+  #assert !nvme_queue_step(0, 1, 0).ok;
+  #assert !nvme_queue_step(0, 1, 65).ok;
+  #assert !nvme_queue_step(16, 1, 16).ok;
+  #assert !nvme_queue_step(0, 2, 16).ok;
+
+  // Overflow-safe LBA & block bounds
+  #assert nvme_io_lba_valid(0, 1, 1);
+  #assert nvme_io_lba_valid(64, 8, 128);
+  #assert nvme_io_lba_valid(64, 64, 128);
+  #assert !nvme_io_lba_valid(0, 0, 128);
+  #assert !nvme_io_lba_valid(0, 65, 128);
+  #assert !nvme_io_lba_valid(0, 1, 0);
+  #assert !nvme_io_lba_valid(128, 1, 128);
+  #assert !nvme_io_lba_valid(65, 64, 128);
+
+  // Golden IEEE 802.3 CRC32 ("123456789" -> 0xCBF43926, "1" -> 0x83DCEFB7)
+  check_vec := [9] u8.['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  #assert oa_crc32_ieee(check_vec[..], 9) == 0xCBF43926;
+  #assert oa_crc32_ieee(check_vec[..], 1) == 0x83DCEFB7;
+  #assert oa_crc32_ieee(check_vec[..], 0) == 0;
+  #assert oa_crc32_ieee(check_vec[..], -1) == 0;
+  #assert oa_crc32_ieee(check_vec[..], 10) == 0;
+
+  // Dual-slot state header validation
+  hdr := NvmeStateHeader.{
+    magic_lo = NVME_STATE_MAGIC_LO,
+    magic_hi = NVME_STATE_MAGIC_HI,
+    version = NVME_STATE_VERSION,
+    generation = 1,
+    payload_len = 256,
+    crc32 = 0xCBF43926,
+  };
+  #assert nvme_state_header_valid(hdr, 256, 0xCBF43926);
+  #assert nvme_state_header_valid(hdr, 4064, 0xCBF43926);
+  hdr_min := hdr; hdr_min.payload_len = 1;
+  #assert nvme_state_header_valid(hdr_min, 1, 0xCBF43926);
+
+  bad_mlo := hdr; bad_mlo.magic_lo = 0;
+  #assert !nvme_state_header_valid(bad_mlo, 4064, 0xCBF43926);
+  bad_mhi := hdr; bad_mhi.magic_hi = 0;
+  #assert !nvme_state_header_valid(bad_mhi, 4064, 0xCBF43926);
+  bad_ver := hdr; bad_ver.version = 2;
+  #assert !nvme_state_header_valid(bad_ver, 4064, 0xCBF43926);
+  bad_gen := hdr; bad_gen.generation = 0;
+  #assert !nvme_state_header_valid(bad_gen, 4064, 0xCBF43926);
+  bad_len0 := hdr; bad_len0.payload_len = 0;
+  #assert !nvme_state_header_valid(bad_len0, 4064, 0xCBF43926);
+  bad_len_hi := hdr; bad_len_hi.payload_len = 257;
+  #assert !nvme_state_header_valid(bad_len_hi, 256, 0xCBF43926);
+  #assert !nvme_state_header_valid(hdr, 4064, 0x12345678);
+
+  // Dual-slot A/B monotonic selection
+  c_none := nvme_select_ab_slot(false, 5, false, 7);
+  #assert !c_none.valid && c_none.active_slot == 0 && c_none.next_write_slot == 0 && c_none.generation == 0;
+
+  c_zero := nvme_select_ab_slot(true, 0, true, 0);
+  #assert !c_zero.valid;
+
+  c_a := nvme_select_ab_slot(true, 1, false, 99);
+  #assert c_a.valid && c_a.active_slot == 0 && c_a.next_write_slot == 1 && c_a.generation == 1;
+
+  c_b := nvme_select_ab_slot(false, 99, true, 1);
+  #assert c_b.valid && c_b.active_slot == 1 && c_b.next_write_slot == 0 && c_b.generation == 1;
+
+  c_both_b := nvme_select_ab_slot(true, 4, true, 5);
+  #assert c_both_b.valid && c_both_b.active_slot == 1 && c_both_b.next_write_slot == 0 && c_both_b.generation == 5;
+
+  c_both_a := nvme_select_ab_slot(true, 6, true, 5);
+  #assert c_both_a.valid && c_both_a.active_slot == 0 && c_both_a.next_write_slot == 1 && c_both_a.generation == 6;
+
+  c_eq := nvme_select_ab_slot(true, 7, true, 7);
+  #assert c_eq.valid && c_eq.active_slot == 0 && c_eq.next_write_slot == 1 && c_eq.generation == 7;
+}
+
+#forall "xHCI TRB ring wrap toggles cycle bit exactly on final slot" idx: 0..<16, cyc: 0..<2 {
+  r := xhci_trb_advance(cast(u32)idx, cast(u32)cyc, 16);
+  #assert r.ok;
+  if idx == 15 {
+    #assert r.wrapped && r.index == 0 && r.cycle == (cast(u32)cyc ^ 1);
+  } else {
+    #assert !r.wrapped && r.index == cast(u32)(idx + 1) && r.cycle == cast(u32)cyc;
+  }
+}
+
+#forall "NVMe queue wrap toggles phase tag exactly on final entry" idx: 0..<16, ph: 0..<2 {
+  s := nvme_queue_step(cast(u32)idx, cast(u32)ph, 16);
+  #assert s.ok;
+  if idx == 15 {
+    #assert s.wrapped && s.next_idx == 0 && s.phase == (cast(u32)ph ^ 1);
+  } else {
+    #assert !s.wrapped && s.next_idx == cast(u32)(idx + 1) && s.phase == cast(u32)ph;
+  }
+}
+
+#forall "RTL8125 descriptor ring sets EOR solely on last descriptor and always sets OWN" idx: 0..<16 {
+  r := rtl8125_desc_ring_step(cast(u32)idx, 16, 128);
+  #assert r.ok;
+  #assert (r.desc_flags & cast(u32)RTL8125_DESC_OWN) != 0;
+  if idx == 15 {
+    #assert r.next_idx == 0 && (r.desc_flags & cast(u32)RTL8125_DESC_EOR) != 0;
+  } else {
+    #assert r.next_idx == cast(u32)(idx + 1) && (r.desc_flags & cast(u32)RTL8125_DESC_EOR) == 0;
+  }
+}

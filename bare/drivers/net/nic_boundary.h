@@ -8,6 +8,7 @@
 #define OA_NIC_KIND_E1000         1U
 #define OA_NIC_KIND_VIRTIO_LEGACY 2U
 #define OA_NIC_KIND_VIRTIO_MODERN 3U
+#define OA_NIC_KIND_RTL8125       4U
 
 /* Calibrate RDTSC ticks/ms before ExitBootServices (using UEFI BootServices->Stall). */
 void oa_time_calibrate(uint64_t ticks_per_ms, uint64_t start_tsc);

@@ -1,5 +1,6 @@
 /* Firm reason: 6 (freestanding zero-libc PCI DMA ring driver for Intel e1000 8086:100e and virtio-net 1af4:1000/1041 + RDTSC timer) */
 #include "nic_boundary.h"
+#include "../net_rtl8125/rtl8125_driver.h"
 #include <stddef.h>
 
 /* ---- x86_64 Port I/O, MMIO, Fences & RDTSC ---- */
@@ -559,6 +560,17 @@ uint32_t nic_hw_init(uint64_t ecam_base, uint8_t out_mac[6]) {
             uint32_t cmd = pci_cfg_r32(cfg, bus, dev, fn, 0x04U);
             pci_cfg_w32(cfg, bus, dev, fn, 0x04U, (cmd & 0xFFFFU) | 0x0407U);
             g_nic_kind = virtio_modern_init(cfg, bus, dev, fn);
+          } else if (ven == RTL8125_VENDOR_ID && (did == RTL8125_DEV_ID_8125 || did == RTL8125_DEV_ID_8126)) {
+            uint32_t cmd = pci_cfg_r32(cfg, bus, dev, fn, 0x04U);
+            pci_cfg_w32(cfg, bus, dev, fn, 0x04U, (cmd & 0xFFFFU) | 0x0407U);
+            uint8_t is_io = 0;
+            uint64_t mmio = pci_read_bar(cfg, bus, dev, fn, 2, &is_io);
+            if (is_io || !mmio) {
+              mmio = pci_read_bar(cfg, bus, dev, fn, 0, &is_io);
+            }
+            if (!is_io && mmio && rtl8125_init_mmio(mmio, g_nic_mac)) {
+              g_nic_kind = OA_NIC_KIND_RTL8125;
+            }
           }
           if (fn == 0 && (pci_cfg_r8(cfg, bus, dev, fn, 0x0EU) & 0x80U) == 0) break;
         }
@@ -574,6 +586,7 @@ uint32_t nic_hw_init(uint64_t ecam_base, uint8_t out_mac[6]) {
 uint32_t nic_hw_rx_poll(uint8_t *dst, uint32_t cap) {
   if (!dst || cap == 0) return 0;
   if (g_nic_kind == OA_NIC_KIND_E1000) return e1000_rx_poll(dst, cap);
+  if (g_nic_kind == OA_NIC_KIND_RTL8125) return rtl8125_rx_poll(dst, cap);
   if (g_nic_kind == OA_NIC_KIND_VIRTIO_LEGACY || g_nic_kind == OA_NIC_KIND_VIRTIO_MODERN) {
     return virtio_rx_poll(dst, cap);
   }
@@ -582,6 +595,7 @@ uint32_t nic_hw_rx_poll(uint8_t *dst, uint32_t cap) {
 
 uint32_t nic_hw_tx_send(const uint8_t *frame, uint32_t len) {
   if (g_nic_kind == OA_NIC_KIND_E1000) return e1000_tx_send(frame, len);
+  if (g_nic_kind == OA_NIC_KIND_RTL8125) return rtl8125_tx_send(frame, len);
   if (g_nic_kind == OA_NIC_KIND_VIRTIO_LEGACY || g_nic_kind == OA_NIC_KIND_VIRTIO_MODERN) {
     return virtio_tx_send(frame, len);
   }
