@@ -1358,20 +1358,38 @@ comp_tick_escape :: (c: [] Comp, now_ms: int) -> EscapeAction {
   return EscapeAction.none;
 }
 
-comp_handle_phys_pointer :: (c: [] Comp, dx: int, dy: int, now_ms: int) {
-  res := comp_move_pointer(c, c[0].px + dx, c[0].py + dy, true);
+comp_deliver_pointer_at :: (c: [] Comp, res: ScClampResult, now_ms: int, focus_tile: bool) {
   hi := res.head;
   if hi < 0 || hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { return; }
   hd := c[0].top[0].heads[hi];
   lx := res.x - hd.x;
   ly := res.y - hd.y;
-  nx := ifx hd.stood_w > 0 then cast(f32) lx / cast(f32) hd.stood_w else 0.0;
-  ny := ifx hd.stood_h > 0 then cast(f32) ly / cast(f32) hd.stood_h else 0.0;
-  c[0].wm[0].screen = hi;
-  wid := wm_focus_at(c[0].wm[..], nx, ny);
-  comp_sync_kbd_focus(c);
-  if wid <= 0 || wid >= 256 { return; }
-  s_idx := c[0].win_surf[wid];
+  if focus_tile {
+    nx := ifx hd.stood_w > 0 then cast(f32) lx / cast(f32) hd.stood_w else 0.0;
+    ny := ifx hd.stood_h > 0 then cast(f32) ly / cast(f32) hd.stood_h else 0.0;
+    c[0].wm[0].screen = hi;
+    _ = wm_focus_at(c[0].wm[..], nx, ny);
+    comp_sync_kbd_focus(c);
+  }
+  tiles: [WM_WINS] WmTile;
+  nt := wm_tiles_on(c[0].wm[..], hi, tiles[..]);
+  hit_wid := 0;
+  sx := lx;
+  sy := ly;
+  for ti: 0..<nt {
+    dx := cast(int) (tiles[ti].rect.x * cast(f32) hd.stood_w + 0.5);
+    dy := cast(int) (tiles[ti].rect.y * cast(f32) hd.stood_h + 0.5);
+    dw := cast(int) (tiles[ti].rect.w * cast(f32) hd.stood_w + 0.5);
+    dh := cast(int) (tiles[ti].rect.h * cast(f32) hd.stood_h + 0.5);
+    if lx >= dx && lx < dx + dw && ly >= dy && ly < dy + dh {
+      hit_wid = tiles[ti].id;
+      sx = lx - dx;
+      sy = ly - dy;
+      break;
+    }
+  }
+  if hit_wid <= 0 || hit_wid >= 256 { return; }
+  s_idx := c[0].win_surf[hit_wid];
   if s_idx < 0 || !c[0].surfs[s_idx].used { return; }
   ci := c[0].surfs[s_idx].client;
   wl_id := c[0].surfs[s_idx].wl_id;
@@ -1382,9 +1400,14 @@ comp_handle_phys_pointer :: (c: [] Comp, dx: int, dy: int, now_ms: int) {
     }
     c[0].ptr_focused_client = ci;
     c[0].ptr_focused_surf_wl = wl_id;
-    wl_send_ptr_enter(c, ci, wl_id, lx, ly);
+    wl_send_ptr_enter(c, ci, wl_id, sx, sy);
   }
-  wl_send_ptr_motion(c, ci, now_ms, lx, ly);
+  wl_send_ptr_motion(c, ci, now_ms, sx, sy);
+}
+
+comp_handle_phys_pointer :: (c: [] Comp, dx: int, dy: int, now_ms: int) {
+  res := comp_move_pointer(c, c[0].px + dx, c[0].py + dy, true);
+  comp_deliver_pointer_at(c, res, now_ms, true);
 }
 
 comp_handle_phys_button :: (c: [] Comp, btn_code: int, down: bool, now_ms: int) {
@@ -2704,12 +2727,20 @@ comp_desk_handle_line :: (c: [] Comp, owner: int, line: string, out: [] u8) -> i
 
   if q.kind == CW_KEY {
     c[0].ctrl[0].keys[q.code] = q.down;
+    if c[0].kbd_focused_client >= 0 {
+      wl_send_kbd_key(c, c[0].kbd_focused_client, now, q.code, q.down);
+    }
   } else if q.kind == CW_BUTTON {
     c[0].ctrl[0].buttons[q.code - 272] = q.down;
+    if c[0].ptr_focused_client >= 0 {
+      wl_send_ptr_button(c, c[0].ptr_focused_client, now, q.code, q.down);
+    }
   } else if q.kind == CW_MOVE {
-    _ = comp_move_pointer(c, q.x, q.y, false);
+    res := comp_move_pointer(c, q.x, q.y, false);
+    comp_deliver_pointer_at(c, res, now, false);
   } else if q.kind == CW_RELATIVE {
-    _ = comp_move_pointer(c, c[0].px + q.x, c[0].py + q.y, false);
+    res := comp_move_pointer(c, c[0].px + q.x, c[0].py + q.y, false);
+    comp_deliver_pointer_at(c, res, now, false);
   }
   return comp_desk_reply_done(c, out);
 }
