@@ -809,12 +809,17 @@ in
         pkgs.seatd
       ];
 
+      # OpenAgents Swarm (PirateFace BEP 52 BitTorrent v1+v2 + BEP 14 LAN Service Discovery)
+      networking.firewall.allowedTCPPorts = [ 6881 ];
+      networking.firewall.allowedUDPPorts = [ 6771 6881 ];
+
       environment.variables = {
         OA_COMPOSITOR_SCREENS = "/etc/openagents-os/screens.json";
         OA_KEYMAP = "/etc/openagents-os/compositor-us.xkb";
         OA_TERMINAL = svc.desktop.terminal;
         OA_BROWSER = svc.desktop.browser;
         OA_AUTOSTART = if svc.desktop.autostart != null then svc.desktop.autostart else svc.desktop.terminal;
+        OPENAGENTS_SWARM_PORT = lib.mkDefault "6881";
       };
 
       # Launch oa-session on tty1 WITHOUT exec (Invariant 7: hold-Escape 3s or compositor
