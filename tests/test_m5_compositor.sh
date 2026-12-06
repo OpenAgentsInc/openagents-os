@@ -186,7 +186,7 @@ desk_sock="$tmp/desk.sock"
 comp_pid=$!
 
 python3 - "$wl_sock" "$desk_sock" <<'PYEOF'
-import json, os, socket, struct, sys, time
+import array, json, os, socket, struct, sys, tempfile, time
 
 wl_sock, desk_sock = sys.argv[1], sys.argv[2]
 
@@ -279,6 +279,65 @@ while not got_sync2 and time.monotonic() - t0 < 3.0:
             got_sync2 = True
         off += sz
     buf = buf[off:]
+# --- Part 1b: Chromium Ozone/Wayland SHM pattern (wl_shm_pool.destroy BEFORE commit + wl_subsurface) ---
+def wl_bind(name, iface, ver, new_id):
+    ib = iface.encode("utf-8") + b"\x00"
+    pd = (4 - (len(ib) % 4)) % 4
+    pl = struct.pack("<II", name, len(ib)) + ib + (b"\x00" * pd) + struct.pack("<II", ver, new_id)
+    return struct.pack("<II", 2, ((8 + len(pl)) << 16) | 0) + pl
+
+gmap = {g[1]: g[0] for g in globals_seen}
+ws.sendall(
+    wl_bind(gmap["wl_compositor"], "wl_compositor", 4, 10)
+    + wl_bind(gmap["wl_shm"], "wl_shm", 1, 11)
+    + wl_bind(gmap["wl_subcompositor"], "wl_subcompositor", 1, 12)
+    + wl_bind(gmap["xdg_wm_base"], "xdg_wm_base", 2, 13)
+    # create root surface (14), xdg_surface (15), xdg_toplevel (16)
+    + struct.pack("<III", 10, (12 << 16) | 0, 14)
+    + struct.pack("<IIII", 13, (16 << 16) | 2, 15, 14)
+    + struct.pack("<III", 15, (12 << 16) | 1, 16)
+    # create child surface (17) + wl_subsurface (18) attached to parent (14) at (16, 24)
+    + struct.pack("<III", 10, (12 << 16) | 0, 17)
+    + struct.pack("<IIIII", 12, (20 << 16) | 1, 18, 17, 14)
+    + struct.pack("<IIii", 18, (16 << 16) | 1, 16, 24)
+)
+
+# Send 2 SHM pools (root + child), create_buffer, IMMEDIATELY destroy pool BEFORE attach+commit!
+for surf_id, pool_id, buf_id, px in ((14, 20, 21, 0xFF112233), (17, 22, 23, 0xFF2DD4BF)):
+    tf = tempfile.TemporaryFile()
+    tf.write(struct.pack("<I", px) * (8 * 8))
+    tf.flush()
+    create_pool_pkt = struct.pack("<IIII", 11, (16 << 16) | 0, pool_id, 8 * 8 * 4)
+    ws.sendmsg([create_pool_pkt], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [tf.fileno()]))])
+    tf.close()
+    ws.sendall(
+        # wl_shm_pool.create_buffer(buf_id, offset=0, w=8, h=8, stride=32, fmt=0 ARGB8888)
+        struct.pack("<IIIIIIII", pool_id, (32 << 16) | 0, buf_id, 0, 8, 8, 32, 0)
+        # wl_shm_pool.destroy BEFORE attach/commit (Chromium Ozone/Wayland pattern!)
+        + struct.pack("<II", pool_id, (8 << 16) | 1)
+        # wl_surface.attach(buf_id, 0, 0) + wl_surface.commit()
+        + struct.pack("<IIIII", surf_id, (20 << 16) | 1, buf_id, 0, 0)
+        + struct.pack("<II", surf_id, (8 << 16) | 6)
+    )
+
+# Sync (callback=30) to ensure compositor processed both commits before querying desk-control
+ws.sendall(struct.pack("<III", 1, (12 << 16) | 0, 30))
+got_sync3 = False
+t0 = time.monotonic()
+while not got_sync3 and time.monotonic() - t0 < 3.0:
+    buf += ws.recv(4096)
+    off = 0
+    while off + 8 <= len(buf):
+        obj, hdr = struct.unpack_from("<II", buf, off)
+        op = hdr & 0xFFFF
+        sz = (hdr >> 16) & 0xFFFF
+        if off + sz > len(buf):
+            break
+        if obj == 30 and op == 0:
+            got_sync3 = True
+        off += sz
+    buf = buf[off:]
+assert got_sync3, "wl_display.sync after SHM pool-destroy-before-commit + subsurface failed"
 ws.close()
 assert got_geom and got_mode and got_sync2, "wl_output geometry/mode/sync failed"
 
@@ -300,6 +359,7 @@ ds.connect(desk_sock)
 info = dc_rpc(ds, {"generation": 2, "type": "info"})
 assert info["type"] == "info" and info["heads"] == 3 and info["bbox_w"] == 6200 and info["bbox_h"] == 2160, info
 assert info["cpu_readbacks"] == 0 and info["stuck_keys"] == 0, info
+assert info["shm_uploads"] >= 2 and info["subsurfaces_linked"] >= 1, info
 sess = info["session"]
 
 # Untrusted generation 1 refused

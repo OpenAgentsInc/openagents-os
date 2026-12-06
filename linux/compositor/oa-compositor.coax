@@ -79,6 +79,10 @@ oa_drm_head_crtc :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_fb :: (i: int) -> int #foreign #effects(all);
 oa_drm_head_name :: (i: int, out: [] u8) -> int #foreign #effects(all);
 oa_drm_begin_frame :: (i: int) -> int #foreign #effects(all);
+oa_surf_upload_shm :: (surf_idx: int, pool_fd: int, pool_size: int, offset: int, stride: int, buf_w: int, buf_h: int, fmt: int) -> int #foreign #effects(all);
+oa_surf_drop_shm :: (surf_idx: int) -> int #foreign #effects(all);
+oa_drm_blit_surf :: (i: int, surf_idx: int, dst_x: int, dst_y: int, clip_x: int, clip_y: int, clip_w: int, clip_h: int, quarter: int, is_subsurface: int) -> int #foreign #effects(all);
+oa_drm_draw_tile_border :: (i: int, dst_x: int, dst_y: int, dst_w: int, dst_h: int, quarter: int, focused: int) -> int #foreign #effects(all);
 oa_drm_blit_shm :: (i: int, pool_fd: int, pool_size: int, offset: int, stride: int, buf_w: int, buf_h: int, dst_x: int, dst_y: int, dst_w: int, dst_h: int, quarter: int, focused: int) -> int #foreign #effects(all);
 oa_drm_draw_cursor :: (i: int, lx: int, ly: int, quarter: int) -> int #foreign #effects(all);
 oa_drm_move_cursor :: (i: int, lx: int, ly: int, quarter: int, visible: int) -> int #foreign #effects(all);
@@ -155,10 +159,10 @@ WG_DECOMGR :: 8;
 WG_OUTPUT_BASE :: 10; // WG_OUTPUT_BASE + head_idx
 
 COMP_CLIENTS :: 16;
-COMP_OBJS :: 512;
+COMP_OBJS :: 1024;
 COMP_SURFS :: 128;
-COMP_POOLS :: 128;
-COMP_BUFS :: 256;
+COMP_POOLS :: 256;
+COMP_BUFS :: 512;
 COMP_PARAMS :: 64;
 COMP_DESK_CLIENTS :: 8;
 WL_DMA_SERVER_BASE :: 4278190080; // 0xFF000000 server-allocated zwp_linux_buffer_params_v1.created IDs
@@ -183,6 +187,8 @@ WlClient :: struct {
 
 WlPool :: struct {
   used: bool;
+  destroyed: bool;
+  buf_refs: int;
   client: int;
   fd: int;
   size: int;
@@ -196,6 +202,7 @@ WlBuf :: struct {
   pool_idx: int;
   offset: int;
   stride: int;
+  fmt: int;
   dma_slot: int;
   dma_gen: int;
   gpu_slot: int;
@@ -227,6 +234,11 @@ CompSurf :: struct {
   pend_buf: int;
   pend_set: bool;
   cur_buf: int;
+  has_shm: bool;
+  parent_surf: int;
+  sub_x: int;
+  sub_y: int;
+  sub_z: int;
   frame_cb: int;
   has_frame_cb: bool;
   dma_slot: int;
@@ -322,6 +334,8 @@ Comp :: struct {
   wl_messages_handled: int;
   wl_commits: int;
   shm_commits: int;
+  shm_uploads: int;
+  subsurfaces_linked: int;
   dmabuf_commits: int;
   virtio_gpu_imports: int;
   desk_requests_handled: int;
@@ -414,6 +428,12 @@ c_starts_with :: (s: string, pfx: string) -> bool {
 
 wl_rd32 :: (b: [] u8, off: int) -> int {
   return cast(int) b[off] | (cast(int) b[off + 1] << 8) | (cast(int) b[off + 2] << 16) | (cast(int) b[off + 3] << 24);
+}
+
+wl_rd32_signed :: (b: [] u8, off: int) -> int {
+  v := wl_rd32(b, off);
+  if v >= 2147483648 { return v - 4294967296; }
+  return v;
 }
 
 wl_wr32 :: (b: [] u8, at: int, v: int) -> int {
@@ -864,6 +884,11 @@ comp_alloc_surface :: (
     revision = rev,
     pend_buf = -1,
     cur_buf = -1,
+    has_shm = false,
+    parent_surf = -1,
+    sub_x = 0,
+    sub_y = 0,
+    sub_z = 0,
     dma_slot = -1,
     dma_gen = 0,
     is_xwayland = is_xwayland,
@@ -1090,10 +1115,45 @@ comp_close_surface :: (c: [] Comp, s_idx: int, send_xdg_close: bool) {
     wm_close(c[0].wm[..], wid);
     c[0].win_surf[wid] = -1;
   }
+  _ = oa_surf_drop_shm(s_idx);
+  for k: 0..<COMP_SURFS {
+    if c[0].surfs[k].used && c[0].surfs[k].parent_surf == s_idx {
+      c[0].surfs[k].parent_surf = -1;
+    }
+  }
+  c[0].surfs[s_idx].has_shm = false;
+  c[0].surfs[s_idx].parent_surf = -1;
   c[0].surfs[s_idx].used = false;
   c[0].surfs[s_idx].mapped = false;
   if c[0].focused_surf == s_idx { c[0].focused_surf = -1; }
   comp_sync_layout_and_focus(c);
+}
+
+comp_surf_root_offset :: (c: Comp, s_idx: int, root_target: int, out_xy: [] int) -> bool {
+  if s_idx < 0 || s_idx >= COMP_SURFS || !c.surfs[s_idx].used { return false; }
+  cur := s_idx;
+  ox := 0;
+  oy := 0;
+  for _: 0..<8 {
+    p := c.surfs[cur].parent_surf;
+    if p < 0 || p >= COMP_SURFS || !c.surfs[p].used { return false; }
+    ox += c.surfs[cur].sub_x;
+    oy += c.surfs[cur].sub_y;
+    if p == root_target {
+      out_xy[0] = ox;
+      out_xy[1] = oy;
+      return true;
+    }
+    cur = p;
+  }
+  return false;
+}
+
+comp_has_child_subsurf :: (c: Comp, parent_idx: int) -> bool {
+  for i: 0..<COMP_SURFS {
+    if c.surfs[i].used && c.surfs[i].parent_surf == parent_idx { return true; }
+  }
+  return false;
 }
 
 comp_composite_heads :: (c: [] Comp) {
@@ -1101,6 +1161,11 @@ comp_composite_heads :: (c: [] Comp) {
   c[0].dirty_scanout = false;
   nh := oa_drm_head_count();
   tiles: [WM_WINS] WmTile;
+  subs: [COMP_SURFS] int;
+  sub_ox: [COMP_SURFS] int;
+  sub_oy: [COMP_SURFS] int;
+  sub_z: [COMP_SURFS] int;
+  oxy: [2] int;
   for hi: 0..<nh {
     if hi >= c[0].top[0].nheads || hi >= c[0].wm[0].ns { continue; }
     hd := c[0].top[0].heads[hi];
@@ -1137,21 +1202,58 @@ comp_composite_heads :: (c: [] Comp) {
       if wid <= 0 || wid >= 256 { continue; }
       si := c[0].win_surf[wid];
       if si < 0 || !c[0].surfs[si].used { continue; }
-      bi := c[0].surfs[si].cur_buf;
-      if bi < 0 || bi >= COMP_BUFS || !c[0].bufs[bi].used || c[0].bufs[bi].is_dmabuf { continue; }
-      pidx := c[0].bufs[bi].pool_idx;
-      if pidx < 0 || pidx >= COMP_POOLS || !c[0].pools[pidx].used { continue; }
       dx := cast(int) (tiles[ti].rect.x * cast(f32) hd.stood_w + 0.5);
       dy := cast(int) (tiles[ti].rect.y * cast(f32) hd.stood_h + 0.5);
       dw := cast(int) (tiles[ti].rect.w * cast(f32) hd.stood_w + 0.5);
       dh := cast(int) (tiles[ti].rect.h * cast(f32) hd.stood_h + 0.5);
-      _ = oa_drm_blit_shm(
-        hi, c[0].pools[pidx].fd, c[0].pools[pidx].size,
-        c[0].bufs[bi].offset, c[0].bufs[bi].stride,
-        c[0].bufs[bi].w, c[0].bufs[bi].h,
-        dx, dy, dw, dh, hd.quarter,
-        ifx c[0].focused_surf == si then 1 else 0
-      );
+
+      blitted := false;
+      if c[0].surfs[si].has_shm {
+        if oa_drm_blit_surf(hi, si, dx, dy, dx, dy, dw, dh, hd.quarter, 0) > 0 {
+          blitted = true;
+        }
+      }
+
+      // Composite all child/descendant wl_subsurfaces belonging to this tile in Z order
+      nsub := 0;
+      for k: 0..<COMP_SURFS {
+        if k == si || !c[0].surfs[k].used || !c[0].surfs[k].has_shm { continue; }
+        if comp_surf_root_offset(c[0], k, si, oxy[..]) {
+          subs[nsub] = k;
+          sub_ox[nsub] = oxy[0];
+          sub_oy[nsub] = oxy[1];
+          sub_z[nsub] = c[0].surfs[k].sub_z;
+          nsub += 1;
+        }
+      }
+      // Insertion sort children by sub_z ascending
+      for a: 1..<nsub {
+        ks := subs[a];
+        kox := sub_ox[a];
+        koy := sub_oy[a];
+        kz := sub_z[a];
+        j := a - 1;
+        while j >= 0 && sub_z[j] > kz {
+          subs[j + 1] = subs[j];
+          sub_ox[j + 1] = sub_ox[j];
+          sub_oy[j + 1] = sub_oy[j];
+          sub_z[j + 1] = sub_z[j];
+          j -= 1;
+        }
+        subs[j + 1] = ks;
+        sub_ox[j + 1] = kox;
+        sub_oy[j + 1] = koy;
+        sub_z[j + 1] = kz;
+      }
+      for a: 0..<nsub {
+        if oa_drm_blit_surf(hi, subs[a], dx + sub_ox[a], dy + sub_oy[a], dx, dy, dw, dh, hd.quarter, 1) > 0 {
+          blitted = true;
+        }
+      }
+
+      if blitted {
+        _ = oa_drm_draw_tile_border(hi, dx, dy, dw, dh, hd.quarter, ifx c[0].focused_surf == si then 1 else 0);
+      }
     }
     if c[0].phead == hi {
       _ = oa_drm_draw_cursor(hi, c[0].px - hd.x, c[0].py - hd.y, hd.quarter);
@@ -1425,6 +1527,16 @@ comp_wl_free_buf :: (c: [] Comp, bi: int) {
   if c[0].bufs[bi].is_dmabuf {
     if c[0].bufs[bi].gpu_slot >= 0 { _ = oa_gpu_drop(c[0].bufs[bi].gpu_slot); }
     if c[0].bufs[bi].dma_slot >= 0 { _ = dma_drop_buffer(c[0].dma[..], c[0].bufs[bi].dma_slot); }
+  } else {
+    pidx := c[0].bufs[bi].pool_idx;
+    if pidx >= 0 && pidx < COMP_POOLS && c[0].pools[pidx].used {
+      if c[0].pools[pidx].buf_refs > 0 { c[0].pools[pidx].buf_refs -= 1; }
+      if c[0].pools[pidx].destroyed && c[0].pools[pidx].buf_refs <= 0 {
+        if c[0].pools[pidx].fd >= 0 { _ = oa_wl_close_fd(c[0].pools[pidx].fd); }
+        c[0].pools[pidx].fd = -1;
+        c[0].pools[pidx].used = false;
+      }
+    }
   }
   c[0].bufs[bi].used = false;
 }
@@ -1694,7 +1806,7 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
       if !c[0].pools[i].used { p_idx = i; break; }
     }
     if p_idx >= 0 && pid > 0 && pid < COMP_OBJS {
-      c[0].pools[p_idx] = WlPool.{ used = true, client = ci, fd = fd, size = sz };
+      c[0].pools[p_idx] = WlPool.{ used = true, destroyed = false, buf_refs = 0, client = ci, fd = fd, size = sz };
       c[0].clients[ci].objs[pid] = WlObj.{ kind = WK_POOL, ref = p_idx, ver = 1 };
     } else if fd >= 0 {
       _ = oa_wl_close_fd(fd);
@@ -1711,19 +1823,25 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
       w := wl_rd32(payload, 8);
       hgt := wl_rd32(payload, 12);
       bstr := wl_rd32(payload, 16);
+      bfmt := wl_rd32(payload, 20);
       b_idx := -1;
       for i: 0..<COMP_BUFS {
         if !c[0].bufs[i].used { b_idx = i; break; }
       }
-      if b_idx >= 0 && bid > 0 && bid < COMP_OBJS {
-        c[0].bufs[b_idx] = WlBuf.{ used = true, client = ci, wl_id = bid, is_dmabuf = false, pool_idx = p_idx, offset = boff, stride = bstr, dma_slot = -1, gpu_slot = -1, w = w, h = hgt };
+      if b_idx >= 0 && bid > 0 && bid < COMP_OBJS && p_idx >= 0 && p_idx < COMP_POOLS && c[0].pools[p_idx].used {
+        c[0].bufs[b_idx] = WlBuf.{ used = true, client = ci, wl_id = bid, is_dmabuf = false, pool_idx = p_idx, offset = boff, stride = bstr, fmt = bfmt, dma_slot = -1, gpu_slot = -1, w = w, h = hgt };
+        c[0].pools[p_idx].buf_refs += 1;
         c[0].clients[ci].objs[bid] = WlObj.{ kind = WK_BUFFER, ref = b_idx, ver = 1 };
       }
     } else if op == 1 {
-      // destroy
+      // wl_shm_pool.destroy: keep pool fd alive until all wl_buffers referencing it are destroyed!
       if p_idx >= 0 && p_idx < COMP_POOLS && c[0].pools[p_idx].used {
-        if c[0].pools[p_idx].fd >= 0 { _ = oa_wl_close_fd(c[0].pools[p_idx].fd); }
-        c[0].pools[p_idx].used = false;
+        c[0].pools[p_idx].destroyed = true;
+        if c[0].pools[p_idx].buf_refs <= 0 {
+          if c[0].pools[p_idx].fd >= 0 { _ = oa_wl_close_fd(c[0].pools[p_idx].fd); }
+          c[0].pools[p_idx].fd = -1;
+          c[0].pools[p_idx].used = false;
+        }
       }
       c[0].clients[ci].objs[obj_id] = WlObj.{};
       wl_send_delete_id(h, obj_id);
@@ -1968,6 +2086,13 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
             _ = dma_present_zero_copy(c[0].dma[..], b.dma_slot, b.dma_gen);
             comp_present_surf_dmabuf(c, s_idx, b.gpu_slot);
           } else {
+            pidx := b.pool_idx;
+            if pidx >= 0 && pidx < COMP_POOLS && c[0].pools[pidx].used {
+              if oa_surf_upload_shm(s_idx, c[0].pools[pidx].fd, c[0].pools[pidx].size, b.offset, b.stride, b.w, b.h, b.fmt) == 0 {
+                c[0].surfs[s_idx].has_shm = true;
+                c[0].shm_uploads += 1;
+              }
+            }
             c[0].shm_commits += 1;
             c[0].dirty_scanout = true;
             if c[0].use_screen && c[0].drm_master {
@@ -1975,11 +2100,38 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
             }
             wl_send_buf_release(h, b.wl_id);
           }
+        } else {
+          // wl_surface.attach(NULL): clear retained SHM pixels
+          c[0].surfs[s_idx].has_shm = false;
+          _ = oa_surf_drop_shm(s_idx);
+          c[0].dirty_scanout = true;
+          if c[0].use_screen && c[0].drm_master {
+            comp_composite_heads(c);
+          }
         }
       } else {
         ds := c[0].surfs[s_idx].dma_slot;
         if ds >= 0 {
           _ = dma_present_zero_copy(c[0].dma[..], ds, c[0].surfs[s_idx].dma_gen);
+        } else {
+          cbuf := c[0].surfs[s_idx].cur_buf;
+          if cbuf >= 0 && cbuf < COMP_BUFS && c[0].bufs[cbuf].used && !c[0].bufs[cbuf].is_dmabuf {
+            b := c[0].bufs[cbuf];
+            pidx := b.pool_idx;
+            if pidx >= 0 && pidx < COMP_POOLS && c[0].pools[pidx].used {
+              if oa_surf_upload_shm(s_idx, c[0].pools[pidx].fd, c[0].pools[pidx].size, b.offset, b.stride, b.w, b.h, b.fmt) == 0 {
+                c[0].surfs[s_idx].has_shm = true;
+                c[0].shm_uploads += 1;
+                c[0].dirty_scanout = true;
+              }
+            }
+          }
+          if comp_has_child_subsurf(c[0], s_idx) {
+            c[0].dirty_scanout = true;
+          }
+          if c[0].dirty_scanout && c[0].use_screen && c[0].drm_master {
+            comp_composite_heads(c);
+          }
         }
       }
       if c[0].surfs[s_idx].xdg_id > 0 && c[0].surfs[s_idx].top_id > 0 && !c[0].surfs[s_idx].configured {
@@ -2060,13 +2212,65 @@ comp_wl_dispatch_msg :: (c: [] Comp, ci: int, obj_id: int, op: int, payload: [] 
       c[0].clients[ci].objs[obj_id] = WlObj.{};
       wl_send_delete_id(h, obj_id);
     } else if op == 1 && payload.count >= 12 {
+      // wl_subcompositor.get_subsurface(id, surface, parent)
       id := wl_rd32(payload, 0);
-      if id > 0 && id < COMP_OBJS { c[0].clients[ci].objs[id] = WlObj.{ kind = WK_SUBSURF, ver = 1 }; }
+      surf_wl := wl_rd32(payload, 4);
+      parent_wl := wl_rd32(payload, 8);
+      cs := -1;
+      ps := -1;
+      if surf_wl > 0 && surf_wl < COMP_OBJS && c[0].clients[ci].objs[surf_wl].kind == WK_SURFACE {
+        cs = c[0].clients[ci].objs[surf_wl].ref;
+      }
+      if parent_wl > 0 && parent_wl < COMP_OBJS && c[0].clients[ci].objs[parent_wl].kind == WK_SURFACE {
+        ps = c[0].clients[ci].objs[parent_wl].ref;
+      }
+      if id > 0 && id < COMP_OBJS {
+        c[0].clients[ci].objs[id] = WlObj.{ kind = WK_SUBSURF, ref = cs, ver = 1 };
+      }
+      if cs >= 0 && cs < COMP_SURFS && ps >= 0 && ps < COMP_SURFS && cs != ps && c[0].surfs[cs].used && c[0].surfs[ps].used {
+        c[0].surfs[cs].parent_surf = ps;
+        c[0].surfs[cs].sub_x = 0;
+        c[0].surfs[cs].sub_y = 0;
+        c[0].surfs[cs].sub_z = c[0].next_rev;
+        c[0].next_rev += 1;
+        c[0].subsurfaces_linked += 1;
+        c[0].dirty_scanout = true;
+      }
     }
     return;
   }
 
-  if obj.kind == WK_REGION || obj.kind == WK_CALLBACK || obj.kind == WK_POSITIONER || obj.kind == WK_POPUP || obj.kind == WK_SUBSURF || obj.kind == WK_KEYBOARD || obj.kind == WK_TOUCH || obj.kind == WK_OUTPUT {
+  if obj.kind == WK_SUBSURF {
+    cs := obj.ref;
+    if op == 0 {
+      if cs >= 0 && cs < COMP_SURFS && c[0].surfs[cs].used {
+        c[0].surfs[cs].parent_surf = -1;
+        c[0].dirty_scanout = true;
+      }
+      c[0].clients[ci].objs[obj_id] = WlObj.{};
+      wl_send_delete_id(h, obj_id);
+    } else if op == 1 && payload.count >= 8 {
+      // wl_subsurface.set_position(x, y)
+      if cs >= 0 && cs < COMP_SURFS && c[0].surfs[cs].used {
+        c[0].surfs[cs].sub_x = wl_rd32_signed(payload, 0);
+        c[0].surfs[cs].sub_y = wl_rd32_signed(payload, 4);
+        c[0].dirty_scanout = true;
+      }
+    } else if (op == 2 || op == 3) && payload.count >= 4 {
+      // wl_subsurface.place_above (op 2) / place_below (op 3)
+      sib_wl := wl_rd32(payload, 0);
+      if cs >= 0 && cs < COMP_SURFS && c[0].surfs[cs].used && sib_wl > 0 && sib_wl < COMP_OBJS && c[0].clients[ci].objs[sib_wl].kind == WK_SURFACE {
+        ss := c[0].clients[ci].objs[sib_wl].ref;
+        if ss >= 0 && ss < COMP_SURFS && c[0].surfs[ss].used {
+          c[0].surfs[cs].sub_z = ifx op == 2 then c[0].surfs[ss].sub_z + 1 else c[0].surfs[ss].sub_z - 1;
+          c[0].dirty_scanout = true;
+        }
+      }
+    }
+    return;
+  }
+
+  if obj.kind == WK_REGION || obj.kind == WK_CALLBACK || obj.kind == WK_POSITIONER || obj.kind == WK_POPUP || obj.kind == WK_KEYBOARD || obj.kind == WK_TOUCH || obj.kind == WK_OUTPUT {
     if op == 0 {
       c[0].clients[ci].objs[obj_id] = WlObj.{};
       wl_send_delete_id(h, obj_id);
@@ -2412,6 +2616,10 @@ comp_desk_handle_line :: (c: [] Comp, owner: int, line: string, out: [] u8) -> i
     k = c_put_int(out, k, c[0].wl_commits);
     k = c_put(out, k, ",\"shm_commits\":");
     k = c_put_int(out, k, c[0].shm_commits);
+    k = c_put(out, k, ",\"shm_uploads\":");
+    k = c_put_int(out, k, c[0].shm_uploads);
+    k = c_put(out, k, ",\"subsurfaces_linked\":");
+    k = c_put_int(out, k, c[0].subsurfaces_linked);
     k = c_put(out, k, ",\"dmabuf_commits\":");
     k = c_put_int(out, k, c[0].dmabuf_commits);
     k = c_put(out, k, ",\"dmabuf_imports\":");

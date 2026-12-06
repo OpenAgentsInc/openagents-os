@@ -149,7 +149,7 @@ let
     font=Cascadia Code:size=11
     pad=8x8
 
-    [colors]
+    [colors-dark]
     background=0a0a0a
     foreground=ffffff
     regular0=1a1a1a

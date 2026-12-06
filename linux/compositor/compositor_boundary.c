@@ -1082,6 +1082,107 @@ int64_t oa_drm_head_name(int64_t i, coax_v_u8 out) {
   return (int64_t)n;
 }
 
+/* Retained compositor-side SHM pixel cache per surface (survives wl_buffer/wl_shm_pool destroy & avoids per-frame mmap). */
+#define OA_MAX_SURF_SHM 128
+
+typedef struct {
+  uint32_t *px;
+  size_t cap_px;
+  int w;
+  int h;
+  int fmt;
+  int valid;
+} OaSurfShm;
+
+static OaSurfShm g_surf_shm[OA_MAX_SURF_SHM];
+
+int64_t oa_surf_upload_shm(int64_t surf_idx, int64_t pool_fd, int64_t pool_size, int64_t offset,
+                           int64_t stride, int64_t buf_w, int64_t buf_h, int64_t fmt) {
+  if (surf_idx < 0 || surf_idx >= OA_MAX_SURF_SHM) return -1;
+  if (pool_fd < 0 || offset < 0 || stride <= 0 || buf_w <= 0 || buf_h <= 0) return -1;
+  if (buf_w > 8192 || buf_h > 8192 || stride < buf_w * 4) return -1;
+  struct stat st;
+  if (fstat((int)pool_fd, &st) != 0 || st.st_size <= 0) return -1;
+  uint64_t file_sz = (uint64_t)st.st_size;
+  uint64_t need = (uint64_t)offset + (uint64_t)stride * (uint64_t)(buf_h - 1) + (uint64_t)buf_w * 4u;
+  if (need > file_sz) return -1;
+  size_t map_len = (size_t)file_sz;
+  if (pool_size > 0 && (uint64_t)pool_size >= need && (uint64_t)pool_size <= file_sz) {
+    map_len = (size_t)pool_size;
+  }
+  void *src_map = mmap(NULL, map_len, PROT_READ, MAP_SHARED, (int)pool_fd, 0);
+  if (src_map == MAP_FAILED) return -1;
+
+  OaSurfShm *s = &g_surf_shm[surf_idx];
+  size_t total_px = (size_t)buf_w * (size_t)buf_h;
+  if (total_px > s->cap_px || !s->px) {
+    uint32_t *nb = (uint32_t *)realloc(s->px, total_px * sizeof(uint32_t));
+    if (!nb) {
+      munmap(src_map, map_len);
+      return -1;
+    }
+    s->px = nb;
+    s->cap_px = total_px;
+  }
+
+  const uint8_t *base = (const uint8_t *)src_map + (size_t)offset;
+  int swap_rb = (fmt == 0x34324241 || fmt == 0x34324258);
+  for (int y = 0; y < (int)buf_h; y++) {
+    const uint32_t *srow = (const uint32_t *)(base + (size_t)y * (size_t)stride);
+    uint32_t *drow = s->px + (size_t)y * (size_t)buf_w;
+    if (!swap_rb) {
+      memcpy(drow, srow, (size_t)buf_w * sizeof(uint32_t));
+    } else {
+      for (int x = 0; x < (int)buf_w; x++) {
+        uint32_t p = srow[x];
+        drow[x] = (p & 0xff00ff00u) | ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16);
+      }
+    }
+  }
+  munmap(src_map, map_len);
+  s->w = (int)buf_w;
+  s->h = (int)buf_h;
+  s->fmt = (fmt == 0x34324241 || fmt == 0x34325241) ? 0 : (fmt == 0x34324258 || fmt == 0x34325258) ? 1 : (int)fmt;
+  s->valid = 1;
+  return 0;
+}
+
+int64_t oa_surf_drop_shm(int64_t surf_idx) {
+  if (surf_idx < 0 || surf_idx >= OA_MAX_SURF_SHM) return -1;
+  OaSurfShm *s = &g_surf_shm[surf_idx];
+  free(s->px);
+  s->px = NULL;
+  s->cap_px = 0;
+  s->w = 0;
+  s->h = 0;
+  s->fmt = 0;
+  s->valid = 0;
+  return 0;
+}
+
+static inline uint32_t oa_blend_premul_argb(uint32_t dst, uint32_t src, int is_subsurface) {
+  uint32_t a = src >> 24;
+  if (a == 255u) return src & 0x00ffffffu;
+  if (a == 0u) {
+    if (!is_subsurface && (src & 0x00ffffffu) != 0u) return src & 0x00ffffffu;
+    return dst;
+  }
+  uint32_t inv = 255u - a;
+  uint32_t sr = (src >> 16) & 0xffu;
+  uint32_t sg = (src >> 8) & 0xffu;
+  uint32_t sb = src & 0xffu;
+  uint32_t dr = (dst >> 16) & 0xffu;
+  uint32_t dg = (dst >> 8) & 0xffu;
+  uint32_t db = dst & 0xffu;
+  uint32_t r = sr + ((dr * inv + 127u) / 255u);
+  uint32_t g = sg + ((dg * inv + 127u) / 255u);
+  uint32_t bl = sb + ((db * inv + 127u) / 255u);
+  if (r > 255u) r = 255u;
+  if (g > 255u) g = 255u;
+  if (bl > 255u) bl = 255u;
+  return (r << 16) | (g << 8) | bl;
+}
+
 int64_t oa_drm_begin_frame(int64_t i) {
 #if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
   if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
@@ -1090,8 +1191,7 @@ int64_t oa_drm_begin_frame(int64_t i) {
   if (!b->map) return -1;
   for (int y = 0; y < h->h; y++) {
     uint32_t *row = (uint32_t *)((uint8_t *)b->map + (size_t)y * b->pitch);
-    uint32_t px = (y < 3) ? 0x002dd4bfu : 0x000a0a0au;
-    for (int x = 0; x < h->w; x++) row[x] = px;
+    for (int x = 0; x < h->w; x++) row[x] = 0x000a0a0au;
   }
   return 0;
 #else
@@ -1109,6 +1209,107 @@ static inline void oa_drm_put_logical_px(OaDrmHead *h, OaDrmBuf *b, int lx, int 
   if (u < 0 || u >= h->w || v < 0 || v >= h->h) return;
   uint32_t *row = (uint32_t *)((uint8_t *)b->map + (size_t)v * b->pitch);
   row[u] = xrgb;
+}
+
+static inline void oa_drm_blend_logical_px(OaDrmHead *h, OaDrmBuf *b, int lx, int ly, int quarter, uint32_t src, int is_subsurface) {
+  int u, v;
+  if (quarter == 1) { u = ly; v = h->h - 1 - lx; }
+  else if (quarter == 2) { u = h->w - 1 - lx; v = h->h - 1 - ly; }
+  else if (quarter == 3) { u = h->w - 1 - ly; v = lx; }
+  else { u = lx; v = ly; }
+  if (u < 0 || u >= h->w || v < 0 || v >= h->h) return;
+  uint32_t *row = (uint32_t *)((uint8_t *)b->map + (size_t)v * b->pitch);
+  row[u] = oa_blend_premul_argb(row[u], src, is_subsurface);
+}
+
+int64_t oa_drm_blit_surf(int64_t i, int64_t surf_idx, int64_t dst_x, int64_t dst_y,
+                         int64_t clip_x, int64_t clip_y, int64_t clip_w, int64_t clip_h,
+                         int64_t quarter, int64_t is_subsurface) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  if (surf_idx < 0 || surf_idx >= OA_MAX_SURF_SHM) return 0;
+  OaSurfShm *s = &g_surf_shm[surf_idx];
+  if (!s->valid || !s->px || s->w <= 0 || s->h <= 0) return 0;
+  OaDrmHead *h = &g_drm_heads[i];
+  OaDrmBuf *b = &h->buf[h->back];
+  if (!b->map) return -1;
+
+  int x0 = (int)(dst_x > clip_x ? dst_x : clip_x);
+  int y0 = (int)(dst_y > clip_y ? dst_y : clip_y);
+  int x1 = (int)((dst_x + s->w) < (clip_x + clip_w) ? (dst_x + s->w) : (clip_x + clip_w));
+  int y1 = (int)((dst_y + s->h) < (clip_y + clip_h) ? (dst_y + s->h) : (clip_y + clip_h));
+  if (x1 <= x0 || y1 <= y0) return 0;
+
+  if (quarter == 0) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > h->w) x1 = h->w;
+    if (y1 > h->h) y1 = h->h;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    int n = x1 - x0;
+    int sx0 = x0 - (int)dst_x;
+    for (int ly = y0; ly < y1; ly++) {
+      int sy = ly - (int)dst_y;
+      const uint32_t *srow = s->px + (size_t)sy * (size_t)s->w + sx0;
+      uint32_t *drow = (uint32_t *)((uint8_t *)b->map + (size_t)ly * b->pitch) + x0;
+      if (s->fmt != 0) {
+        memcpy(drow, srow, (size_t)n * sizeof(uint32_t));
+      } else {
+        for (int k = 0; k < n; k++) {
+          drow[k] = oa_blend_premul_argb(drow[k], srow[k], (int)is_subsurface);
+        }
+      }
+    }
+  } else {
+    for (int ly = y0; ly < y1; ly++) {
+      int sy = ly - (int)dst_y;
+      const uint32_t *srow = s->px + (size_t)sy * (size_t)s->w;
+      for (int lx = x0; lx < x1; lx++) {
+        int sx = lx - (int)dst_x;
+        if (s->fmt != 0) {
+          oa_drm_put_logical_px(h, b, lx, ly, (int)quarter, srow[sx] & 0x00ffffffu);
+        } else {
+          oa_drm_blend_logical_px(h, b, lx, ly, (int)quarter, srow[sx], (int)is_subsurface);
+        }
+      }
+    }
+  }
+  return 1;
+#else
+  (void)i; (void)surf_idx; (void)dst_x; (void)dst_y;
+  (void)clip_x; (void)clip_y; (void)clip_w; (void)clip_h;
+  (void)quarter; (void)is_subsurface;
+  return 0;
+#endif
+}
+
+int64_t oa_drm_draw_tile_border(int64_t i, int64_t dst_x, int64_t dst_y, int64_t dst_w, int64_t dst_h,
+                                int64_t quarter, int64_t focused) {
+#if defined(__linux__) && defined(OA_HAS_KERNEL_DRM)
+  if (i < 0 || i >= g_ndrm_heads || !g_vt_active || !g_drm_master_held) return -1;
+  OaDrmHead *h = &g_drm_heads[i];
+  OaDrmBuf *b = &h->buf[h->back];
+  if (!b->map) return -1;
+  uint32_t border = focused ? 0x002dd4bfu : 0x002a2a2au;
+  int bw = (int)dst_w;
+  int bh = (int)dst_h;
+  for (int x = 0; x < bw; x++) {
+    oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y, (int)quarter, border);
+    oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + 1, (int)quarter, border);
+    if (bh > 1) oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + bh - 1, (int)quarter, border);
+    if (bh > 2) oa_drm_put_logical_px(h, b, (int)dst_x + x, (int)dst_y + bh - 2, (int)quarter, border);
+  }
+  for (int y = 0; y < bh; y++) {
+    oa_drm_put_logical_px(h, b, (int)dst_x, (int)dst_y + y, (int)quarter, border);
+    oa_drm_put_logical_px(h, b, (int)dst_x + 1, (int)dst_y + y, (int)quarter, border);
+    if (bw > 1) oa_drm_put_logical_px(h, b, (int)dst_x + bw - 1, (int)dst_y + y, (int)quarter, border);
+    if (bw > 2) oa_drm_put_logical_px(h, b, (int)dst_x + bw - 2, (int)dst_y + y, (int)quarter, border);
+  }
+  return 0;
+#else
+  (void)i; (void)dst_x; (void)dst_y; (void)dst_w; (void)dst_h; (void)quarter; (void)focused;
+  return 0;
+#endif
 }
 
 int64_t oa_drm_blit_shm(int64_t i, int64_t pool_fd, int64_t pool_size, int64_t offset,
@@ -1387,6 +1588,7 @@ int64_t oa_drm_close(void) {
     g_card_fds[i] = -1;
     g_card_nums[i] = -1;
   }
+  for (int k = 0; k < OA_MAX_SURF_SHM; k++) oa_surf_drop_shm(k);
   g_ncards = 0;
   g_ndrm_heads = 0;
   return 0;
