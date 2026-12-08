@@ -125,6 +125,7 @@
           rootSize ? "8G",
           updateUrl ? "https://updates.openagents.com/openagents-os/",
           lockdownKernel ? true,
+          confidentialServing ? false,
           serialJournal ? false,
           vmTestConsole ? false,
           signerPackage ? null,
@@ -142,7 +143,7 @@
                 inherit hostFile hostConfig;
                 image = {
                   enable = true;
-                  inherit version rootSize updateUrl lockdownKernel serialJournal;
+                  inherit version rootSize updateUrl lockdownKernel confidentialServing serialJournal;
                   vmTestConsole.enable = vmTestConsole;
                   packages = {
                     signer = signerPackage;
@@ -157,6 +158,11 @@
 
       applianceWorkstationSystem = mkApplianceSystem {
         hostFile = ./fixtures/workstation.json;
+      };
+
+      applianceConfidentialSystem = mkApplianceSystem {
+        hostFile = ./fixtures/workstation.json;
+        confidentialServing = true;
       };
 
       applianceBuildHostSystem = mkApplianceSystem {
@@ -235,6 +241,14 @@
         ];
       };
 
+      badApplianceConfDowngradeSystem = mkApplianceSystem {
+        hostFile = ./fixtures/workstation.json;
+        confidentialServing = true;
+        extraModules = [
+          { boot.kernelParams = lib.mkOverride 10 [ "lockdown=integrity" ]; }
+        ];
+      };
+
       mkEvalCheck = name: sys: extraCheck:
         let
           cfg = sys.config;
@@ -283,8 +297,10 @@
       dualBootSpecDrv = builtins.unsafeDiscardStringContext dualBootSpecCfg.system.build.toplevel.drvPath;
 
       appCfg = applianceWorkstationSystem.config;
+      appConfCfg = applianceConfidentialSystem.config;
       appBhCfg = applianceBuildHostSystem.config;
       appSetuidWrappers = lib.filterAttrs (_: w: (w.setuid or false) || (w.setgid or false)) appCfg.security.wrappers;
+      appConfSetuidWrappers = lib.filterAttrs (_: w: (w.setuid or false) || (w.setgid or false)) appConfCfg.security.wrappers;
     in
     {
       lib = {
@@ -304,6 +320,7 @@
         example-workstation-full = workstationFullSystem;
         example-dual-boot = dualBootSystem;
         openagents-os-appliance = applianceWorkstationSystem;
+        openagents-os-appliance-confidential = applianceConfidentialSystem;
         openagents-os-appliance-build-host = applianceBuildHostSystem;
         openagents-os-appliance-vm-test = applianceVmTestSystem;
       };
@@ -424,14 +441,15 @@
             appBhImgDrv = builtins.unsafeDiscardStringContext appBhCfg.system.build.image.drvPath;
             grantHost = appCfg.environment.etc."openagents-os/host.json".text;
             grantUpdates = appCfg.environment.etc."openagents-os/updates.json".text;
+            confGrant = appConfCfg.environment.etc."openagents-os/confidential-serving.json".text;
             crypttab = appCfg.environment.etc."crypttab".text;
             polkitRules = appCfg.environment.etc."polkit-1/rules.d/10-nixos.rules".text;
           in
           pkgs.runCommand "appliance-hardening-eval"
             {
               nativeBuildInputs = [ pkgs.jq pkgs.gnugrep ];
-              passAsFile = [ "grantHost" "grantUpdates" "crypttab" "polkitRules" ];
-              inherit grantHost grantUpdates crypttab polkitRules;
+              passAsFile = [ "grantHost" "grantUpdates" "confGrant" "crypttab" "polkitRules" ];
+              inherit grantHost grantUpdates confGrant crypttab polkitRules;
             }
             ''
               set -euo pipefail
@@ -442,6 +460,7 @@
               printf '%s\n' "${appBhImgDrv}" > "$out/build-host-image.drv"
               cp "$grantHostPath" "$out/host.json"
               cp "$grantUpdatesPath" "$out/updates.json"
+              cp "$confGrantPath" "$out/confidential-serving.json"
               cp "$crypttabPath" "$out/crypttab"
               cp "$polkitRulesPath" "$out/polkit.rules"
 
@@ -496,6 +515,17 @@
               test "${toString (builtins.length (failedAssertionsOf badApplianceSshSystem))}" -ge 1
               test "${toString (builtins.length (failedAssertionsOf badApplianceSetuidSystem))}" -ge 1
               test "${toString (builtins.length (failedAssertionsOf badApplianceUsernsSystem))}" -ge 1
+              test "${toString (builtins.length (failedAssertionsOf badApplianceConfDowngradeSystem))}" -ge 1
+
+              # Tier 2 confidentialServing mode invariants (RFC-002 hardened-os)
+              test "${toString (builtins.length (builtins.attrNames appConfSetuidWrappers))}" = "0"
+              test "${lib.boolToString (builtins.elem "lockdown=confidentiality" appConfCfg.boot.kernelParams)}" = "true"
+              test "${lib.boolToString (builtins.elem "lockdown=integrity" appConfCfg.boot.kernelParams)}" = "false"
+              test "${lib.boolToString appConfCfg.boot.loader.systemd-boot.editor}" = "false"
+              test "${toString appConfCfg.boot.loader.timeout}" = "0"
+              test "${toString appConfCfg.boot.kernel.sysctl."kernel.yama.ptrace_scope"}" = "3"
+              test "${toString appConfCfg.boot.kernel.sysctl."kernel.kexec_load_disabled"}" = "1"
+              jq -e '.schema == "openagents.os.confidential-serving.v1" and .at_level == "hardened-os" and .lockdown == "confidentiality" and .lsm_domain == "psionic_conf"' "$out/confidential-serving.json" >/dev/null
 
               # Host grants validate
               jq -e '.schema == "openagents.os.host.v1" and .security.wheel_needs_password == true' "$out/host.json" >/dev/null

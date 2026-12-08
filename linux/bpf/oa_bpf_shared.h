@@ -39,10 +39,13 @@ struct oa_scx_stats {
 #define OA_LSM_DOMAIN_PYLON_WORKER       2U
 #define OA_LSM_DOMAIN_RESTRICTED_SERVICE 3U
 #define OA_LSM_DOMAIN_UNTRUSTED_APP      4U
+#define OA_LSM_DOMAIN_PSIONIC_CONF       5U
 
 #define OA_LSM_OP_FILE_OPEN      1U
 #define OA_LSM_OP_BPRM_EXEC      2U
 #define OA_LSM_OP_SOCKET_CONNECT 3U
+#define OA_LSM_OP_PTRACE_ACCESS  4U
+#define OA_LSM_OP_PROC_MEM_OPEN  5U
 
 #define OA_LSM_PATH_OTHER        0U
 #define OA_LSM_PATH_SIGNER_VAULT 1U
@@ -52,6 +55,7 @@ struct oa_scx_stats {
 #define OA_LSM_PATH_WORKSPACE    5U
 #define OA_LSM_PATH_NIX_STORE    6U
 #define OA_LSM_PATH_TMP_PUBLIC   7U
+#define OA_LSM_PATH_PROC_MEM     8U
 
 #define OA_LSM_REASON_ALLOW            0U
 #define OA_LSM_REASON_UNKNOWN_DOMAIN   1U
@@ -65,6 +69,8 @@ struct oa_scx_stats {
 #define OA_LSM_REASON_SOCKET_DENIED    9U
 #define OA_LSM_REASON_GRANT_REQUIRED   10U
 #define OA_LSM_REASON_POLICY_DENY      11U
+#define OA_LSM_REASON_PTRACE_DENIED    12U
+#define OA_LSM_REASON_PROC_MEM_DENIED  13U
 
 #define OA_LSM_PATH_MAX 64
 
@@ -90,6 +96,8 @@ struct oa_lsm_stats {
   unsigned long long bprm_denies;
   unsigned long long connect_checks;
   unsigned long long connect_denies;
+  unsigned long long ptrace_checks;
+  unsigned long long ptrace_denies;
 };
 
 #endif

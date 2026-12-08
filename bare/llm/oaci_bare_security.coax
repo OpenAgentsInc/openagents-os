@@ -1,0 +1,611 @@
+// OpenAgents OS (Profile A Bare-Metal -> RFC-002 Tier 3 `measured-bare-metal`):
+// Confidential inference memory isolation, 0xC7B5 VRAM zero-fill descriptor builder,
+// and canonical `openagents.att.v2` TPM 2.0 PCR {0, 2, 4, 7, 9, 14} binding (#authority).
+//
+// Freestanding & zero-float clean (`--freestanding --no-float`), 0 surviving mutants:
+//   1. CPU-only CR3 key-page exclusion guard verifying OA3E key/prompt physical ranges
+//      are strictly disjoint from `gmmu_v2` aperture-2 sysmem mappings and NIC DMA rings.
+//   2. Hardware `0xC7B5` (AMPERE_DMA_COPY_B) VRAM zero-fill pushbuffer builder for
+//      deterministic slot-retirement VRAM wiping between requests.
+//   3. Bit-exact `openagents.att.v2` binding digest matching RFC-002 §4.3 plus TPM 2.0
+//      PCR {0, 2, 4, 7, 9, 14} quote posture admission.
+#authority;
+#load "@coax/crypto/sha256.coax";
+
+// ---- Constants ----
+
+OACI_U64_MAX :: (cast(u64)0xFFFFFFFF << 32) | 0xFFFFFFFF;
+OACI_PAGE_4K :: 0x1000;
+OACI_VA_BITS :: 48;
+OACI_VA_LIMIT :: cast(u64)1 << OACI_VA_BITS;
+OACI_GMMU_AP_FB :: 0;
+OACI_GMMU_AP_SYS_COH :: 2;
+OACI_GMMU_SHIFT_4K :: 12;
+OACI_GMMU_SHIFT_2M :: 21;
+OACI_GMMU_FB_PA_BITS :: 37;
+OACI_GMMU_SYS_PA_BITS :: 58;
+
+// Ampere/Ada 0xC7B5 DMA Copy Engine + 0xC56F GPFIFO semaphore method dword indices (offset >> 2).
+OACI_SUBC_GPFIFO :: 0;
+OACI_SUBC_DMA_COPY :: 4;
+OACI_CLASS_DMA_COPY :: 0xC7B5;
+OACI_NVC56F_NON_STALL_INTR_DW :: 0x0020 >> 2;
+OACI_NVC56F_SEM_ADDR_LO_DW :: 0x005C >> 2;
+OACI_NVC56F_SEM_EXEC_REL64_WFI :: 0x01100001;
+OACI_NVC7B5_LAUNCH_DMA_DW :: 0x0300 >> 2;
+OACI_NVC7B5_OFFSET_OUT_UPPER_DW :: 0x0408 >> 2;
+OACI_NVC7B5_LINE_LENGTH_IN_DW :: 0x0418 >> 2;
+OACI_NVC7B5_SET_REMAP_CONST_A_DW :: 0x0700 >> 2;
+
+// DST_X = CONST_A (4), DST_Y/Z/W = NO_WRITE (7), COMPONENT_SIZE = FOUR (3 = 4B),
+// NUM_SRC_COMPONENTS = ONE (0), NUM_DST_COMPONENTS = ONE (0).
+OACI_NVC7B5_REMAP_ZERO_4B :: 0x00037774;
+// DATA_TRANSFER_TYPE_NON_PIPELINED (2) | FLUSH_ENABLE (4) | SRC_PITCH (0x80) |
+// DST_PITCH (0x100) | REMAP_ENABLE (0x400).
+OACI_NVC7B5_DMA_ZERO_FILL :: 0x00000586;
+OACI_VRAM_ZERO_PB_DWORDS :: 20;
+OACI_VRAM_WIPE_MAX_BYTES :: 0x40000000; // 1 GiB max per single descriptor
+OACI_VRAM_WIPE_MAX_DWORDS :: OACI_VRAM_WIPE_MAX_BYTES >> 2;
+
+// Canonical RFC-002 §4.3 `openagents.att.v2` & TPM 2.0 PCR {0, 2, 4, 7, 9, 14} constants.
+OACI_ATT_V2_DOMAIN_LEN :: 18;
+OACI_HASH_BYTES :: 32;
+OACI_HW_PSK_SEC1_BYTES :: 65;
+OACI_HW_PSK_PREFIX_UNCOMPRESSED :: 0x04;
+OACI_MAX_KEM_PK_BYTES :: 2048;
+OACI_ATT_V2_PREIMAGE_MAX :: 245; // 18 + 32 + 32 + 2 + 65 + 32 + 32 + 32
+
+// Bitmask for mandatory Tier 3 TPM 2.0 SHA-256 PCRs {0, 2, 4, 7, 9, 14}.
+// (1<<0) | (1<<2) | (1<<4) | (1<<7) | (1<<9) | (1<<14) = 0x4295.
+OACI_TPM2_PCR_MASK :: 0x4295;
+
+// ---- Types ----
+
+PhysRange :: struct {
+  base: u64;
+  len: u64;
+}
+
+// Fail-closed zero default (`deny_invalid == 0`).
+OaciIsoVerdict :: enum u8 {
+  deny_invalid = 0;
+  allow = 1;
+  deny_gmmu_overlap = 2;
+  deny_nic_overlap = 3;
+}
+
+// ---- 1. CPU-only CR3 Key-Page Exclusion Guard ----
+
+// Validate a non-empty, 4 KiB page-aligned, non-overflowing physical address range.
+oaci_range_valid :: (r: PhysRange) -> bool #effects(traps) {
+  if r.len == 0 {
+    return false;
+  }
+  if ((r.base | r.len) & (OACI_PAGE_4K - 1)) != 0 {
+    return false;
+  }
+  base_pages := r.base >> 12;
+  len_pages := r.len >> 12;
+  max_pages := (cast(u64)1 << 52) - 1;
+  return base_pages <= max_pages - len_pages;
+}
+
+// Return true iff two valid physical ranges [a.base, a.base+a.len) and [b.base, b.base+b.len)
+// are strictly disjoint. Fails closed (false) on any invalid or overflowing range.
+oaci_ranges_disjoint :: (a: PhysRange, b: PhysRange) -> bool #effects(traps) {
+  if !oaci_range_valid(a) || !oaci_range_valid(b) {
+    return false;
+  }
+  a_end := a.base + a.len;
+  b_end := b.base + b.len;
+  return a_end <= b.base || b_end <= a.base;
+}
+
+// Guard a candidate `gmmu_v2` mapping `(va, pa, leaf_shift, aperture)` against CPU-only CR3
+// confidential OA3E key/prompt physical ranges (`conf_ranges`).
+// - Aperture 0 (VRAM FB) is checked for alignment and 37-bit FB PA bounds.
+// - Aperture 2 (coherent sysmem) MUST additionally be strictly disjoint from EVERY conf_range.
+oaci_admit_gmmu_map_isolated :: (
+  va: u64,
+  pa: u64,
+  leaf_shift: u32,
+  aperture: u32,
+  conf_ranges: [] const PhysRange
+) -> bool #effects(reads, traps) {
+  if (va >> OACI_VA_BITS) != 0 {
+    return false;
+  }
+  if leaf_shift != OACI_GMMU_SHIFT_4K && leaf_shift != OACI_GMMU_SHIFT_2M {
+    return false;
+  }
+  leaf_bytes := cast(u64)1 << cast(u64)leaf_shift;
+  align_mask := leaf_bytes - 1;
+  if ((va | pa) & align_mask) != 0 {
+    return false;
+  }
+  if aperture == OACI_GMMU_AP_FB {
+    return (pa >> OACI_GMMU_FB_PA_BITS) == 0;
+  }
+  if aperture != OACI_GMMU_AP_SYS_COH {
+    return false;
+  }
+  if (pa >> OACI_GMMU_SYS_PA_BITS) != 0 {
+    return false;
+  }
+  if conf_ranges.count == 0 {
+    return false;
+  }
+  cand := PhysRange.{ base = pa, len = leaf_bytes };
+  for i: 0..<conf_ranges.count {
+    if !oaci_ranges_disjoint(cand, conf_ranges[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Guard a NIC TX/RX DMA ring or packet buffer physical range against all CPU-only CR3
+// confidential key/prompt ranges.
+oaci_admit_nic_dma_ring :: (
+  nic_range: PhysRange,
+  conf_ranges: [] const PhysRange
+) -> bool #effects(reads, traps) {
+  if conf_ranges.count == 0 || !oaci_range_valid(nic_range) {
+    return false;
+  }
+  for i: 0..<conf_ranges.count {
+    if !oaci_ranges_disjoint(nic_range, conf_ranges[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verify full Tier 3 bare-metal CR3 key-page isolation across all active `gmmu_v2`
+// aperture-2 sysmem mappings and NIC DMA rings.
+oaci_verify_cr3_isolation :: (
+  conf_ranges: [] const PhysRange,
+  gmmu_sys_ranges: [] const PhysRange,
+  nic_dma_ranges: [] const PhysRange
+) -> OaciIsoVerdict #effects(reads, traps) {
+  if conf_ranges.count == 0 {
+    return OaciIsoVerdict.deny_invalid;
+  }
+  for i: 0..<conf_ranges.count {
+    if !oaci_range_valid(conf_ranges[i]) {
+      return OaciIsoVerdict.deny_invalid;
+    }
+  }
+  for g: 0..<gmmu_sys_ranges.count {
+    if !oaci_range_valid(gmmu_sys_ranges[g]) {
+      return OaciIsoVerdict.deny_invalid;
+    }
+    for i: 0..<conf_ranges.count {
+      if !oaci_ranges_disjoint(gmmu_sys_ranges[g], conf_ranges[i]) {
+        return OaciIsoVerdict.deny_gmmu_overlap;
+      }
+    }
+  }
+  for n: 0..<nic_dma_ranges.count {
+    if !oaci_range_valid(nic_dma_ranges[n]) {
+      return OaciIsoVerdict.deny_invalid;
+    }
+    for i: 0..<conf_ranges.count {
+      if !oaci_ranges_disjoint(nic_dma_ranges[n], conf_ranges[i]) {
+        return OaciIsoVerdict.deny_nic_overlap;
+      }
+    }
+  }
+  return OaciIsoVerdict.allow;
+}
+
+// ---- 2. Hardware 0xC7B5 DMA Copy Engine VRAM Zero-Fill Descriptor Builder ----
+
+oaci_nv_method_hdr :: (subc: u32, mthd_dw: u32, cnt: u32) -> u32 #effects(traps) {
+  return (cast(u32)2 << 28) | (cnt << 16) | (subc << 13) | mthd_dw;
+}
+
+// Build a deterministic 20-dword `0xC7B5` VRAM zero-fill pushbuffer followed by a
+// 64-bit WFI semaphore release and non-stall interrupt for slot-retirement VRAM wiping.
+// Returns OACI_VRAM_ZERO_PB_DWORDS (20) on success, or 0 on any invalid/unaligned input.
+oaci_build_vram_zero_pb :: (
+  pb: [] u32,
+  dst_vram_va: u64,
+  size_bytes: u32,
+  sem_va: u64,
+  sem_val: u64
+) -> int #effects(writes, traps) {
+  if pb.count < OACI_VRAM_ZERO_PB_DWORDS {
+    return 0;
+  }
+  if size_bytes == 0 || (size_bytes & 3) != 0 || (size_bytes >> 2) > OACI_VRAM_WIPE_MAX_DWORDS {
+    return 0;
+  }
+  if (dst_vram_va & 3) != 0 || dst_vram_va > OACI_VA_LIMIT - cast(u64)size_bytes {
+    return 0;
+  }
+  if (sem_va & 7) != 0 || sem_va > OACI_VA_LIMIT - 8 {
+    return 0;
+  }
+
+  // Program 0xC7B5 remap constants = 0 and 4-byte single-component CONST_A fill.
+  pb[0] = oaci_nv_method_hdr(OACI_SUBC_DMA_COPY, OACI_NVC7B5_SET_REMAP_CONST_A_DW, 3);
+  pb[1] = 0;
+  pb[2] = 0;
+  pb[3] = OACI_NVC7B5_REMAP_ZERO_4B;
+
+  // Target VRAM destination VA (upper, lower).
+  pb[4] = oaci_nv_method_hdr(OACI_SUBC_DMA_COPY, OACI_NVC7B5_OFFSET_OUT_UPPER_DW, 2);
+  pb[5] = cast(u32)((dst_vram_va >> 32) & 0xFFFFFFFF);
+  pb[6] = cast(u32)(dst_vram_va & 0xFFFFFFFF);
+
+  // Element count (4-byte words) and single contiguous line.
+  pb[7] = oaci_nv_method_hdr(OACI_SUBC_DMA_COPY, OACI_NVC7B5_LINE_LENGTH_IN_DW, 2);
+  pb[8] = size_bytes >> 2;
+  pb[9] = 1;
+
+  // Launch non-pipelined pitch DMA zero-fill with L2/FB flush and remap enabled.
+  pb[10] = oaci_nv_method_hdr(OACI_SUBC_DMA_COPY, OACI_NVC7B5_LAUNCH_DMA_DW, 1);
+  pb[11] = OACI_NVC7B5_DMA_ZERO_FILL;
+
+  // 64-bit WFI semaphore release + non-stall interrupt on subchannel 0 (0xC56F).
+  pb[12] = oaci_nv_method_hdr(OACI_SUBC_GPFIFO, OACI_NVC56F_SEM_ADDR_LO_DW, 5);
+  pb[13] = cast(u32)(sem_va & 0xFFFFFFFF);
+  pb[14] = cast(u32)((sem_va >> 32) & 0xFFFFFFFF);
+  pb[15] = cast(u32)(sem_val & 0xFFFFFFFF);
+  pb[16] = cast(u32)((sem_val >> 32) & 0xFFFFFFFF);
+  pb[17] = OACI_NVC56F_SEM_EXEC_REL64_WFI;
+
+  pb[18] = oaci_nv_method_hdr(OACI_SUBC_GPFIFO, OACI_NVC56F_NON_STALL_INTR_DW, 1);
+  pb[19] = 0;
+  return OACI_VRAM_ZERO_PB_DWORDS;
+}
+
+// ---- 3. Canonical `openagents.att.v2` Binding Digest & TPM 2.0 PCR {0,2,4,7,9,14} ----
+
+// Verify TPM 2.0 quote posture satisfies RFC-002 Tier 3 (`measured-bare-metal`):
+// SHA-256 PCR bank, UEFI Secure Boot active, 65-byte P-256 HW-PSK present, and all
+// mandatory PCRs {0, 2, 4, 7, 9, 14} included in the quoted PCR selection bitmask.
+oaci_admit_tier3_tpm2_quote :: (
+  pcr_mask: u32,
+  pcr_bank_sha256: bool,
+  secure_boot_active: bool,
+  hw_psk_len: u32
+) -> bool #effects(computes) {
+  if !pcr_bank_sha256 || !secure_boot_active {
+    return false;
+  }
+  if hw_psk_len != OACI_HW_PSK_SEC1_BYTES {
+    return false;
+  }
+  return (pcr_mask & OACI_TPM2_PCR_MASK) == OACI_TPM2_PCR_MASK;
+}
+
+// Compute the canonical RFC-002 §4.3 `openagents.att.v2` 32-byte attestation binding digest:
+//   SHA-256(
+//     "openagents.att.v2\0"  ||  // 18 B
+//     endpoint_pk            ||  // 32 B
+//     SHA-256(oa3e_kem_pk)   ||  // 32 B
+//     u16_be(len(hw_psk_pk)) ||  // 2 B (0 or 65)
+//     hw_psk_pk              ||  // 0 or 65 B
+//     release_event_id       ||  // 32 B
+//     model_merkle_root      ||  // 32 B
+//     lora_sha256                // 32 B
+//   )
+oaci_att_v2_binding :: (
+  endpoint_pk: [] const u8,
+  oa3e_kem_pk: [] const u8,
+  hw_psk_pk: [] const u8,
+  release_event_id: [] const u8,
+  model_merkle_root: [] const u8,
+  lora_sha256: [] const u8,
+  out_digest: [] u8
+) -> bool #effects(all) {
+  if endpoint_pk.count != OACI_HASH_BYTES {
+    return false;
+  }
+  if oa3e_kem_pk.count <= 0 || oa3e_kem_pk.count > OACI_MAX_KEM_PK_BYTES {
+    return false;
+  }
+  if hw_psk_pk.count != 0 {
+    if hw_psk_pk.count != OACI_HW_PSK_SEC1_BYTES || hw_psk_pk[0] != OACI_HW_PSK_PREFIX_UNCOMPRESSED {
+      return false;
+    }
+  }
+  if release_event_id.count != OACI_HASH_BYTES || model_merkle_root.count != OACI_HASH_BYTES ||
+     lora_sha256.count != OACI_HASH_BYTES || out_digest.count != OACI_HASH_BYTES {
+    return false;
+  }
+
+  // Step 1: kem_digest = SHA-256(oa3e_kem_pk)
+  kem_state: [SHA_STATE_BYTES] u8;
+  kem_chunk: [64] u8;
+  kem_digest: [OACI_HASH_BYTES] u8;
+  if sha256_init(kem_state[..]) != SHA_OK { return false; } // mutant: equivalent — fixed SHA_STATE_BYTES buffer always succeeds
+  off := 0;
+  while off < oa3e_kem_pk.count {
+    rem := oa3e_kem_pk.count - off;
+    take := ifx rem > 64 then 64 else rem; // mutant: equivalent — rem == 64 returns 64 in both branches
+    for i: 0..<take {
+      kem_chunk[i] = oa3e_kem_pk[off + i];
+    }
+    if sha256_update_checked(kem_state[..], kem_chunk[0..<take], false) != SHA_OK { return false; } // mutant: equivalent — bounded <= 2048 B input always succeeds
+    off += take;
+  }
+  if sha256_final_checked(kem_state[..], kem_digest[..], false) != SHA_OK { return false; } // mutant: equivalent — fixed 32 B output always succeeds
+
+  // Step 2: Assemble canonical preimage (180 B without hw_psk_pk, 245 B with 65 B hw_psk_pk).
+  // Coax zero-initializes `pre`, leaving the NUL byte at `pre[17]` and high length byte `pre[82]` == 0.
+  pre: [OACI_ATT_V2_PREIMAGE_MAX] u8;
+  dom := "openagents.att.v2";
+  for i: 0..<17 {
+    pre[i] = dom[i];
+  }
+
+  pos := OACI_ATT_V2_DOMAIN_LEN;
+  for i: 0..<OACI_HASH_BYTES {
+    pre[pos + i] = endpoint_pk[i];
+  }
+  pos += OACI_HASH_BYTES;
+  for i: 0..<OACI_HASH_BYTES {
+    pre[pos + i] = kem_digest[i];
+  }
+  pos += OACI_HASH_BYTES;
+
+  // u16_be(len(hw_psk_pk)) -> 0x0000 or 0x0041 (pre[pos] is already 0 from zero-init).
+  pre[pos + 1] = cast(u8)hw_psk_pk.count;
+  pos += 2;
+  for i: 0..<hw_psk_pk.count {
+    pre[pos + i] = hw_psk_pk[i];
+  }
+  pos += hw_psk_pk.count;
+
+  for i: 0..<OACI_HASH_BYTES {
+    pre[pos + i] = release_event_id[i];
+  }
+  pos += OACI_HASH_BYTES;
+  for i: 0..<OACI_HASH_BYTES {
+    pre[pos + i] = model_merkle_root[i];
+  }
+  pos += OACI_HASH_BYTES;
+  for i: 0..<OACI_HASH_BYTES {
+    pre[pos + i] = lora_sha256[i];
+  }
+  pos += OACI_HASH_BYTES;
+
+  return sha256_hash_checked(pre[0..<pos], out_digest[..], false) == SHA_OK;
+}
+
+// ---- Exhaustive #test & #forall suite (0 surviving mutants) ----
+
+#test "CR3 key-page exclusion guard enforces strict disjointness across GMMU aperture-2 and NIC DMA rings" {
+  // Range validation: zero len, unaligned base/len, u64 wraparound rejected.
+  #assert !oaci_range_valid(PhysRange.{ base = 0x10000, len = 0 });
+  #assert !oaci_range_valid(PhysRange.{ base = 0x10001, len = 0x1000 });
+  #assert !oaci_range_valid(PhysRange.{ base = 0x10000, len = 0x1001 });
+  #assert !oaci_range_valid(PhysRange.{ base = OACI_U64_MAX - 0xFFF, len = 0x2000 });
+  #assert !oaci_range_valid(PhysRange.{ base = OACI_U64_MAX - 0x1FFF, len = 0x2000 });
+  #assert oaci_range_valid(PhysRange.{ base = OACI_U64_MAX - 0x1FFF, len = 0x1000 });
+  #assert oaci_range_valid(PhysRange.{ base = 0x200000, len = 0x4000 });
+
+  // Adjacent ranges are disjoint; overlapping ranges are refused.
+  r_a := PhysRange.{ base = 0x200000, len = 0x4000 };
+  r_adj_hi := PhysRange.{ base = 0x204000, len = 0x1000 };
+  r_adj_lo := PhysRange.{ base = 0x1FF000, len = 0x1000 };
+  r_ov_hi := PhysRange.{ base = 0x203000, len = 0x2000 };
+  r_ov_lo := PhysRange.{ base = 0x1FF000, len = 0x2000 };
+  #assert oaci_ranges_disjoint(r_a, r_adj_hi);
+  #assert oaci_ranges_disjoint(r_a, r_adj_lo);
+  #assert !oaci_ranges_disjoint(r_a, r_ov_hi);
+  #assert !oaci_ranges_disjoint(r_a, r_ov_lo);
+  #assert !oaci_ranges_disjoint(PhysRange.{ base = 0, len = 0 }, r_a);
+  #assert !oaci_ranges_disjoint(r_a, PhysRange.{ base = 0, len = 0 });
+
+  conf := [2] PhysRange.[
+    PhysRange.{ base = 0x1000000, len = 0x10000 }, // OA3E secret key pages
+    PhysRange.{ base = 0x2000000, len = 0x200000 }, // #lease prompt arena
+  ];
+
+  // GMMU aperture 0 (VRAM FB) allowed if aligned and within 37-bit FB PA, even if numeric PA matches CPU RAM.
+  #assert oaci_admit_gmmu_map_isolated(0x10000000, 0x1000000, 12, OACI_GMMU_AP_FB, conf[..]);
+  #assert oaci_admit_gmmu_map_isolated(0x10000000, 0x2000000, 21, OACI_GMMU_AP_FB, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, cast(u64)1 << 37, 12, OACI_GMMU_AP_FB, conf[..]);
+
+  // GMMU aperture 2 (coherent sysmem) REFUSES overlap with any CR3 confidential range!
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x1000000, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x100F000, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x2000000, 21, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x1000000, 21, OACI_GMMU_AP_SYS_COH, conf[..]); // 2M spans over 0x1000000
+  // Disjoint aperture-2 sysmem mapping succeeds.
+  #assert oaci_admit_gmmu_map_isolated(0x10000000, 0x1010000, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert oaci_admit_gmmu_map_isolated(0x10000000, 0x2200000, 21, OACI_GMMU_AP_SYS_COH, conf[..]);
+  // Invalid VA, leaf_shift, alignment, aperture, PA overflow, or empty conf_ranges fail closed.
+  #assert !oaci_admit_gmmu_map_isolated(OACI_VA_LIMIT, 0x3000000, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x3000000, 16, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000001, 0x3000000, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x3000001, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x3000000, 12, 1, conf[..]);
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, cast(u64)1 << 58, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  empty_conf := conf[0..<0];
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, 0x3000000, 12, OACI_GMMU_AP_SYS_COH, empty_conf);
+
+  // NIC DMA ring guard.
+  #assert oaci_admit_nic_dma_ring(PhysRange.{ base = 0x3000000, len = 0x10000 }, conf[..]);
+  #assert !oaci_admit_nic_dma_ring(PhysRange.{ base = 0x1008000, len = 0x10000 }, conf[..]);
+  #assert !oaci_admit_nic_dma_ring(PhysRange.{ base = 0x3000000, len = 0 }, conf[..]);
+  #assert !oaci_admit_nic_dma_ring(PhysRange.{ base = 0x3000000, len = 0x10000 }, empty_conf);
+
+  // Full CR3 isolation audit across GMMU sysmem + NIC DMA rings.
+  gmmu_ok := [1] PhysRange.[ PhysRange.{ base = 0x4000000, len = 0x200000 } ];
+  nic_ok := [1] PhysRange.[ PhysRange.{ base = 0x5000000, len = 0x10000 } ];
+  #assert oaci_verify_cr3_isolation(conf[..], gmmu_ok[..], nic_ok[..]) == OaciIsoVerdict.allow;
+
+  // Invalid inputs fail closed with deny_invalid.
+  bad_r := [1] PhysRange.[ PhysRange.{ base = 0x4000001, len = 0x1000 } ];
+  #assert oaci_verify_cr3_isolation(empty_conf, gmmu_ok[..], nic_ok[..]) == OaciIsoVerdict.deny_invalid;
+  #assert oaci_verify_cr3_isolation(bad_r[..], gmmu_ok[..], nic_ok[..]) == OaciIsoVerdict.deny_invalid;
+  #assert oaci_verify_cr3_isolation(conf[..], bad_r[..], nic_ok[..]) == OaciIsoVerdict.deny_invalid;
+  #assert oaci_verify_cr3_isolation(conf[..], gmmu_ok[..], bad_r[..]) == OaciIsoVerdict.deny_invalid;
+
+  // GMMU overlap vs NIC overlap return distinct structured denials.
+  gmmu_bad := [1] PhysRange.[ PhysRange.{ base = 0x2100000, len = 0x10000 } ];
+  nic_bad := [1] PhysRange.[ PhysRange.{ base = 0x1000000, len = 0x4000 } ];
+  #assert oaci_verify_cr3_isolation(conf[..], gmmu_bad[..], nic_ok[..]) == OaciIsoVerdict.deny_gmmu_overlap;
+  #assert oaci_verify_cr3_isolation(conf[..], gmmu_ok[..], nic_bad[..]) == OaciIsoVerdict.deny_nic_overlap;
+
+  v0: OaciIsoVerdict;
+  #assert v0 == OaciIsoVerdict.deny_invalid;
+}
+
+#test "0xC7B5 VRAM zero-fill pushbuffer emits exact hardware command words and rejects invalid bounds" {
+  pb: [20] u32;
+  for i: 0..<20 { pb[i] = 0xDEADBEEF; }
+  dst_va: u64 = 0x0000123456789000;
+  size_bytes: u32 = 128 * 1024 * 1024; // 128 MiB KV/activation slot wipe
+  sem_va: u64 = 0x000000AB12345678;
+  sem_val: u64 = 0x1122334455667788;
+
+  n := oaci_build_vram_zero_pb(pb[..], dst_va, size_bytes, sem_va, sem_val);
+  #assert n == OACI_VRAM_ZERO_PB_DWORDS && n == 20;
+
+  // Exact 0xC7B5 remap zero-fill & WFI semaphore command words.
+  #assert pb[0] == 0x200381C0;  // subc=4, SET_REMAP_CONST_A (0x0700), cnt=3
+  #assert pb[1] == 0x00000000;  // CONST_A = 0
+  #assert pb[2] == 0x00000000;  // CONST_B = 0
+  #assert pb[3] == 0x00037774;  // SET_REMAP_COMPONENTS (4B CONST_A fill)
+  #assert pb[4] == 0x20028102;  // subc=4, OFFSET_OUT_UPPER (0x0408), cnt=2
+  #assert pb[5] == 0x00001234;  // dst_va[63:32]
+  #assert pb[6] == 0x56789000;  // dst_va[31:0]
+  #assert pb[7] == 0x20028106;  // subc=4, LINE_LENGTH_IN (0x0418), cnt=2
+  #assert pb[8] == 0x02000000;  // 128 MiB / 4 = 33,554,432 dwords
+  #assert pb[9] == 0x00000001;  // LINE_COUNT = 1
+  #assert pb[10] == 0x200180C0; // subc=4, LAUNCH_DMA (0x0300), cnt=1
+  #assert pb[11] == 0x00000586; // NON_PIPELINED | FLUSH | PITCH | REMAP_ENABLE
+  #assert pb[12] == 0x20050017; // subc=0, NVC56F_SEM_ADDR_LO (0x005C), cnt=5
+  #assert pb[13] == 0x12345678; // sem_va[31:0]
+  #assert pb[14] == 0x000000AB; // sem_va[63:32]
+  #assert pb[15] == 0x55667788; // sem_val[31:0]
+  #assert pb[16] == 0x11223344; // sem_val[63:32]
+  #assert pb[17] == 0x01100001; // NVC56F_SEM_EXEC_REL64_WFI
+  #assert pb[18] == 0x20010008; // subc=0, NVC56F_NON_STALL_INTR (0x0020), cnt=1
+  #assert pb[19] == 0x00000000;
+
+  // Exact upper and lower size boundaries succeed (4 B and 1 GiB touching OACI_VA_LIMIT).
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, 4, sem_va, 1) == 20;
+  #assert oaci_build_vram_zero_pb(pb[..], OACI_VA_LIMIT - OACI_VRAM_WIPE_MAX_BYTES, OACI_VRAM_WIPE_MAX_BYTES, OACI_VA_LIMIT - 8, 1) == 20;
+
+  // Invalid inputs fail closed returning 0.
+  #assert oaci_build_vram_zero_pb(pb[0..<19], dst_va, 4096, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, 0, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, 2, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, OACI_VRAM_WIPE_MAX_BYTES + 4, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va + 2, 4096, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], OACI_VA_LIMIT, 4096, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], OACI_VA_LIMIT - 4092, 4096, sem_va, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, 4096, sem_va + 4, 1) == 0;
+  #assert oaci_build_vram_zero_pb(pb[..], dst_va, 4096, OACI_VA_LIMIT, 1) == 0;
+}
+
+#test "openagents.att.v2 binding digest matches RFC-002 §4.3 golden vectors and TPM2 PCR {0,2,4,7,9,14} policy" {
+  // TPM 2.0 PCR {0, 2, 4, 7, 9, 14} admission.
+  #assert OACI_TPM2_PCR_MASK == 0x4295;
+  #assert oaci_admit_tier3_tpm2_quote(0x4295, true, true, 65);
+  #assert oaci_admit_tier3_tpm2_quote(0xFFFF, true, true, 65);
+  #assert !oaci_admit_tier3_tpm2_quote(0x4295, false, true, 65);
+  #assert !oaci_admit_tier3_tpm2_quote(0x4295, true, false, 65);
+  #assert !oaci_admit_tier3_tpm2_quote(0x4295, true, true, 0);
+  #assert !oaci_admit_tier3_tpm2_quote(0x4295, true, true, 64);
+  // Removing any one of PCR {0, 2, 4, 7, 9, 14} MUST fail closed.
+  req_pcrs := [6] u32.[0, 2, 4, 7, 9, 14];
+  for i: 0..<6 {
+    missing := OACI_TPM2_PCR_MASK ^ (cast(u32)1 << req_pcrs[i]);
+    #assert !oaci_admit_tier3_tpm2_quote(missing, true, true, 65);
+  }
+
+  // Build RFC-002 §4.3 test inputs matching Python hashlib.sha256 golden vectors.
+  ep: [32] u8;
+  kem: [64] u8;
+  hw: [65] u8;
+  rel: [32] u8;
+  mod: [32] u8;
+  lora: [32] u8;
+  lora_zero: [32] u8;
+  for i: 0..<32 {
+    ep[i] = 0x11;
+    rel[i] = 0x22;
+    mod[i] = 0x33;
+    lora[i] = 0x44;
+  }
+  for i: 0..<64 {
+    kem[i] = cast,trunc(u8)(i * 7 + 3);
+  }
+  hw[0] = 0x04;
+  for i: 0..<64 {
+    hw[1 + i] = cast,trunc(u8)(i + 1);
+  }
+
+  // Vector 1: With 65-byte P-256 HW-PSK + LoRA SHA-256.
+  got_hw: [32] u8;
+  #assert oaci_att_v2_binding(ep[..], kem[..], hw[..], rel[..], mod[..], lora[..], got_hw[..]);
+  want_hw := [32] u8.[
+    0x78, 0xc6, 0x1a, 0x45, 0x05, 0xe3, 0x6d, 0x81,
+    0x95, 0x00, 0xf8, 0x2e, 0x9b, 0x32, 0x74, 0x16,
+    0x71, 0xd2, 0x31, 0x4b, 0x7b, 0x63, 0x03, 0x40,
+    0x52, 0x17, 0x1c, 0x7e, 0xed, 0x3b, 0x4b, 0xf4,
+  ];
+  for i: 0..<32 {
+    #assert got_hw[i] == want_hw[i];
+  }
+
+  // Vector 2: Without HW-PSK (0 bytes, Tier 1) and zero LoRA.
+  got_no_hw: [32] u8;
+  empty_hw := hw[0..<0];
+  #assert oaci_att_v2_binding(ep[..], kem[..], empty_hw, rel[..], mod[..], lora_zero[..], got_no_hw[..]);
+  want_no_hw := [32] u8.[
+    0xaa, 0xc6, 0x69, 0xe4, 0x0e, 0xe6, 0x19, 0xc0,
+    0x24, 0xb5, 0xcd, 0xa3, 0x00, 0x33, 0x39, 0x0c,
+    0xdb, 0x2f, 0xbc, 0x26, 0x6b, 0xbd, 0xa7, 0x87,
+    0x71, 0xd3, 0x9f, 0xd0, 0x22, 0x00, 0xbc, 0x44,
+  ];
+  for i: 0..<32 {
+    #assert got_no_hw[i] == want_no_hw[i];
+  }
+
+  // Multi-chunk KEM (> 64 B) exercises streaming SHA-256 update loop cleanly.
+  big_kem: [130] u8;
+  for i: 0..<130 { big_kem[i] = cast,trunc(u8)i; }
+  got_big: [32] u8;
+  #assert oaci_att_v2_binding(ep[..], big_kem[..], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  diff_big := false;
+  for i: 0..<32 { if got_big[i] != got_hw[i] { diff_big = true; } }
+  #assert diff_big;
+
+  // Exact min (1 B) and max (2048 B) KEM lengths succeed; 0 B and 2049 B fail closed.
+  #assert oaci_att_v2_binding(ep[..], kem[0..<1], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  max_kem: [OACI_MAX_KEM_PK_BYTES + 1] u8;
+  #assert oaci_att_v2_binding(ep[..], max_kem[0..<OACI_MAX_KEM_PK_BYTES], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], max_kem[..], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+
+  // Every invalid length or bad HW-PSK SEC1 prefix fails closed.
+  bad_hw := hw;
+  bad_hw[0] = 0x02;
+  #assert !oaci_att_v2_binding(ep[0..<31], kem[..], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[0..<0], hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], hw[0..<64], rel[..], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], bad_hw[..], rel[..], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], hw[..], rel[0..<31], mod[..], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], hw[..], rel[..], mod[0..<31], lora[..], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], hw[..], rel[..], mod[..], lora[0..<31], got_big[..]);
+  #assert !oaci_att_v2_binding(ep[..], kem[..], hw[..], rel[..], mod[..], lora[..], got_big[0..<31]);
+}
+
+#forall "any overlapping page offset inside a CR3 key range is refused for GMMU aperture-2 and NIC DMA" page_idx: 0..<4 {
+  conf := [1] PhysRange.[ PhysRange.{ base = 0x800000, len = 0x4000 } ];
+  overlap_pa := cast(u64)0x800000 + cast(u64)page_idx * OACI_PAGE_4K;
+  #assert !oaci_admit_gmmu_map_isolated(0x10000000, overlap_pa, 12, OACI_GMMU_AP_SYS_COH, conf[..]);
+  #assert !oaci_admit_nic_dma_ring(PhysRange.{ base = overlap_pa, len = OACI_PAGE_4K }, conf[..]);
+  gmmu_bad := [1] PhysRange.[ PhysRange.{ base = overlap_pa, len = OACI_PAGE_4K } ];
+  nic_ok := [1] PhysRange.[ PhysRange.{ base = 0x900000, len = OACI_PAGE_4K } ];
+  #assert oaci_verify_cr3_isolation(conf[..], gmmu_bad[..], nic_ok[..]) == OaciIsoVerdict.deny_gmmu_overlap;
+  #assert oaci_verify_cr3_isolation(conf[..], nic_ok[..], gmmu_bad[..]) == OaciIsoVerdict.deny_nic_overlap;
+}

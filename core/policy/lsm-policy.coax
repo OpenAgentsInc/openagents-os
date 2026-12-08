@@ -11,11 +11,14 @@ LSM_DOMAIN_AGENT_HELPER :: 1;
 LSM_DOMAIN_PYLON_WORKER :: 2;
 LSM_DOMAIN_RESTRICTED_SERVICE :: 3;
 LSM_DOMAIN_UNTRUSTED_APP :: 4;
+LSM_DOMAIN_PSIONIC_CONF :: 5;
 
 // Linux LSM hook operation codes.
 LSM_OP_FILE_OPEN :: 1;
 LSM_OP_BPRM_EXEC :: 2;
 LSM_OP_SOCKET_CONNECT :: 3;
+LSM_OP_PTRACE_ACCESS :: 4;
+LSM_OP_PROC_MEM_OPEN :: 5;
 
 // Classified path categories.
 LSM_PATH_OTHER :: 0;
@@ -26,6 +29,7 @@ LSM_PATH_ETC_SHADOW :: 4;
 LSM_PATH_WORKSPACE :: 5;
 LSM_PATH_NIX_STORE :: 6;
 LSM_PATH_TMP_PUBLIC :: 7;
+LSM_PATH_PROC_MEM :: 8;
 
 // Capability grant bitmask populated from host.coax via gen_lsm_policy.coax.
 LSM_GRANT_READ_WORKSPACE :: 1;
@@ -51,6 +55,12 @@ LSM_REASON_EXEC_DENIED :: 8;
 LSM_REASON_SOCKET_DENIED :: 9;
 LSM_REASON_GRANT_REQUIRED :: 10;
 LSM_REASON_POLICY_DENY :: 11;
+LSM_REASON_PTRACE_DENIED :: 12;
+LSM_REASON_PROC_MEM_DENIED :: 13;
+
+// Linux ptrace access check mode bits (PTRACE_MODE_READ / PTRACE_MODE_ATTACH).
+LSM_PTRACE_MODE_READ :: 1;
+LSM_PTRACE_MODE_ATTACH :: 2;
 
 // Little-endian packed 8-byte ASCII constants for verifier-safe Coax prefix matching.
 LSM_PAT_VAR_LIB_W0 :: 0x62696c2f7261762f;      // "/var/lib"
@@ -74,6 +84,9 @@ LSM_PAT_NIX_STO_W0 :: 0x6f74732f78696e2f;      // "/nix/sto"
 LSM_PAT_RE_SL_W1 :: 0x2f6572;                   // "re/"
 
 LSM_PAT_TMP_SL_W0 :: 0x2f706d742f;             // "/tmp/"
+LSM_PAT_PROC_SL_W0 :: 0x2f636f72702f;          // "/proc/"
+LSM_PAT_PROC_SELF_W0 :: 0x65732f636f72702f;    // "/proc/se"
+LSM_PAT_PROC_SELF_W1 :: 0x6d656d2f666c;        // "lf/mem"
 
 // Convert structured denial reason into Linux LSM return code: 0 (allow) or -1 (-EPERM).
 oa_lsm_reason_to_rc :: (reason: u32) -> s32 #export_c #effects(computes) {
@@ -107,6 +120,10 @@ oa_lsm_default_grants :: (domain: u32) -> u32 #export_c #effects(computes) {
   }
   if domain == LSM_DOMAIN_UNTRUSTED_APP {
     return LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_READ_TMP | LSM_GRANT_READ_OTHER;
+  }
+  if domain == LSM_DOMAIN_PSIONIC_CONF {
+    return LSM_GRANT_EXEC_NIX_STORE | LSM_GRANT_CONNECT_LOOPBACK |
+           LSM_GRANT_CONNECT_EXTERNAL | LSM_GRANT_READ_OTHER;
   }
   return 0;
 }
@@ -146,6 +163,45 @@ oa_lsm_scan_secret_32 :: (
   return LSM_PATH_OTHER;
 }
 
+// Parse target PID from canonical `/proc/<pid>/mem` packed into 3 little-endian u64 words.
+// Accepts 1..9 ASCII decimal digits (PID 1..999999999); returns 0 if not `/proc/<pid>/mem`.
+oa_lsm_parse_proc_mem_pid_32 :: (
+  w0: u64,
+  w1: u64,
+  w2: u64,
+  path_len: u32
+) -> u32 #export_c #effects(reads, traps) {
+  if path_len < 11 || path_len > 19 {
+    return 0;
+  }
+  if (w0 & 0xffffffffffff) != LSM_PAT_PROC_SL_W0 {
+    return 0;
+  }
+  buf: [24] u8;
+  for i: 0..<8 {
+    sh := cast(u64) (i * 8);
+    buf[i] = cast,trunc(u8) (w0 >> sh);
+    buf[i + 8] = cast,trunc(u8) (w1 >> sh);
+    buf[i + 16] = cast,trunc(u8) (w2 >> sh);
+  }
+  suf := cast(int) (path_len - 4);
+  if buf[suf] != 0x2f || buf[suf + 1] != 0x6d || buf[suf + 2] != 0x65 || buf[suf + 3] != 0x6d {
+    return 0;
+  }
+  pid: u32 = 0;
+  for idx: 6..<15 { // mutant: equivalent — path_len <= 19 implies suf <= 15 so idx >= 15 always breaks immediately
+    if idx >= suf {
+      break;
+    }
+    c := buf[idx];
+    if c < 0x30 || c > 0x39 {
+      return 0;
+    }
+    pid = pid * 10 + cast(u32) (c - 0x30);
+  }
+  return pid;
+}
+
 // Classify the first 32 bytes of a canonical path in pure Coax --bpf bytecode.
 // Secret paths always take precedence over workspace/tmp prefixes (fail-closed).
 oa_lsm_classify_path_32 :: (
@@ -155,6 +211,13 @@ oa_lsm_classify_path_32 :: (
   w3: u64,
   path_len: u32
 ) -> u32 #export_c #effects(reads, traps) {
+  // 0. Process memory pseudo-files (/proc/<pid>/mem and /proc/self/mem).
+  if oa_lsm_parse_proc_mem_pid_32(w0, w1, w2, path_len) != 0 {
+    return LSM_PATH_PROC_MEM;
+  }
+  if path_len == 14 && w0 == LSM_PAT_PROC_SELF_W0 && (w1 & 0xffffffffffff) == LSM_PAT_PROC_SELF_W1 {
+    return LSM_PATH_PROC_MEM;
+  }
   // 1. Protected signer vault prefixes (/var/lib/oa-signer, /tmp/oa-protected-signer*).
   if path_len >= 18 && w0 == LSM_PAT_VAR_LIB_W0 && w1 == LSM_PAT_OA_SIGN_W1 && (w2 & 0xffff) == LSM_PAT_ER_W2 {
     return LSM_PATH_SIGNER_VAULT;
@@ -198,7 +261,7 @@ oa_lsm_decide_open :: (
   is_write: u32,
   grant_mask: u32
 ) -> u32 #export_c #effects(computes) {
-  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+  if domain > LSM_DOMAIN_PSIONIC_CONF {
     return LSM_REASON_UNKNOWN_DOMAIN;
   }
   // Hard custody boundaries: no grant bit can expose secrets to non-host domains.
@@ -226,11 +289,17 @@ oa_lsm_decide_open :: (
     }
     return LSM_REASON_DOTENV_DENIED;
   }
+  if path_class == LSM_PATH_PROC_MEM {
+    if domain == LSM_DOMAIN_HOST_SESSION && uid == 0 {
+      return LSM_REASON_ALLOW;
+    }
+    return LSM_REASON_PROC_MEM_DENIED;
+  }
   if domain == LSM_DOMAIN_HOST_SESSION {
     return LSM_REASON_ALLOW;
   }
   if path_class == LSM_PATH_WORKSPACE {
-    if domain == LSM_DOMAIN_UNTRUSTED_APP {
+    if domain == LSM_DOMAIN_UNTRUSTED_APP || domain == LSM_DOMAIN_PSIONIC_CONF {
       return LSM_REASON_WORKSPACE_DENIED;
     }
     if is_write != 0 {
@@ -275,11 +344,12 @@ oa_lsm_decide_exec :: (
   uid: u32,
   grant_mask: u32
 ) -> u32 #export_c #effects(computes) {
-  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+  if domain > LSM_DOMAIN_PSIONIC_CONF {
     return LSM_REASON_UNKNOWN_DOMAIN;
   }
   if path_class == LSM_PATH_SIGNER_VAULT || path_class == LSM_PATH_SSH_KEY ||
-     path_class == LSM_PATH_DOTENV || path_class == LSM_PATH_ETC_SHADOW {
+     path_class == LSM_PATH_DOTENV || path_class == LSM_PATH_ETC_SHADOW ||
+     path_class == LSM_PATH_PROC_MEM {
     return LSM_REASON_EXEC_DENIED;
   }
   if domain == LSM_DOMAIN_HOST_SESSION {
@@ -310,7 +380,7 @@ oa_lsm_decide_connect :: (
   port: u32,
   grant_mask: u32
 ) -> u32 #export_c #effects(computes) {
-  if domain > LSM_DOMAIN_UNTRUSTED_APP {
+  if domain > LSM_DOMAIN_PSIONIC_CONF {
     return LSM_REASON_UNKNOWN_DOMAIN;
   }
   if port == 0 || port > 65535 {
@@ -334,10 +404,60 @@ oa_lsm_decide_connect :: (
   return LSM_REASON_SOCKET_DENIED;
 }
 
+// Ptrace admission decision (lsm/ptrace_access_check).
+// Protects `psionic-conf` (Tier 2 confidential serving) unconditionally from ALL domains,
+// including root `host_session` debuggers, and forbids `psionic-conf` from ptracing any target.
+oa_lsm_decide_ptrace :: (
+  caller_domain: u32,
+  target_domain: u32,
+  mode: u32,
+  uid: u32
+) -> u32 #export_c #effects(computes) {
+  if caller_domain > LSM_DOMAIN_PSIONIC_CONF || target_domain > LSM_DOMAIN_PSIONIC_CONF {
+    return LSM_REASON_UNKNOWN_DOMAIN;
+  }
+  if target_domain == LSM_DOMAIN_PSIONIC_CONF {
+    return LSM_REASON_PTRACE_DENIED;
+  }
+  if mode == 0 {
+    return LSM_REASON_PTRACE_DENIED;
+  }
+  if caller_domain == LSM_DOMAIN_HOST_SESSION && uid == 0 {
+    return LSM_REASON_ALLOW;
+  }
+  return LSM_REASON_PTRACE_DENIED;
+}
+
+// Target-aware `/proc/<pid>/mem` open admission decision (lsm/file_open).
+// Unconditionally denies (-EPERM) any read/write open of `/proc/<psionic-pid>/mem`,
+// even by root `host_session` callers, closing debugger/memory-read leaks on Tier 2 Linux.
+oa_lsm_decide_proc_mem_open :: (
+  caller_domain: u32,
+  target_domain: u32,
+  target_pid: u32,
+  uid: u32
+) -> u32 #export_c #effects(computes) {
+  if caller_domain > LSM_DOMAIN_PSIONIC_CONF || target_domain > LSM_DOMAIN_PSIONIC_CONF {
+    return LSM_REASON_UNKNOWN_DOMAIN;
+  }
+  if target_pid == 0 {
+    return LSM_REASON_PROC_MEM_DENIED;
+  }
+  if target_domain == LSM_DOMAIN_PSIONIC_CONF {
+    return LSM_REASON_PROC_MEM_DENIED;
+  }
+  if caller_domain == LSM_DOMAIN_HOST_SESSION && uid == 0 {
+    return LSM_REASON_ALLOW;
+  }
+  return LSM_REASON_PROC_MEM_DENIED;
+}
+
 // Unified 5-argument LSM policy dispatcher returning structured denial reason.
 // For FILE_OPEN: arg3 = (is_write << 31) | (uid & 0x7fffffff).
 // For BPRM_EXEC: arg3 = uid.
 // For SOCKET_CONNECT: arg3 = (is_loopback << 16) | (port & 0xffff).
+// For PTRACE_ACCESS: path_class = target_domain, arg3 = (mode << 16) | (uid & 0xffff).
+// For PROC_MEM_OPEN: path_class = target_domain, arg3 = uid, grant_mask = target_pid.
 oa_lsm_admit_reason :: (
   domain: u32,
   op: u32,
@@ -358,6 +478,14 @@ oa_lsm_admit_reason :: (
     port := arg3 & 0xffff;
     return oa_lsm_decide_connect(domain, is_loopback, port, grant_mask);
   }
+  if op == LSM_OP_PTRACE_ACCESS {
+    mode := arg3 >> 16;
+    uid := arg3 & 0xffff;
+    return oa_lsm_decide_ptrace(domain, path_class, mode, uid);
+  }
+  if op == LSM_OP_PROC_MEM_OPEN {
+    return oa_lsm_decide_proc_mem_open(domain, path_class, grant_mask, arg3);
+  }
   return LSM_REASON_UNKNOWN_OP;
 }
 
@@ -371,12 +499,14 @@ oa_lsm_admit_reason :: (
   g_pylon := oa_lsm_default_grants(LSM_DOMAIN_PYLON_WORKER);
   g_svc := oa_lsm_default_grants(LSM_DOMAIN_RESTRICTED_SERVICE);
   g_app := oa_lsm_default_grants(LSM_DOMAIN_UNTRUSTED_APP);
+  g_conf := oa_lsm_default_grants(LSM_DOMAIN_PSIONIC_CONF);
   #assert g_host == 511;
   #assert g_agent == 479;
   #assert g_pylon == 452;
   #assert g_svc == 341;
   #assert g_app == 324;
-  #assert oa_lsm_default_grants(5) == 0;
+  #assert g_conf == 308;
+  #assert oa_lsm_default_grants(6) == 0;
 }
 
 #test "pure Coax --bpf path classifier covers secrets, workspace, nix store, and tmp" {
@@ -454,7 +584,15 @@ oa_lsm_admit_reason :: (
 #test "file_open admission enforces domain boundaries and custody invariants" {
   all_grants: u32 = 511;
   // Unknown domain fails closed.
-  #assert oa_lsm_decide_open(5, LSM_PATH_WORKSPACE, 0, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_open(6, LSM_PATH_WORKSPACE, 0, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+
+  // /proc/<pid>/mem open custody: non-host or non-root denied; psionic_conf denied workspace.
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_PROC_MEM, 0, 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_PROC_MEM, 1000, 0, all_grants) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_PROC_MEM, 0, 0, all_grants) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_PSIONIC_CONF, LSM_PATH_PROC_MEM, 0, 0, all_grants) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_PSIONIC_CONF, LSM_PATH_WORKSPACE, 1000, 0, all_grants) == LSM_REASON_WORKSPACE_DENIED;
+  #assert oa_lsm_decide_open(LSM_DOMAIN_PSIONIC_CONF, LSM_PATH_NIX_STORE, 1000, 0, 0) == LSM_REASON_ALLOW;
 
   // Signer vault and /etc/shadow: ONLY host_session root (uid == 0).
   #assert oa_lsm_decide_open(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SIGNER_VAULT, 0, 0, all_grants) == LSM_REASON_ALLOW;
@@ -502,11 +640,13 @@ oa_lsm_admit_reason :: (
   all_grants: u32 = 511;
 
   // bprm_exec.
-  #assert oa_lsm_decide_exec(5, LSM_PATH_NIX_STORE, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_exec(6, LSM_PATH_NIX_STORE, 0, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SIGNER_VAULT, 0, all_grants) == LSM_REASON_EXEC_DENIED;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_SSH_KEY, 0, all_grants) == LSM_REASON_EXEC_DENIED;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_DOTENV, 0, all_grants) == LSM_REASON_EXEC_DENIED;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_ETC_SHADOW, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_PROC_MEM, 0, all_grants) == LSM_REASON_EXEC_DENIED;
+  #assert oa_lsm_decide_exec(LSM_DOMAIN_PSIONIC_CONF, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_EXEC_NIX_STORE) == LSM_REASON_ALLOW;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_TMP_PUBLIC, 0, 0) == LSM_REASON_ALLOW;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_TMP_PUBLIC, 1000, all_grants) == LSM_REASON_EXEC_DENIED;
   #assert oa_lsm_decide_exec(LSM_DOMAIN_HOST_SESSION, LSM_PATH_NIX_STORE, 1000, 0) == LSM_REASON_ALLOW;
@@ -519,7 +659,8 @@ oa_lsm_admit_reason :: (
   #assert oa_lsm_decide_exec(LSM_DOMAIN_AGENT_HELPER, LSM_PATH_TMP_PUBLIC, 1000, all_grants) == LSM_REASON_EXEC_DENIED;
 
   // socket_connect.
-  #assert oa_lsm_decide_connect(5, 1, 443, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_connect(6, 1, 443, all_grants) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_connect(LSM_DOMAIN_PSIONIC_CONF, 1, 18420, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_ALLOW;
   #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 1, 0, all_grants) == LSM_REASON_SOCKET_DENIED;
   #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 1, 65536, all_grants) == LSM_REASON_SOCKET_DENIED;
   #assert oa_lsm_decide_connect(LSM_DOMAIN_HOST_SESSION, 0, 65535, 0) == LSM_REASON_ALLOW;
@@ -537,11 +678,90 @@ oa_lsm_admit_reason :: (
   #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_BPRM_EXEC, LSM_PATH_NIX_STORE, 1000, LSM_GRANT_EXEC_NIX_STORE) == LSM_REASON_ALLOW;
   #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_SOCKET_CONNECT, LSM_PATH_OTHER, (1 << 16) | 8080, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_ALLOW;
   #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, LSM_OP_SOCKET_CONNECT, LSM_PATH_OTHER, 443, LSM_GRANT_CONNECT_LOOPBACK) == LSM_REASON_SOCKET_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_PTRACE_ACCESS, LSM_DOMAIN_PSIONIC_CONF, (LSM_PTRACE_MODE_ATTACH << 16) | 0, 0) == LSM_REASON_PTRACE_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_PTRACE_ACCESS, LSM_DOMAIN_AGENT_HELPER, (LSM_PTRACE_MODE_READ << 16) | 0, 0) == LSM_REASON_ALLOW;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_PTRACE_ACCESS, LSM_DOMAIN_AGENT_HELPER, (LSM_PTRACE_MODE_READ << 16) | 1000, 0) == LSM_REASON_PTRACE_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_PROC_MEM_OPEN, LSM_DOMAIN_PSIONIC_CONF, 0, 4242) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_HOST_SESSION, LSM_OP_PROC_MEM_OPEN, LSM_DOMAIN_AGENT_HELPER, 0, 4242) == LSM_REASON_ALLOW;
   #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, 0, LSM_PATH_OTHER, 0, all_grants) == LSM_REASON_UNKNOWN_OP;
-  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, 4, LSM_PATH_OTHER, 0, all_grants) == LSM_REASON_UNKNOWN_OP;
+  #assert oa_lsm_admit_reason(LSM_DOMAIN_AGENT_HELPER, 6, LSM_PATH_OTHER, 0, all_grants) == LSM_REASON_UNKNOWN_OP;
 }
 
-#forall "no non-host domain can ever open secret custody paths regardless of uid or grants" dom: 1..<5, pcls: 1..<5, is_w: 0..<2 {
+#test "proc/<pid>/mem parser and classifier cover exact bounds, PIDs, /proc/self/mem, and rejections" {
+  // "/proc/1/mem" (len 11): w0 = "/proc/1/" (0x2f312f636f72702f), w1 = "mem" (0x6d656d)
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72702f, 0x6d656d, 0, 11) == 1;
+  #assert oa_lsm_classify_path_32(0x2f312f636f72702f, 0x6d656d, 0, 0, 11) == LSM_PATH_PROC_MEM;
+  // Length too short (10) -> rejected.
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72702f, 0x6d656d, 0, 10) == 0;
+  // "/proc/0/mem" (PID 0 invalid) -> rejected.
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f302f636f72702f, 0x6d656d, 0, 11) == 0;
+  // "/proc/4242/mem" (len 14): w0 = "/proc/42" (0x32342f636f72702f), w1 = "42/mem" (0x6d656d2f3234)
+  #assert oa_lsm_parse_proc_mem_pid_32(0x32342f636f72702f, 0x6d656d2f3234, 0, 14) == 4242;
+  #assert oa_lsm_classify_path_32(0x32342f636f72702f, 0x6d656d2f3234, 0, 0, 14) == LSM_PATH_PROC_MEM;
+  // "/proc/123456789/mem" (len 19, max 9 digits):
+  // w0 = "/proc/12" (0x32312f636f72702f)
+  // w1 = "3456789/" (0x2f39383736353433)
+  // w2 = "mem" (0x6d656d)
+  #assert oa_lsm_parse_proc_mem_pid_32(0x32312f636f72702f, 0x2f39383736353433, 0x6d656d, 19) == 123456789;
+  #assert oa_lsm_classify_path_32(0x32312f636f72702f, 0x2f39383736353433, 0x6d656d, 0, 19) == LSM_PATH_PROC_MEM;
+  // Length > 19 (20) rejected.
+  #assert oa_lsm_parse_proc_mem_pid_32(0x32312f636f72702f, 0x3039383736353433, 0x6d656d2f, 20) == 0;
+  // Bad prefix ("/xroc/1/mem").
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72782f, 0x6d656d, 0, 11) == 0;
+  // Bad suffix bytes ("/proc/1xmem", "/proc/1/xem", "/proc/1/mxm", "/proc/1/mex").
+  #assert oa_lsm_parse_proc_mem_pid_32(0x78312f636f72702f, 0x6d656d, 0, 11) == 0;
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72702f, 0x6d6578, 0, 11) == 0;
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72702f, 0x6d786d, 0, 11) == 0;
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f312f636f72702f, 0x78656d, 0, 11) == 0;
+  // Non-digit character bounds: '/' (0x2f < '0') and ':' (0x3a > '9').
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f2f2f636f72702f, 0x6d656d, 0, 11) == 0;
+  #assert oa_lsm_parse_proc_mem_pid_32(0x2f3a2f636f72702f, 0x6d656d, 0, 11) == 0;
+  // Boundary digits '0' (0x30) and '9' (0x39): "/proc/90/mem" (len 12) -> 90.
+  #assert oa_lsm_parse_proc_mem_pid_32(0x30392f636f72702f, 0x6d656d2f, 0, 12) == 90;
+
+  // "/proc/self/mem" (len 14) classifies as LSM_PATH_PROC_MEM; wrong len or wrong bytes do not.
+  #assert oa_lsm_classify_path_32(LSM_PAT_PROC_SELF_W0, LSM_PAT_PROC_SELF_W1, 0, 0, 14) == LSM_PATH_PROC_MEM;
+  #assert oa_lsm_classify_path_32(LSM_PAT_PROC_SELF_W0, LSM_PAT_PROC_SELF_W1, 0, 0, 13) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_PROC_SELF_W0 + 1, LSM_PAT_PROC_SELF_W1, 0, 0, 14) == LSM_PATH_OTHER;
+  #assert oa_lsm_classify_path_32(LSM_PAT_PROC_SELF_W0, LSM_PAT_PROC_SELF_W1 + 1, 0, 0, 14) == LSM_PATH_OTHER;
+}
+
+#test "ptrace and /proc/<pid>/mem hooks deny psionic-conf even for root host_session" {
+  // Unknown caller/target domains fail closed.
+  #assert oa_lsm_decide_ptrace(6, LSM_DOMAIN_AGENT_HELPER, LSM_PTRACE_MODE_ATTACH, 0) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, 6, LSM_PTRACE_MODE_ATTACH, 0) == LSM_REASON_UNKNOWN_DOMAIN;
+  // psionic_conf target is ALWAYS denied (-EPERM) even for root host_session!
+  r_pt := oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_PSIONIC_CONF, LSM_PTRACE_MODE_ATTACH, 0);
+  #assert r_pt == LSM_REASON_PTRACE_DENIED && oa_lsm_reason_to_rc(r_pt) == -1;
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_PSIONIC_CONF, LSM_PTRACE_MODE_READ, 0) == LSM_REASON_PTRACE_DENIED;
+  // psionic_conf caller cannot ptrace anything.
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_PSIONIC_CONF, LSM_DOMAIN_AGENT_HELPER, LSM_PTRACE_MODE_READ, 0) == LSM_REASON_PTRACE_DENIED;
+  // Zero mode fails closed; non-root or non-host caller denied; root host_session on non-conf target allowed.
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, 0, 0) == LSM_REASON_PTRACE_DENIED;
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, LSM_PTRACE_MODE_ATTACH, 1000) == LSM_REASON_PTRACE_DENIED;
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_AGENT_HELPER, LSM_DOMAIN_UNTRUSTED_APP, LSM_PTRACE_MODE_ATTACH, 0) == LSM_REASON_PTRACE_DENIED;
+  #assert oa_lsm_decide_ptrace(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, LSM_PTRACE_MODE_ATTACH, 0) == LSM_REASON_ALLOW;
+
+  // Target-aware /proc/<pid>/mem open checks.
+  #assert oa_lsm_decide_proc_mem_open(6, LSM_DOMAIN_AGENT_HELPER, 100, 0) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_HOST_SESSION, 6, 100, 0) == LSM_REASON_UNKNOWN_DOMAIN;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, 0, 0) == LSM_REASON_PROC_MEM_DENIED;
+  r_pm := oa_lsm_decide_proc_mem_open(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_PSIONIC_CONF, 4242, 0);
+  #assert r_pm == LSM_REASON_PROC_MEM_DENIED && oa_lsm_reason_to_rc(r_pm) == -1;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_PSIONIC_CONF, LSM_DOMAIN_AGENT_HELPER, 100, 0) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, 100, 1000) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_AGENT_HELPER, LSM_DOMAIN_UNTRUSTED_APP, 100, 0) == LSM_REASON_PROC_MEM_DENIED;
+  #assert oa_lsm_decide_proc_mem_open(LSM_DOMAIN_HOST_SESSION, LSM_DOMAIN_AGENT_HELPER, 100, 0) == LSM_REASON_ALLOW;
+}
+
+#forall "no domain including root host_session can ever ptrace or read /proc/mem of psionic-conf" caller: 0..<6, mode: 1..<3 {
+  rp := oa_lsm_decide_ptrace(cast(u32) caller, LSM_DOMAIN_PSIONIC_CONF, cast(u32) mode, 0);
+  #assert rp == LSM_REASON_PTRACE_DENIED && oa_lsm_reason_to_rc(rp) == -1;
+  rm := oa_lsm_decide_proc_mem_open(cast(u32) caller, LSM_DOMAIN_PSIONIC_CONF, 1337, 0);
+  #assert rm == LSM_REASON_PROC_MEM_DENIED && oa_lsm_reason_to_rc(rm) == -1;
+}
+
+#forall "no non-host domain can ever open secret custody paths regardless of uid or grants" dom: 1..<6, pcls: 1..<5, is_w: 0..<2 {
   reason := oa_lsm_decide_open(cast(u32) dom, cast(u32) pcls, 0, cast(u32) is_w, 511);
   #assert reason != LSM_REASON_ALLOW && oa_lsm_reason_to_rc(reason) == -1;
 }

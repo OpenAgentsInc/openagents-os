@@ -15,7 +15,7 @@ DomainGrantEntry :: struct {
 LsmPolicyTable :: struct {
   ok: bool;
   verdict: HostVerdict;
-  entries: [5] DomainGrantEntry;
+  entries: [6] DomainGrantEntry;
 }
 
 // Derive per-domain BPF LSM grant bitmasks from a validated HostSpec.
@@ -27,7 +27,7 @@ lsm_policy_from_host :: (spec: HostSpec) -> LsmPolicyTable #effects(reads, write
   }
 
   tbl := LsmPolicyTable.{ ok = true, verdict = HostVerdict.admit };
-  for dom: 0..<5 {
+  for dom: 0..<6 {
     d := cast(u32) dom;
     grants := oa_lsm_default_grants(d);
     // When Pylon is disabled in host.coax, strip tmp write from pylon_worker (strictest idle mode).
@@ -49,6 +49,7 @@ lsm_domain_name :: (domain: u32) -> string #effects(computes) {
   if domain == LSM_DOMAIN_PYLON_WORKER { return "pylon_worker"; }
   if domain == LSM_DOMAIN_RESTRICTED_SERVICE { return "restricted_service"; }
   if domain == LSM_DOMAIN_UNTRUSTED_APP { return "untrusted_app"; }
+  if domain == LSM_DOMAIN_PSIONIC_CONF { return "psionic_conf"; }
   return "unknown";
 }
 
@@ -61,7 +62,7 @@ lsm_emit_policy_table :: (spec: HostSpec) {
   #assert tbl.ok;
   print("schema %\n", LSM_POLICY_SCHEMA_V1);
   print("profile %\n", host_profile_name(spec.profile));
-  for i: 0..<5 {
+  for i: 0..<6 {
     e := tbl.entries[i];
     print("domain % % %\n", e.domain, lsm_domain_name(e.domain), e.grant_mask);
   }
@@ -130,6 +131,7 @@ main :: () {
   #assert tbl.entries[2].domain == LSM_DOMAIN_PYLON_WORKER && tbl.entries[2].grant_mask == 324;
   #assert tbl.entries[3].domain == LSM_DOMAIN_RESTRICTED_SERVICE && tbl.entries[3].grant_mask == 341;
   #assert tbl.entries[4].domain == LSM_DOMAIN_UNTRUSTED_APP && tbl.entries[4].grant_mask == 324;
+  #assert tbl.entries[5].domain == LSM_DOMAIN_PSIONIC_CONF && tbl.entries[5].grant_mask == 308;
 
   // Enabling pylon restores LSM_GRANT_WRITE_TMP for pylon_worker.
   ws.power.pylon_enabled = true;

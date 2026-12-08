@@ -353,11 +353,6 @@ int BPF_PROG(oa_lsm_file_open, struct file *file) {
   u32 uid = (u32)bpf_get_current_uid_gid();
   u32 domain = resolve_current_domain(tgid, uid);
 
-  /* Fast-path un-enrolled root host_session tasks. */
-  if (domain == OA_LSM_DOMAIN_HOST_SESSION && uid == 0) {
-    return 0;
-  }
-
   struct oa_lsm_stats *st = get_lsm_stats();
   if (st) {
     __sync_fetch_and_add(&st->file_open_checks, 1);
@@ -375,6 +370,30 @@ int BPF_PROG(oa_lsm_file_open, struct file *file) {
   long dlen = bpf_d_path(&file->f_path, (char *)sc->buf, OA_LSM_PATH_MAX);
   u32 path_len = dlen > 1 ? (u32)(dlen - 1) : 0U;
   u32 path_class = classify_scratch_path(sc, path_len);
+
+  /* Enforce target-aware /proc/<pid>/mem custody even for root host_session callers
+   * so psionic-conf process memory can never be read via procfs. */
+  if (path_class == OA_LSM_PATH_PROC_MEM) {
+    u64 w0 = load_le64(&sc->buf[0]);
+    u64 w1 = load_le64(&sc->buf[8]);
+    u64 w2 = load_le64(&sc->buf[16]);
+    u32 target_pid = oa_lsm_parse_proc_mem_pid_32(w0, w1, w2, path_len);
+    u32 target_domain = target_pid != 0U ? resolve_current_domain(target_pid, 0U) : domain;
+    u32 reason = oa_lsm_decide_proc_mem_open(domain, target_domain, target_pid != 0U ? target_pid : tgid, uid);
+    s32 rc = oa_lsm_reason_to_rc(reason);
+    if (rc < 0) {
+      if (st) {
+        __sync_fetch_and_add(&st->file_open_denies, 1);
+      }
+      emit_denial_event(pid, tgid, uid, domain, OA_LSM_OP_PROC_MEM_OPEN, path_class, reason, rc, target_pid, sc);
+    }
+    return rc;
+  }
+
+  /* Fast-path un-enrolled root host_session tasks for non-proc-mem paths. */
+  if (domain == OA_LSM_DOMAIN_HOST_SESSION && uid == 0) {
+    return 0;
+  }
 
   u32 f_flags = BPF_CORE_READ(file, f_flags);
   /* O_WRONLY(1) | O_RDWR(2) | O_CREAT(0100) | O_TRUNC(01000) | O_APPEND(02000) */
@@ -487,6 +506,34 @@ int BPF_PROG(oa_lsm_socket_connect, struct socket *sock, struct sockaddr *addres
       __sync_fetch_and_add(&st->connect_denies, 1);
     }
     emit_denial_event(pid, tgid, uid, domain, OA_LSM_OP_SOCKET_CONNECT, OA_LSM_PATH_OTHER, reason, rc, port, NULL);
+  }
+  return rc;
+}
+
+SEC("lsm/ptrace_access_check")
+int BPF_PROG(oa_lsm_ptrace_access_check, struct task_struct *child, unsigned int mode) {
+  u64 pid_tgid = bpf_get_current_pid_tgid();
+  u32 pid = (u32)pid_tgid;
+  u32 tgid = (u32)(pid_tgid >> 32);
+  u32 uid = (u32)bpf_get_current_uid_gid();
+  u32 caller_domain = resolve_current_domain(tgid, uid);
+
+  u32 target_tgid = (u32)BPF_CORE_READ(child, tgid);
+  u32 target_uid = (u32)BPF_CORE_READ(child, cred, uid.val);
+  u32 target_domain = resolve_current_domain(target_tgid, target_uid);
+
+  struct oa_lsm_stats *st = get_lsm_stats();
+  if (st) {
+    __sync_fetch_and_add(&st->ptrace_checks, 1);
+  }
+
+  u32 reason = oa_lsm_decide_ptrace(caller_domain, target_domain, (u32)mode, uid);
+  s32 rc = oa_lsm_reason_to_rc(reason);
+  if (rc < 0) {
+    if (st) {
+      __sync_fetch_and_add(&st->ptrace_denies, 1);
+    }
+    emit_denial_event(pid, tgid, uid, caller_domain, OA_LSM_OP_PTRACE_ACCESS, target_domain, reason, rc, target_tgid, NULL);
   }
   return rc;
 }

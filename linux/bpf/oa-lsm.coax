@@ -55,3 +55,35 @@ oa_lsm_socket_connect :: (
   reason := oa_lsm_decide_connect(domain, is_loopback, port, grant_mask);
   return oa_lsm_reason_to_rc(reason);
 }
+
+// Ptrace access check LSM hook: denies (-EPERM) ptrace/debug attach against `psionic-conf`
+// even by root `host_session` processes (RFC-002 Tier 2 hardened-os).
+oa_lsm_ptrace_access_check :: (
+  caller_domain: u32,
+  target_domain: u32,
+  mode: u32
+) -> s32
+  #bpf_sec("lsm/ptrace_access_check")
+  #effects(reads, traps)
+{
+  ug := bpf_get_current_uid_gid();
+  uid := cast,trunc(u32) ug;
+  reason := oa_lsm_decide_ptrace(caller_domain, target_domain, mode, uid);
+  return oa_lsm_reason_to_rc(reason);
+}
+
+// Target-aware `/proc/<psionic-pid>/mem` file_open LSM hook: returns -1 (-EPERM)
+// whenever target belongs to `psionic-conf`, even for root `host_session`.
+oa_lsm_proc_mem_open :: (
+  caller_domain: u32,
+  target_domain: u32,
+  target_pid: u32
+) -> s32
+  #bpf_sec("lsm/file_open")
+  #effects(reads, traps)
+{
+  ug := bpf_get_current_uid_gid();
+  uid := cast,trunc(u32) ug;
+  reason := oa_lsm_decide_proc_mem_open(caller_domain, target_domain, target_pid, uid);
+  return oa_lsm_reason_to_rc(reason);
+}

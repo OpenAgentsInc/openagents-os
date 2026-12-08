@@ -11,6 +11,7 @@
 #load "@coax/nostr/event_sign.coax";
 #load "@coax/crypto/chacha20_poly1305.coax";
 #load "@coax/crypto/hmac.coax";
+#load "@coax/crypto/p256.coax";
 #load "@coax/crypto/rand_foreign.coax";
 
 // ---- Foreign #boundary effects (linux/signer/tpm2_boundary.c) ----
@@ -44,6 +45,8 @@ oa_tpm2_probe :: (dev_path: [] u8) -> int #foreign #effects(all);
 oa_tpm2_get_random :: (dev_path: [] u8, out: [] u8) -> int #foreign #effects(all);
 oa_tpm2_seal_tools :: (state_dir: [] u8, tcti: [] u8, secret: [] u8) -> int #foreign #effects(all);
 oa_tpm2_unseal_tools :: (state_dir: [] u8, tcti: [] u8, out_secret: [] u8) -> int #foreign #effects(all);
+oa_tpm2_seal_oaci_psk_tools :: (state_dir: [] u8, tcti: [] u8, secret: [] u8) -> int #foreign #effects(all);
+oa_tpm2_unseal_oaci_psk_tools :: (state_dir: [] u8, tcti: [] u8, out_secret: [] u8) -> int #foreign #effects(all);
 
 oa_unix_listen :: (sock_path: [] u8, mode: int) -> int #foreign #effects(all);
 oa_unix_poll :: (timeout_ms: int) -> int #foreign #effects(all);
@@ -104,6 +107,8 @@ DaemonState :: struct {
   state_dir: [MAX_PATH_LEN] u8;
   vault_path_len: int;
   vault_path: [MAX_PATH_LEN] u8;
+  oaci_psk_path_len: int;
+  oaci_psk_path: [MAX_PATH_LEN] u8;
   ledger_path_len: int;
   ledger_path: [MAX_PATH_LEN] u8;
   tpm_dev_len: int;
@@ -121,6 +126,7 @@ DaemonState :: struct {
   daily_cap_cents: int;
 
   pubkey_hex: [SIGNER_PUBKEY_HEX_LEN] u8;
+  hw_psk_pk_hex: [SIGNER_P256_PK_HEX_LEN] u8;
 
   current_epoch: int;
   day_bucket: int;
@@ -451,6 +457,251 @@ init_or_load_vault :: (st: [] DaemonState) -> bool {
   return true;
 }
 
+// ---- OACI v1 TPM2-sealed P-256 Hardware PSK (`openagents.oaci.psk.v1`) ----
+
+OACI_PSK_KEY_LABEL :: "openagents.oaci.psk.v1";
+
+derive_oaci_psk_wrap_key :: (backend_name: string, euid: int, salt: [] u8, out_key: [] u8) -> bool {
+  pre: [256] u8;
+  defer { secure_zero(pre[..]); _ = oa_explicit_zero(pre[..]); }
+  pos := buf_append_str(pre[..], 0, "openagents.oaci.psk.v1|wrap|");
+  pos = buf_append_str(pre[..], pos, backend_name);
+  pos = buf_append_str(pre[..], pos, "|uid=");
+  pos = buf_append_int(pre[..], pos, euid);
+  pos = buf_append_str(pre[..], pos, "|");
+  if pos < 0 || pos + salt.count > pre.count { return false; }
+  for i: 0..<salt.count { pre[pos + i] = salt[i]; }
+  pos += salt.count;
+  return sha256_hash_checked(pre[0..<pos], out_key, false) == SHA_OK;
+}
+
+build_oaci_psk_aad :: (backend_name: string, out_aad: [] u8) -> int {
+  pos := buf_append_str(out_aad, 0, "openagents.oaci.psk.v1:");
+  pos = buf_append_str(out_aad, pos, backend_name);
+  return pos;
+}
+
+derive_and_store_hw_psk_pk :: (st: [] DaemonState, psk_sk: [] u8) -> bool {
+  sk := p2_load(psk_sk, P2_N);
+  pub65: [65] u8;
+  defer {
+    zero_sk: P2Load;
+    sk = zero_sk;
+    secure_zero(pub65[..]);
+    _ = oa_explicit_zero(pub65[..]);
+  }
+  if !sk.ok || p2_is_zero(sk.value) == 1 {
+    return false;
+  }
+  pub_pt := p2_base_mul(sk.value);
+  if !p2_encode(pub_pt, pub65[..]) {
+    return false;
+  }
+  return hex_encode_checked(cast(string) pub65[..], st[0].hw_psk_pk_hex[..], false).error == NC_OK;
+}
+
+seal_and_write_oaci_psk :: (st: [] DaemonState, psk_sk: [] u8) -> bool {
+  dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+  ppath := st[0].oaci_psk_path[0..<st[0].oaci_psk_path_len];
+  bname := signer_backend_name(st[0].backend);
+  pk_s := cast(string) st[0].hw_psk_pk_hex[..];
+
+  json_buf: [2048] u8;
+  jo: [1] Jo;
+  jo_start(jo[..], json_buf[..]);
+
+  if st[0].backend == VaultBackend.tpm2_tools {
+    tcti_v := st[0].tcti[0..<st[0].tcti_len];
+    if oa_tpm2_seal_oaci_psk_tools(dir_v, tcti_v, psk_sk) != 0 {
+      log_err("tpm2_create sealing failed for openagents.oaci.psk.v1");
+      return false;
+    }
+    jo_obj(jo[..]);
+    jo_key(jo[..], "version"); jo_int(jo[..], 1);
+    jo_key(jo[..], "label"); jo_str(jo[..], OACI_PSK_KEY_LABEL);
+    jo_key(jo[..], "backend"); jo_str(jo[..], bname);
+    jo_key(jo[..], "hw_psk_pk"); jo_str(jo[..], pk_s);
+    jo_end(jo[..]);
+  } else {
+    salt: [16] u8;
+    nonce: [12] u8;
+    wrap_key: [32] u8;
+    aad: [128] u8;
+    box: [48] u8;
+    salt_hex: [32] u8;
+    nonce_hex: [24] u8;
+    box_hex: [96] u8;
+    defer {
+      secure_zero(salt[..]);
+      secure_zero(nonce[..]);
+      secure_zero(wrap_key[..]);
+      secure_zero(box[..]);
+      _ = oa_explicit_zero(wrap_key[..]);
+    }
+    if cxrand_draw(salt[..], 16) != 0 || cxrand_draw(nonce[..], 12) != 0 {
+      log_err("failed to draw CSPRNG bytes for OACI HW-PSK seal");
+      return false;
+    }
+    if !derive_oaci_psk_wrap_key(bname, st[0].euid, salt[..], wrap_key[..]) {
+      return false;
+    }
+    aad_len := build_oaci_psk_aad(bname, aad[..]);
+    if aad_len <= 0 { return false; }
+    if chacha20_poly1305_seal(wrap_key[..], nonce[..], aad[0..<aad_len], psk_sk, box[..], false) != CCP_OK {
+      return false;
+    }
+    if hex_encode_checked(cast(string) salt[..], salt_hex[..], false).error != NC_OK { return false; }
+    if hex_encode_checked(cast(string) nonce[..], nonce_hex[..], false).error != NC_OK { return false; }
+    if hex_encode_checked(cast(string) box[..], box_hex[..], false).error != NC_OK { return false; }
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "version"); jo_int(jo[..], 1);
+    jo_key(jo[..], "label"); jo_str(jo[..], OACI_PSK_KEY_LABEL);
+    jo_key(jo[..], "backend"); jo_str(jo[..], bname);
+    jo_key(jo[..], "hw_psk_pk"); jo_str(jo[..], pk_s);
+    jo_key(jo[..], "salt"); jo_str(jo[..], cast(string) salt_hex[..]);
+    jo_key(jo[..], "nonce"); jo_str(jo[..], cast(string) nonce_hex[..]);
+    jo_key(jo[..], "ciphertext"); jo_str(jo[..], cast(string) box_hex[..]);
+    jo_end(jo[..]);
+  }
+
+  if jo[0].bad { return false; }
+  if oa_vault_write_file(dir_v, ppath, json_buf[0..<jo[0].n]) != OA_VAULT_OK {
+    log_err("failed to atomically write 0600 OACI HW-PSK keyfile");
+    return false;
+  }
+  return check_vault_permissions(st, ppath);
+}
+
+unseal_oaci_psk_key :: (st: [] DaemonState, out_psk_sk: [] u8) -> bool {
+  if out_psk_sk.count != 32 { return false; }
+  ppath := st[0].oaci_psk_path[0..<st[0].oaci_psk_path_len];
+  if !check_vault_permissions(st, ppath) {
+    log_err("refused: OACI HW-PSK keyfile failed strict 0600 permission/ownership check");
+    return false;
+  }
+
+  raw: [4096] u8;
+  n := oa_vault_read_file(ppath, raw[..]);
+  if n <= 0 { return false; }
+
+  nodes: [128] JvNode;
+  doc: [1] Jv;
+  if !jv_parse(doc[..], cast(string) raw[0..<n], nodes[..]) { return false; }
+  v := doc[0];
+
+  lbl_buf: [64] u8;
+  lbl_len := jv_str(v, jv_get(v, 0, "label"), lbl_buf[..]);
+  if lbl_len <= 0 || cast(string) lbl_buf[0..<lbl_len] != OACI_PSK_KEY_LABEL { return false; }
+
+  b_buf: [64] u8;
+  b_len := jv_str(v, jv_get(v, 0, "backend"), b_buf[..]);
+  if b_len <= 0 { return false; }
+  b_str := cast(string) b_buf[0..<b_len];
+
+  if st[0].require_tpm && b_str == "test_soft_seal" {
+    log_err("refused: cannot open test_soft_seal OACI HW-PSK when --require-tpm is set");
+    return false;
+  }
+
+  if b_str == "tpm2_tools" {
+    dir_v := st[0].state_dir[0..<st[0].state_dir_len];
+    tcti_v := st[0].tcti[0..<st[0].tcti_len];
+    got := oa_tpm2_unseal_oaci_psk_tools(dir_v, tcti_v, out_psk_sk);
+    if got != 32 {
+      secure_zero(out_psk_sk);
+      _ = oa_explicit_zero(out_psk_sk);
+      return false;
+    }
+    return true;
+  }
+
+  if b_str != "test_soft_seal" && b_str != "tpm2_hw" {
+    return false;
+  }
+
+  salt_hex: [64] u8;
+  nonce_hex: [64] u8;
+  box_hex: [128] u8;
+  s_len := jv_str(v, jv_get(v, 0, "salt"), salt_hex[..]);
+  nn_len := jv_str(v, jv_get(v, 0, "nonce"), nonce_hex[..]);
+  c_len := jv_str(v, jv_get(v, 0, "ciphertext"), box_hex[..]);
+  if s_len != 32 || nn_len != 24 || c_len != 96 { return false; }
+
+  salt: [16] u8;
+  nonce: [12] u8;
+  box: [48] u8;
+  wrap_key: [32] u8;
+  aad: [128] u8;
+  defer {
+    secure_zero(salt[..]);
+    secure_zero(nonce[..]);
+    secure_zero(box[..]);
+    secure_zero(wrap_key[..]);
+    _ = oa_explicit_zero(wrap_key[..]);
+  }
+  if hex_decode_checked(cast(string) salt_hex[0..<s_len], salt[..], false).error != NC_OK { return false; }
+  if hex_decode_checked(cast(string) nonce_hex[0..<nn_len], nonce[..], false).error != NC_OK { return false; }
+  if hex_decode_checked(cast(string) box_hex[0..<c_len], box[..], false).error != NC_OK { return false; }
+  if !derive_oaci_psk_wrap_key(b_str, st[0].euid, salt[..], wrap_key[..]) { return false; }
+  aad_len := build_oaci_psk_aad(b_str, aad[..]);
+  if aad_len <= 0 { return false; }
+
+  if chacha20_poly1305_open(wrap_key[..], nonce[..], aad[0..<aad_len], box[..], out_psk_sk, false) != CCP_OK {
+    secure_zero(out_psk_sk);
+    _ = oa_explicit_zero(out_psk_sk);
+    return false;
+  }
+  return true;
+}
+
+init_or_load_oaci_psk :: (st: [] DaemonState) -> bool {
+  ppath := st[0].oaci_psk_path[0..<st[0].oaci_psk_path_len];
+  fc := oa_vault_check_file(ppath);
+  if fc < 0 {
+    log_err("refused: existing OACI HW-PSK keyfile failed strict 0600 permission/ownership check");
+    return false;
+  }
+
+  psk_sk: [32] u8;
+  defer {
+    secure_zero(psk_sk[..]);
+    _ = oa_explicit_zero(psk_sk[..]);
+  }
+
+  if fc == OA_VAULT_OK {
+    if !unseal_oaci_psk_key(st, psk_sk[..]) {
+      log_err("refused: unable to unseal existing OACI HW-PSK keyfile");
+      return false;
+    }
+    if !derive_and_store_hw_psk_pk(st, psk_sk[..]) {
+      log_err("refused: unsealed OACI HW-PSK key is not a valid P-256 scalar");
+      return false;
+    }
+    return true;
+  }
+
+  tpm_dev_v := st[0].tpm_dev[0..<st[0].tpm_dev_len];
+  tpm_rand: [32] u8;
+  defer { secure_zero(tpm_rand[..]); _ = oa_explicit_zero(tpm_rand[..]); }
+  generated := false;
+  for attempt: 0..<8 {
+    if cxrand_draw(psk_sk[..], 32) != 0 { return false; }
+    if st[0].tpm_present {
+      got_r := oa_tpm2_get_random(tpm_dev_v, tpm_rand[..]);
+      if got_r == 32 {
+        for i: 0..<32 { psk_sk[i] ^= tpm_rand[i]; }
+      }
+    }
+    if derive_and_store_hw_psk_pk(st, psk_sk[..]) {
+      generated = true;
+      break;
+    }
+  }
+  if !generated { return false; }
+  return seal_and_write_oaci_psk(st, psk_sk[..]);
+}
+
 // ---- Persisted Ledger (current_epoch, daily spend, pending approval queue) ----
 
 refresh_day_bucket :: (st: [] DaemonState) {
@@ -594,6 +845,7 @@ handle_status :: (st: [] DaemonState, peer_uid: int, peer_pid: int, out: [] u8) 
   jo_key(jo[..], "tpm_present"); jo_bool(jo[..], st[0].tpm_present);
   jo_key(jo[..], "sealed"); jo_bool(jo[..], st[0].sealed);
   jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) st[0].pubkey_hex[..]);
+  jo_key(jo[..], "hw_psk_pk"); jo_str(jo[..], cast(string) st[0].hw_psk_pk_hex[..]);
   jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
   jo_key(jo[..], "spent_today_cents"); jo_int(jo[..], st[0].spent_today_cents);
   jo_key(jo[..], "per_tx_cap_cents"); jo_int(jo[..], st[0].per_tx_cap_cents);
@@ -613,8 +865,97 @@ handle_pubkey :: (st: [] DaemonState, out: [] u8) -> string {
   jo_key(jo[..], "ok"); jo_bool(jo[..], true);
   jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
   jo_key(jo[..], "pubkey"); jo_str(jo[..], cast(string) st[0].pubkey_hex[..]);
+  jo_key(jo[..], "hw_psk_pk"); jo_str(jo[..], cast(string) st[0].hw_psk_pk_hex[..]);
   jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
   jo_end(jo[..]);
+  return jo_text(jo[..]);
+}
+
+handle_oaci_hw_psk :: (st: [] DaemonState, v: Jv, peer_uid: int, out: [] u8) -> string {
+  dom_buf: [64] u8;
+  dom_n := jv_str(v, jv_get(v, 0, "domain"), dom_buf[..]);
+  if dom_n <= 0 { return write_deny_json(out, st[0].current_epoch, "missing_domain"); }
+  dp := signer_parse_domain(cast(string) dom_buf[0..<dom_n]);
+  if !dp.ok { return write_deny_json(out, st[0].current_epoch, "unknown_domain"); }
+
+  if dp.domain == DomainKind.host_session && sp_admit_host_admin(peer_uid, st[0].host_uid) != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "host_uid_required");
+  }
+
+  grant_epoch := jv_int(v, jv_get(v, 0, "grant_epoch"), 0);
+  if !sp_epoch_valid(grant_epoch, st[0].current_epoch) {
+    return write_deny_json(out, st[0].current_epoch, "stale_epoch");
+  }
+
+  peer_hex: [256] u8;
+  peer_hex_n := jv_str(v, jv_get(v, 0, "peer_pk"), peer_hex[..]);
+  if peer_hex_n <= 0 || (peer_hex_n % 2) != 0 || peer_hex_n > 256 {
+    return write_deny_json(out, st[0].current_epoch, "invalid_peer_point");
+  }
+  peer_len := peer_hex_n / 2;
+  peer_bytes: [128] u8;
+  if hex_decode_checked(cast(string) peer_hex[0..<peer_hex_n], peer_bytes[0..<peer_len], false).error != NC_OK {
+    return write_deny_json(out, st[0].current_epoch, "invalid_peer_point");
+  }
+
+  verdict := sp_admit_oaci_hw_psk(dp.domain, peer_len, peer_bytes[0], grant_epoch, st[0].current_epoch);
+  if verdict != SignerVerdict.allow {
+    return write_deny_json(out, st[0].current_epoch, "oaci_hw_psk_denied");
+  }
+
+  // Strict SEC1 P-256 curve membership and identity validation (fail-closed).
+  dec := p2_decode(peer_bytes[0..<SP_OACI_PEER_PK_BYTES]);
+  if !dec.ok || p2_is_identity(dec.point) != 0 {
+    return write_deny_json(out, st[0].current_epoch, "invalid_peer_point");
+  }
+
+  psk_sk: [32] u8;
+  xy: [64] u8;
+  z_hw_hex: [SIGNER_Z_HW_HEX_LEN] u8;
+  sk: P2Load;
+  shared: P2Point;
+  defer {
+    zero_sk: P2Load;
+    zero_pt: P2Point;
+    sk = zero_sk;
+    shared = zero_pt;
+    secure_zero(psk_sk[..]);
+    secure_zero(xy[..]);
+    secure_zero(z_hw_hex[..]);
+    _ = oa_explicit_zero(psk_sk[..]);
+    _ = oa_explicit_zero(xy[..]);
+    _ = oa_explicit_zero(z_hw_hex[..]);
+  }
+
+  if !unseal_oaci_psk_key(st, psk_sk[..]) {
+    return write_deny_json(out, st[0].current_epoch, "oaci_psk_unseal_failed");
+  }
+  sk = p2_load(psk_sk[..], P2_N);
+  if !sk.ok || p2_is_zero(sk.value) == 1 {
+    return write_deny_json(out, st[0].current_epoch, "oaci_psk_invalid");
+  }
+
+  shared = p2_mul(sk.value, dec.point);
+  if !p2_affine(shared, xy[..]) {
+    return write_deny_json(out, st[0].current_epoch, "invalid_peer_point");
+  }
+
+  if hex_encode_checked(cast(string) xy[0..<SP_OACI_Z_HW_BYTES], z_hw_hex[..], false).error != NC_OK {
+    return write_deny_json(out, st[0].current_epoch, "encode_failed");
+  }
+
+  jo: [1] Jo;
+  jo_start(jo[..], out);
+  jo_obj(jo[..]);
+  jo_key(jo[..], "ok"); jo_bool(jo[..], true);
+  jo_key(jo[..], "verdict"); jo_str(jo[..], "allow");
+  jo_key(jo[..], "op_code"); jo_int(jo[..], OA_OP_OACI_HW_PSK);
+  jo_key(jo[..], "label"); jo_str(jo[..], OACI_PSK_KEY_LABEL);
+  jo_key(jo[..], "current_epoch"); jo_int(jo[..], st[0].current_epoch);
+  jo_key(jo[..], "hw_psk_pk"); jo_str(jo[..], cast(string) st[0].hw_psk_pk_hex[..]);
+  jo_key(jo[..], "z_hw"); jo_str(jo[..], cast(string) z_hw_hex[..]);
+  jo_end(jo[..]);
+  if jo[0].bad { return write_deny_json(out, st[0].current_epoch, "reply_overflow"); }
   return jo_text(jo[..]);
 }
 
@@ -1001,6 +1342,7 @@ dispatch_request :: (st: [] DaemonState, line: string, peer_uid: int, peer_pid: 
   if op == "mint_token" { return handle_mint_token(st, v, peer_uid, out); }
   if op == "approve" { return handle_approve(st, v, peer_uid, out); }
   if op == "revoke_epoch" { return handle_revoke_epoch(st, peer_uid, out); }
+  if op == "oaci_hw_psk" { return handle_oaci_hw_psk(st, v, peer_uid, out); }
   return write_deny_json(out, st[0].current_epoch, "unknown_op");
 }
 
@@ -1054,11 +1396,12 @@ tool_main :: () -> int #export_c #effects(all) {
 
   st[0].state_dir_len = signer_copy_str(st[0].state_dir[..], state_dir);
   st[0].vault_path_len = join_path(state_dir, "vault.key", st[0].vault_path[..]);
+  st[0].oaci_psk_path_len = join_path(state_dir, "oaci_psk.key", st[0].oaci_psk_path[..]);
   st[0].ledger_path_len = join_path(state_dir, "ledger.json", st[0].ledger_path[..]);
   st[0].tpm_dev_len = signer_copy_str(st[0].tpm_dev[..], tpm_dev);
   tcti_n := getenv_s("TPM2TOOLS_TCTI", st[0].tcti[..]);
   st[0].tcti_len = ifx tcti_n > 0 then tcti_n else 0;
-  if st[0].vault_path_len <= 0 || st[0].ledger_path_len <= 0 {
+  if st[0].vault_path_len <= 0 || st[0].oaci_psk_path_len <= 0 || st[0].ledger_path_len <= 0 {
     log_err("state directory path too long");
     return 2;
   }
@@ -1087,8 +1430,11 @@ tool_main :: () -> int #export_c #effects(all) {
     return 1;
   }
 
-  // 3. Vault keyfile initialization / unseal verification (0600 enforced!)
+  // 3. Vault & OACI HW-PSK keyfile initialization / unseal verification (0600 enforced!)
   if !init_or_load_vault(st[..]) {
+    return 1;
+  }
+  if !init_or_load_oaci_psk(st[..]) {
     return 1;
   }
 
@@ -1126,6 +1472,9 @@ tool_main :: () -> int #export_c #effects(all) {
       reply := dispatch_request(st[..], cast(string) in_line[0..<n], puid, ppid, out_reply[..]);
       _ = oa_unix_send_line(cid, out_reply[0..<reply.count]);
       secure_zero(in_line[0..<n]);
+      secure_zero(out_reply[0..<reply.count]);
+      _ = oa_explicit_zero(in_line[0..<n]);
+      _ = oa_explicit_zero(out_reply[0..<reply.count]);
     }
   }
   return 0;

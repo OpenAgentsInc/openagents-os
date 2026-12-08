@@ -99,6 +99,7 @@ static const char *domain_str(uint32_t d) {
     case OA_LSM_DOMAIN_PYLON_WORKER: return "pylon_worker";
     case OA_LSM_DOMAIN_RESTRICTED_SERVICE: return "restricted_service";
     case OA_LSM_DOMAIN_UNTRUSTED_APP: return "untrusted_app";
+    case OA_LSM_DOMAIN_PSIONIC_CONF: return "psionic_conf";
     default: return "unknown";
   }
 }
@@ -108,6 +109,8 @@ static const char *op_str(uint32_t op) {
     case OA_LSM_OP_FILE_OPEN: return "file_open";
     case OA_LSM_OP_BPRM_EXEC: return "bprm_check_security";
     case OA_LSM_OP_SOCKET_CONNECT: return "socket_connect";
+    case OA_LSM_OP_PTRACE_ACCESS: return "ptrace_access_check";
+    case OA_LSM_OP_PROC_MEM_OPEN: return "proc_mem_open";
     default: return "unknown";
   }
 }
@@ -126,6 +129,8 @@ static const char *reason_str(uint32_t r) {
     case OA_LSM_REASON_SOCKET_DENIED: return "socket_denied";
     case OA_LSM_REASON_GRANT_REQUIRED: return "grant_required";
     case OA_LSM_REASON_POLICY_DENY: return "policy_deny";
+    case OA_LSM_REASON_PTRACE_DENIED: return "ptrace_denied";
+    case OA_LSM_REASON_PROC_MEM_DENIED: return "proc_mem_denied";
     default: return "unknown";
   }
 }

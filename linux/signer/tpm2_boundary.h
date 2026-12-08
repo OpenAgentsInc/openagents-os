@@ -25,6 +25,10 @@ typedef struct { const char *data; int64_t count; } coax_string;
 #define OA_VAULT_ERR_PATH     -6
 #define OA_VAULT_ERR_SIZE     -7
 
+/* OACI v1 hardware-bound P-256 ECDH op & TPM2 key label (RFC-002 §4.2) */
+#define OA_OP_OACI_HW_PSK      7
+#define OA_OACI_PSK_LABEL      "openagents.oaci.psk.v1"
+
 /* TPM2 probe result codes */
 #define OA_TPM2_ABSENT         0
 #define OA_TPM2_DEV_READY      1
@@ -55,6 +59,8 @@ int64_t oa_tpm2_probe(coax_v_u8 dev_path);
 int64_t oa_tpm2_get_random(coax_v_u8 dev_path, coax_v_u8 out);
 int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret);
 int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret);
+int64_t oa_tpm2_seal_oaci_psk_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret);
+int64_t oa_tpm2_unseal_oaci_psk_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret);
 
 /* AF_UNIX server socket with SO_PEERCRED / getpeereid + non-blocking line I/O */
 int64_t oa_unix_listen(coax_v_u8 sock_path, int64_t mode);

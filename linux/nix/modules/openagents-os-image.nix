@@ -129,8 +129,11 @@ let
 
   setuidWrappers = lib.filterAttrs (_: w: (w.setuid or false) || (w.setgid or false)) config.security.wrappers;
 
+  lockdownParam = if cfg.confidentialServing then "lockdown=confidentiality" else "lockdown=integrity";
+
   # Minimal Domain 0 hardened Linux kernel with CONFIG_SECURITY_LOCKDOWN_LSM=y,
-  # CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y, and signed in-tree modules
+  # CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y (or FORCE_CONFIDENTIALITY=y when
+  # `confidentialServing = true`), BPF-LSM + Yama, and signed in-tree modules
   # (CONFIG_MODULE_SIG_ALL=y). Disabling autoModules strips thousands of unneeded
   # third-party drivers from Domain 0 while keeping bare-metal NVMe/SATA/USB,
   # TPM2, dm-crypt LUKS2, ext4/vfat, KVM/VSOCK/VirtioFS, and virtio-gpu support.
@@ -153,10 +156,13 @@ let
         DRM_I915 = lib.mkForce no;
         DRM_XE = lib.mkForce no;
 
-        # Kernel lockdown (integrity) + signed in-tree modules
+        # Kernel lockdown (integrity or confidentiality for OACI Tier 2) + BPF-LSM + signed modules
         SECURITY_LOCKDOWN_LSM = lib.mkForce yes;
         SECURITY_LOCKDOWN_LSM_EARLY = lib.mkForce yes;
-        LOCK_DOWN_KERNEL_FORCE_INTEGRITY = lib.mkForce yes;
+        LOCK_DOWN_KERNEL_FORCE_INTEGRITY = lib.mkForce (if cfg.confidentialServing then no else yes);
+        LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY = lib.mkForce (if cfg.confidentialServing then yes else no);
+        BPF_LSM = lib.mkForce yes;
+        SECURITY_YAMA = lib.mkForce yes;
         MODULE_SIG = lib.mkForce yes;
         MODULE_SIG_ALL = lib.mkForce yes;
         MODULE_SIG_SHA512 = lib.mkForce yes;
@@ -285,9 +291,22 @@ in
       type = lib.types.bool;
       default = true;
       description = ''
-        Enable `CONFIG_SECURITY_LOCKDOWN_LSM`, `CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY`,
+        Enable `CONFIG_SECURITY_LOCKDOWN_LSM`, `CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY`
+        (or `CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY` when `confidentialServing = true`),
         and signed in-tree kernel modules (`CONFIG_MODULE_SIG_ALL`) so `/sys/kernel/security/lockdown`
-        genuinely enforces `[integrity]` at runtime.
+        genuinely enforces lockdown at runtime.
+      '';
+    };
+
+    confidentialServing = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Enable RFC-002 Tier 2 (`hardened-os`) confidential serving mode:
+        `CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y`, `lockdown=confidentiality`,
+        locked `loader.conf`, zero setuid/setgid, `kernel.yama.ptrace_scope = 3`,
+        `kernel.perf_event_paranoid = 3`, `kernel.kexec_load_disabled = 1`, and a dedicated
+        `psionic-conf` system domain protected by BPF-LSM `ptrace`/`/proc/<pid>/mem` denial.
       '';
     };
 
@@ -360,8 +379,20 @@ in
         message = "openagentsOs.image requires kernel.unprivileged_userns_clone = 0 and user.max_user_namespaces = 0.";
       }
       {
-        assertion = builtins.elem "lockdown=integrity" config.boot.kernelParams;
-        message = "openagentsOs.image requires `lockdown=integrity` kernel boot parameter.";
+        assertion = builtins.elem lockdownParam config.boot.kernelParams;
+        message = "openagentsOs.image requires `${lockdownParam}` kernel boot parameter.";
+      }
+      {
+        assertion = (!cfg.confidentialServing) || (
+          cfg.lockdownKernel
+          && builtins.elem "lockdown=confidentiality" config.boot.kernelParams
+          && !(builtins.elem "lockdown=integrity" config.boot.kernelParams)
+          && config.boot.loader.systemd-boot.editor == false
+          && config.boot.loader.timeout == 0
+          && setuidWrappers == { }
+          && config.boot.kernel.sysctl."kernel.yama.ptrace_scope" == 3
+        );
+        message = "openagentsOs.image.confidentialServing requires lockdownKernel=true, `lockdown=confidentiality`, locked loader.conf (editor=false, timeout=0), zero setuid/setgid, and kernel.yama.ptrace_scope = 3.";
       }
       {
         assertion = config.services.openssh.enable == false;
@@ -437,13 +468,15 @@ in
       tctiEnvironment.enable = true;
     };
 
-    # Kernel hardening: integrity lockdown LSM + signed in-tree modules + restricted userns.
+    # Kernel hardening: lockdown LSM (integrity or confidentiality) + signed in-tree modules + restricted userns.
     boot.kernelPackages = lib.mkIf cfg.lockdownKernel (lib.mkDefault lockdownKernelPackages);
 
     boot.kernelParams = [
-      "lockdown=integrity"
+      lockdownParam
       "console=tty1"
       "console=ttyS0,115200"
+    ] ++ lib.optionals cfg.confidentialServing [
+      "lsm=landlock,lockdown,yama,integrity,bpf"
     ];
 
     security.allowUserNamespaces = false;
@@ -455,6 +488,10 @@ in
       "fs.protected_hardlinks" = lib.mkOverride 900 1;
       "fs.protected_symlinks" = lib.mkOverride 900 1;
       "fs.suid_dumpable" = lib.mkOverride 900 0;
+    } // lib.optionalAttrs cfg.confidentialServing {
+      "kernel.yama.ptrace_scope" = lib.mkForce 3;
+      "kernel.perf_event_paranoid" = lib.mkForce 3;
+      "kernel.kexec_load_disabled" = lib.mkForce 1;
     };
 
     # Bootloader & initrd: systemd-boot + UKI with boot counting (`+3` from host JSON).
@@ -668,6 +705,19 @@ in
       }
       // lib.optionalAttrs (cfg.releaseEd25519PubkeyFile != null) {
         "openagents-os/release-ed25519.pub.hex".source = cfg.releaseEd25519PubkeyFile;
+      }
+      // lib.optionalAttrs cfg.confidentialServing {
+        "openagents-os/confidential-serving.json".text = builtins.toJSON {
+          schema = "openagents.os.confidential-serving.v1";
+          at_level = "hardened-os";
+          lockdown = "confidentiality";
+          lsm_domain = "psionic_conf";
+          ptrace_scope = 3;
+          hw_psk_op = "oaci_hw_psk";
+          hw_psk_label = "openagents.oaci.psk.v1";
+          zero_setuid = true;
+          loader_editor = false;
+        };
       };
 
     # Dedicated unprivileged custody UID for `oa-signer` (Invariant 9).
@@ -678,6 +728,14 @@ in
       description = "OpenAgents OS isolated TPM2 key & wallet custody daemon";
     };
     users.groups.oa-signer = { };
+
+    users.users.psionic-conf = lib.mkIf cfg.confidentialServing {
+      isSystemUser = true;
+      group = "psionic-conf";
+      extraGroups = [ "oa-signer" "render" "video" ];
+      description = "OpenAgents OS Tier 2 confidential inference serving domain (OACI v1)";
+    };
+    users.groups.psionic-conf = lib.mkIf cfg.confidentialServing { };
 
     users.users.${primaryUser} = {
       extraGroups = [ "wheel" "kvm" "video" "render" "input" ];

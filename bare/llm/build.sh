@@ -69,6 +69,7 @@ echo "==> 1. Running Coax #test checks on M3 LLM HAL, BlockIO GGUF, Qwen4 bare r
 (cd "$ROOT" && "$COAX" test bare/llm/qwen4_bare.coax)
 (cd "$ROOT" && "$COAX" test bare/llm/qwen4_parity_f32.coax)
 (cd "$ROOT" && "$COAX" test bare/llm/m3_rehearsal.coax)
+(cd "$ROOT" && "$COAX" test bare/llm/oaci_bare_security.coax)
 
 echo "==> 2. Emitting freestanding C11 (--freestanding --no-float) and cross-compiling ELF + PE32+"
 FREESTANDING_UNITS=(
@@ -78,6 +79,7 @@ FREESTANDING_UNITS=(
   "qwen4_bare:bare/llm/qwen4_bare.coax"
   "m3_rehearsal:bare/llm/m3_rehearsal.coax"
   "m3_silicon_root:bare/llm/m3_silicon_root.coax"
+  "oaci_bare_security:bare/llm/oaci_bare_security.coax"
 )
 for spec in "${FREESTANDING_UNITS[@]}"; do
   name="${spec%%:*}"

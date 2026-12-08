@@ -14,7 +14,7 @@ cd "$repo"
 
 shopt -s nullglob
 
-for policy in core/policy/*.coax core/agent/*.coax; do
+for policy in core/policy/*.coax core/agent/*.coax bare/llm/oaci_bare_security.coax; do
   echo "==> check: $policy"
   "$coax" check "$policy"
   echo "==> test: $policy"

@@ -73,6 +73,7 @@ if [[ -n "$objdump_bin" && -n "$nm_bin" ]]; then
   printf '%s\n' "$lsm_hdrs" | grep -q "lsm/file_open"
   printf '%s\n' "$lsm_hdrs" | grep -q "lsm/bprm_check_security"
   printf '%s\n' "$lsm_hdrs" | grep -q "lsm/socket_connect"
+  printf '%s\n' "$lsm_hdrs" | grep -q "lsm/ptrace_access_check"
   printf '%s\n' "$lsm_hdrs" | grep -q "\.BTF"
   printf '%s\n' "$lsm_hdrs" | grep -q "license"
 
@@ -91,6 +92,7 @@ grep -q "^schema openagents.os.bpf-lsm-policy.v1$" "$build_dir/lsm-policy.kv"
 grep -q "^domain 0 host_session 511$" "$build_dir/lsm-policy.kv"
 grep -q "^domain 1 agent_helper 479$" "$build_dir/lsm-policy.kv"
 grep -q "^domain 4 untrusted_app 324$" "$build_dir/lsm-policy.kv"
+grep -q "^domain 5 psionic_conf 308$" "$build_dir/lsm-policy.kv"
 echo "PASS: host.coax -> oa-lsm policy table verified"
 
 echo "==> [5/6] Verifying negative coax c --bpf verifier rejections (E0708..E0713)"

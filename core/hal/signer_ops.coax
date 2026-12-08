@@ -14,6 +14,8 @@ SIGNER_MAX_SCOPE :: 128;
 SIGNER_MAX_REASON :: 128;
 SIGNER_MAX_TOKEN :: 256;
 SIGNER_MAX_APPROVAL_ID :: 64;
+SIGNER_P256_PK_HEX_LEN :: 130;
+SIGNER_Z_HW_HEX_LEN :: 64;
 
 SignerOp :: enum u8 {
   status = 0;
@@ -23,6 +25,7 @@ SignerOp :: enum u8 {
   mint_token = 4;
   approve = 5;
   revoke_epoch = 6;
+  oaci_hw_psk = 7;
 }
 
 VaultBackend :: enum u8 {
@@ -101,6 +104,7 @@ signer_parse_domain :: (name: string) -> DomainParse #effects(reads, traps) {
   if name == "agent_vm" { return DomainParse.{ ok = true, domain = DomainKind.agent_vm }; }
   if name == "pylon_vm" { return DomainParse.{ ok = true, domain = DomainKind.pylon_vm }; }
   if name == "untrusted_app" { return DomainParse.{ ok = true, domain = DomainKind.untrusted_app }; }
+  if name == "psionic_conf" { return DomainParse.{ ok = true, domain = DomainKind.psionic_conf }; }
   return DomainParse.{ ok = false, domain = DomainKind.untrusted_app };
 }
 
@@ -108,6 +112,7 @@ signer_domain_name :: (d: DomainKind) -> string #effects(computes) {
   if d == DomainKind.host_session { return "host_session"; }
   if d == DomainKind.agent_vm { return "agent_vm"; }
   if d == DomainKind.pylon_vm { return "pylon_vm"; }
+  if d == DomainKind.psionic_conf { return "psionic_conf"; }
   return "untrusted_app";
 }
 
@@ -151,12 +156,15 @@ signer_reply_deny :: (current_epoch: int, reason: string) -> SignerReply #effect
   #assert signer_parse_domain("agent_vm").ok && signer_parse_domain("agent_vm").domain == DomainKind.agent_vm;
   #assert signer_parse_domain("pylon_vm").ok && signer_parse_domain("pylon_vm").domain == DomainKind.pylon_vm;
   #assert signer_parse_domain("untrusted_app").ok && signer_parse_domain("untrusted_app").domain == DomainKind.untrusted_app;
+  #assert signer_parse_domain("psionic_conf").ok && signer_parse_domain("psionic_conf").domain == DomainKind.psionic_conf;
   #assert !signer_parse_domain("root").ok && !signer_parse_domain("").ok;
 
   #assert signer_domain_name(DomainKind.host_session) == "host_session";
   #assert signer_domain_name(DomainKind.agent_vm) == "agent_vm";
   #assert signer_domain_name(DomainKind.pylon_vm) == "pylon_vm";
   #assert signer_domain_name(DomainKind.untrusted_app) == "untrusted_app";
+  #assert signer_domain_name(DomainKind.psionic_conf) == "psionic_conf";
+  #assert cast(int) SignerOp.oaci_hw_psk == OA_OP_OACI_HW_PSK;
 
   #assert signer_verdict_name(SignerVerdict.allow) == "allow";
   #assert signer_verdict_name(SignerVerdict.require_human_approval) == "require_human_approval";

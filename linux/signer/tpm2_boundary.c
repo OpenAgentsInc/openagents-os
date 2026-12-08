@@ -547,7 +547,8 @@ static void tpm2_flush_transient(const char *tcti_str) {
   (void)run_tpm2_cmd(cmd_flush, tcti_str, NULL, 0, NULL, 0, NULL);
 }
 
-int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret) {
+static int64_t tpm2_seal_named_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret,
+                                     const char *pub_leaf, const char *priv_leaf) {
   char dir[4096], tcti_buf[512];
   if (copy_cpath(state_dir, dir, sizeof dir) != 0) return -1;
   if (check_dir_strict(dir) != OA_VAULT_OK) return -2;
@@ -569,8 +570,8 @@ int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret
 
   char primary[4096], pub[4096], priv[4096];
   if (snprintf(primary, sizeof primary, "%s/.primary.ctx", dir) >= (int)sizeof primary) return -1;
-  if (snprintf(pub, sizeof pub, "%s/seal.pub", dir) >= (int)sizeof pub) return -1;
-  if (snprintf(priv, sizeof priv, "%s/seal.priv", dir) >= (int)sizeof priv) return -1;
+  if (snprintf(pub, sizeof pub, "%s/%s", dir, pub_leaf) >= (int)sizeof pub) return -1;
+  if (snprintf(priv, sizeof priv, "%s/%s", dir, priv_leaf) >= (int)sizeof priv) return -1;
 
   tpm2_flush_transient(tcti_str);
   char *cmd1[] = { "tpm2_createprimary", "-Q", "-C", "o", "-g", "sha256", "-G", "ecc", "-c", primary, NULL };
@@ -594,7 +595,8 @@ int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret
   return 0;
 }
 
-int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret) {
+static int64_t tpm2_unseal_named_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret,
+                                       const char *pub_leaf, const char *priv_leaf) {
   char dir[4096], tcti_buf[512];
   if (copy_cpath(state_dir, dir, sizeof dir) != 0) return -1;
   if (check_dir_strict(dir) != OA_VAULT_OK) return -2;
@@ -617,8 +619,8 @@ int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_
   char primary[4096], load_ctx[4096], pub[4096], priv[4096];
   if (snprintf(primary, sizeof primary, "%s/.primary.ctx", dir) >= (int)sizeof primary) return -1;
   if (snprintf(load_ctx, sizeof load_ctx, "%s/.seal.ctx", dir) >= (int)sizeof load_ctx) return -1;
-  if (snprintf(pub, sizeof pub, "%s/seal.pub", dir) >= (int)sizeof pub) return -1;
-  if (snprintf(priv, sizeof priv, "%s/seal.priv", dir) >= (int)sizeof priv) return -1;
+  if (snprintf(pub, sizeof pub, "%s/%s", dir, pub_leaf) >= (int)sizeof pub) return -1;
+  if (snprintf(priv, sizeof priv, "%s/%s", dir, priv_leaf) >= (int)sizeof priv) return -1;
 
   int64_t perr = OA_VAULT_OK;
   int pfd = open_vault_file_strict(pub, &perr);
@@ -654,6 +656,22 @@ int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_
     return -1;
   }
   return (int64_t)got;
+}
+
+int64_t oa_tpm2_seal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret) {
+  return tpm2_seal_named_tools(state_dir, tcti, secret, "seal.pub", "seal.priv");
+}
+
+int64_t oa_tpm2_unseal_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret) {
+  return tpm2_unseal_named_tools(state_dir, tcti, out_secret, "seal.pub", "seal.priv");
+}
+
+int64_t oa_tpm2_seal_oaci_psk_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 secret) {
+  return tpm2_seal_named_tools(state_dir, tcti, secret, "oaci_psk.pub", "oaci_psk.priv");
+}
+
+int64_t oa_tpm2_unseal_oaci_psk_tools(coax_v_u8 state_dir, coax_v_u8 tcti, coax_v_u8 out_secret) {
+  return tpm2_unseal_named_tools(state_dir, tcti, out_secret, "oaci_psk.pub", "oaci_psk.priv");
 }
 
 /* ---- AF_UNIX server socket with SO_PEERCRED / getpeereid ---- */

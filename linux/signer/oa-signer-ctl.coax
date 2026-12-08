@@ -64,7 +64,8 @@ parse_int_arg :: (s: string) -> IntParse {
 is_value_flag :: (arg: string) -> bool {
   return arg == "--socket" || arg == "--domain" || arg == "--kind" || arg == "--content" ||
          arg == "--tags" || arg == "--epoch" || arg == "--created-at" || arg == "--amount-cents" ||
-         arg == "--memo" || arg == "--scope" || arg == "--ttl" || arg == "--event" || arg == "--timeout-ms";
+         arg == "--memo" || arg == "--scope" || arg == "--ttl" || arg == "--event" ||
+         arg == "--timeout-ms" || arg == "--peer-pk";
 }
 
 find_positional :: (a: [] Args, index: int) -> string {
@@ -104,6 +105,7 @@ emit_usage :: () {
   write_stdout_s("  mint-token --domain D --scope S --ttl SEC [--epoch E]\n");
   write_stdout_s("  approve <approval-id>\n");
   write_stdout_s("  revoke-epoch\n");
+  write_stdout_s("  oaci-hw-psk --domain D --peer-pk <130-hex-sec1-p256> [--epoch E]\n");
   write_stdout_s("  verify-nostr --event <signed-event-json>\n");
 }
 
@@ -240,6 +242,19 @@ tool_main :: () -> int #export_c #effects(all) {
   } else if cmd == "revoke-epoch" {
     jo_obj(jo[..]);
     jo_key(jo[..], "op"); jo_str(jo[..], "revoke_epoch");
+    jo_end(jo[..]);
+  } else if cmd == "oaci-hw-psk" {
+    dom := args_value(a[..], "--domain", "psionic_conf");
+    peer_pk := args_value(a[..], "--peer-pk", "");
+    if peer_pk.count == 0 { err_line("oaci-hw-psk requires --peer-pk <hex>"); return 1; }
+    epoch_p := parse_int_arg(args_value(a[..], "--epoch", "1"));
+    if !epoch_p.ok { err_line("invalid --epoch"); return 1; }
+
+    jo_obj(jo[..]);
+    jo_key(jo[..], "op"); jo_str(jo[..], "oaci_hw_psk");
+    jo_key(jo[..], "domain"); jo_str(jo[..], dom);
+    jo_key(jo[..], "peer_pk"); jo_str(jo[..], peer_pk);
+    jo_key(jo[..], "grant_epoch"); jo_int(jo[..], epoch_p.value);
     jo_end(jo[..]);
   } else {
     err_line("unknown command");

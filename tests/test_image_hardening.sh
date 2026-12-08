@@ -111,13 +111,15 @@ else
   fail "Unprivileged userns check failed: sysctl_cfg_ok=$sysctl_cfg_ok userns_clone_live=$userns_clone_live max_userns_live=$max_userns_live unshare_denied=$unshare_denied"
 fi
 
-# 3. Kernel lockdown=integrity active
+# 3. Kernel lockdown active (integrity default, or confidentiality in Tier 2 confidentialServing mode)
 cmdline="$(cat /proc/cmdline)"
 lockdown_state="$(cat /sys/kernel/security/lockdown 2>/dev/null || echo missing)"
-if grep -qw "lockdown=integrity" <<< "$cmdline" && grep -q "\[integrity\]" <<< "$lockdown_state"; then
+if grep -qw "lockdown=confidentiality" <<< "$cmdline" && grep -q "\[confidentiality\]" <<< "$lockdown_state"; then
+  pass "Kernel lockdown active: /sys/kernel/security/lockdown = '$lockdown_state' (cmdline has lockdown=confidentiality)"
+elif grep -qw "lockdown=integrity" <<< "$cmdline" && grep -q "\[integrity\]" <<< "$lockdown_state"; then
   pass "Kernel lockdown active: /sys/kernel/security/lockdown = '$lockdown_state' (cmdline has lockdown=integrity)"
 else
-  fail "Kernel lockdown integrity not active: cmdline='$cmdline' lockdown='$lockdown_state'"
+  fail "Kernel lockdown not active: cmdline='$cmdline' lockdown='$lockdown_state'"
 fi
 
 # 4. NoNewPrivileges=yes across OpenAgents services

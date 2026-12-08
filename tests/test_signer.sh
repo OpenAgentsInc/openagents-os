@@ -253,7 +253,7 @@ persisted_status="$("$ctl" --socket "$sock" --json status)"
 [[ "$(printf '%s' "$persisted_status" | json_field spent_today_cents)" == "1050" ]]
 echo "PASS: instant epoch revocation refused epoch 1, admitted epoch 2, and persisted ledger across restart"
 
-echo "==> [7/7] Checking SO_PEERCRED / getpeereid host-UID enforcement on admin ops"
+echo "==> [7/8] Checking SO_PEERCRED / getpeereid host-UID enforcement on admin ops"
 sock2="$tmp_dir/oa-signer-uid.sock"
 state2="$tmp_dir/vault-uid"
 other_uid=65534
@@ -272,5 +272,120 @@ set -e
 [[ "$(printf '%s' "$nonhost_rev" | json_field reason)" == "host_uid_required" ]]
 [[ "$(printf '%s' "$nonhost_sess" | json_field reason)" == "host_uid_required" ]]
 echo "PASS: non-host UID refused for revoke-epoch and host_session impersonation"
+
+echo "==> [8/8] Checking OA_OP_OACI_HW_PSK (P-256 ECDH z_hw, domain auth, off-curve/invalid peer rejection, 0600 keyfile)"
+psk_mode="$(octal_mode "$state_dir/oaci_psk.key")"
+[[ "$psk_mode" == "600" ]] || { echo "FAIL: oaci_psk.key mode=$psk_mode (expected 600)" >&2; exit 1; }
+hw_psk_pk="$(printf '%s' "$persisted_status" | json_field hw_psk_pk)"
+[[ "${#hw_psk_pk}" -eq 130 && "${hw_psk_pk:0:2}" == "04" ]] || { echo "FAIL: invalid hw_psk_pk=$hw_psk_pk" >&2; exit 1; }
+
+# Compute an ephemeral P-256 keypair and exact expected z_hw = ECDH-P256(eph_sk, hw_psk_pk) in pure Python.
+read -r eph_peer_pk expected_z_hw bad_offcurve_pk bad_overp_pk < <(python3 - "$hw_psk_pk" <<'PY'
+import sys
+
+P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+A = P - 3
+B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+
+def add(p1, p2):
+    if p1 is None: return p2
+    if p2 is None: return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % P == 0:
+            return None
+        lam = ((3 * x1 * x1 + A) * pow(2 * y1, P - 2, P)) % P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, P - 2, P)) % P
+    x3 = (lam * lam - x1 - x2) % P
+    y3 = (lam * (x1 - x3) - y1) % P
+    return (x3, y3)
+
+def mul(k, pt):
+    res = None
+    cur = pt
+    while k > 0:
+        if k & 1:
+            res = add(res, cur)
+        cur = add(cur, cur)
+        k >>= 1
+    return res
+
+hw_hex = sys.argv[1]
+hw_bytes = bytes.fromhex(hw_hex)
+assert len(hw_bytes) == 65 and hw_bytes[0] == 4
+hx = int.from_bytes(hw_bytes[1:33], "big")
+hy = int.from_bytes(hw_bytes[33:65], "big")
+assert (hy * hy - (hx * hx * hx + A * hx + B)) % P == 0
+
+eph_sk = 0x519b423d715f8b581f4fa8ee59f4771a5b44c8130b4e3eacca54a56dda72b464
+ex, ey = mul(eph_sk, (GX, GY))
+zx, _ = mul(eph_sk, (hx, hy))
+
+eph_pk = "04" + ex.to_bytes(32, "big").hex() + ey.to_bytes(32, "big").hex()
+z_hw = zx.to_bytes(32, "big").hex()
+offcurve_pk = "04" + ex.to_bytes(32, "big").hex() + ((ey + 1) % P).to_bytes(32, "big").hex()
+overp_pk = "04" + P.to_bytes(32, "big").hex() + ey.to_bytes(32, "big").hex()
+print(eph_pk, z_hw, offcurve_pk, overp_pk)
+PY
+)
+
+oaci_ok="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain psionic_conf --peer-pk "$eph_peer_pk" --epoch 2)"
+echo "oaci-hw-psk(psionic_conf): $oaci_ok"
+[[ "$(printf '%s' "$oaci_ok" | json_field ok)" == "true" ]]
+[[ "$(printf '%s' "$oaci_ok" | json_field verdict)" == "allow" ]]
+[[ "$(printf '%s' "$oaci_ok" | json_field op_code)" == "7" ]]
+[[ "$(printf '%s' "$oaci_ok" | json_field label)" == "openagents.oaci.psk.v1" ]]
+[[ "$(printf '%s' "$oaci_ok" | json_field hw_psk_pk)" == "$hw_psk_pk" ]]
+got_z_hw="$(printf '%s' "$oaci_ok" | json_field z_hw)"
+[[ "$got_z_hw" == "$expected_z_hw" ]] || { echo "FAIL: z_hw mismatch got=$got_z_hw want=$expected_z_hw" >&2; exit 1; }
+
+# pylon_vm and host_session are also authorized and produce identical z_hw.
+pylon_oaci="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain pylon_vm --peer-pk "$eph_peer_pk" --epoch 2)"
+[[ "$(printf '%s' "$pylon_oaci" | json_field z_hw)" == "$expected_z_hw" ]]
+host_oaci="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain host_session --peer-pk "$eph_peer_pk" --epoch 2)"
+[[ "$(printf '%s' "$host_oaci" | json_field z_hw)" == "$expected_z_hw" ]]
+
+# Unauthorized domains (agent_vm, untrusted_app) and stale epoch MUST be denied.
+for bad_dom in agent_vm untrusted_app; do
+  set +e
+  out_bad_dom="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain "$bad_dom" --peer-pk "$eph_peer_pk" --epoch 2)"
+  rc_bd=$?
+  set -e
+  [[ "$rc_bd" -eq 2 ]] || { echo "FAIL: $bad_dom unexpectedly authorized for oaci-hw-psk" >&2; exit 1; }
+  [[ "$(printf '%s' "$out_bad_dom" | json_field verdict)" == "deny" ]]
+done
+
+set +e
+out_stale="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain psionic_conf --peer-pk "$eph_peer_pk" --epoch 1)"
+rc_st=$?
+set -e
+[[ "$rc_st" -eq 2 ]]
+[[ "$(printf '%s' "$out_stale" | json_field reason)" == "stale_epoch" ]]
+
+# Off-curve point, x >= p, all-zero point, compressed 33B prefix, and truncated hex MUST fail closed.
+zero_pk="04$(printf '0%.0s' {1..128})"
+compressed_pk="02${eph_peer_pk:2:64}"
+for bad_pt in "$bad_offcurve_pk" "$bad_overp_pk" "$zero_pk" "$compressed_pk" "04deadbeef"; do
+  set +e
+  out_bad_pt="$("$ctl" --socket "$sock" --json oaci-hw-psk --domain psionic_conf --peer-pk "$bad_pt" --epoch 2)"
+  rc_bp=$?
+  set -e
+  [[ "$rc_bp" -eq 2 ]] || { echo "FAIL: invalid peer point unexpectedly accepted: $bad_pt (out=$out_bad_pt)" >&2; exit 1; }
+  [[ "$(printf '%s' "$out_bad_pt" | json_field verdict)" == "deny" ]]
+done
+
+# Non-host UID impersonating host_session on oaci-hw-psk MUST be refused.
+set +e
+nh_oaci="$("$ctl" --socket "$sock2" --json oaci-hw-psk --domain host_session --peer-pk "$eph_peer_pk" --epoch 1)"
+nh_oaci_rc=$?
+set -e
+[[ "$nh_oaci_rc" -eq 2 ]]
+[[ "$(printf '%s' "$nh_oaci" | json_field reason)" == "host_uid_required" ]]
+
+echo "PASS: OA_OP_OACI_HW_PSK exact P-256 ECDH z_hw, domain auth, and fail-closed point validation verified"
 
 echo "ALL SIGNER E2E SECURITY CHECKS PASSED"
